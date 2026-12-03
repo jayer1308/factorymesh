@@ -47,7 +47,12 @@ async function bootstrap(): Promise<void> {
       saveUninitialized: false,
       cookie: {
         httpOnly: true,
-        secure: true,
+        // Secure cookies are only sent by browsers over HTTPS. The
+        // compose/CI deployment serves the BFF over plain HTTP, so Secure
+        // must stay off there — otherwise the session cookie is never sent
+        // back and the user is logged out right after login. Enable it
+        // with BFF_COOKIE_SECURE=true when the BFF is served over HTTPS.
+        secure: process.env.BFF_COOKIE_SECURE === "true",
         sameSite: "lax",
         maxAge: 8 * 60 * 60 * 1000,
       },

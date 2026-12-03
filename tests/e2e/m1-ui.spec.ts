@@ -1,11 +1,15 @@
 // M1 CHK-6 — org/catalog UI per role (AC-6).
 //
-// Real browser login via Keycloak: goto / -> Keycloak login page -> fill
-// demo credentials -> back with a session. Admin creates a warehouse in
-// the UI; an executive sees no create/edit controls; a T2 admin never
-// sees T1 data. The M0 smoke.spec.ts is untouched and must keep passing.
+// Real browser login via Keycloak: goto /login -> click the "Đăng nhập với
+// Keycloak" link -> Keycloak login page -> fill demo credentials -> back
+// with a session. Admin creates a warehouse in the UI; an executive sees
+// no create/edit controls; a T2 admin never sees T1 data. The M0
+// smoke.spec.ts is untouched and must keep passing.
 //
-// UI FACTS (reconciled with W3's OrgPage at merge time, 2026-12-04):
+// UI FACTS (reconciled with W3's OrgPage/LoginPage, 2026-12-04):
+//   - The SPA does NOT auto-redirect unauthenticated users: / renders the
+//     health page and /login shows the Keycloak link; the login must be
+//     started by clicking it.
 //   - Org-tree page lives at /org and lists org-unit codes in a table.
 //   - A single-tenant user lands on their tenant's tree: the BFF
 //     auto-selects the tenant at login (no manual pick needed).
@@ -17,8 +21,6 @@
 //     #password, #kc-login).
 import { expect, test, type Page } from "@playwright/test";
 
-const KEYCLOAK_URL = process.env.KEYCLOAK_URL ?? "http://localhost:8080";
-
 const USERS = {
   ownerT1: { email: "owner-t1@demo.local", password: "demo-owner-2026" },
   execT1: { email: "exec-t1@demo.local", password: "demo-exec-2026" },
@@ -27,23 +29,16 @@ const USERS = {
 
 /** Log in through Keycloak; returns with a BFF session on the app. */
 async function loginAs(page: Page, user: { email: string; password: string }): Promise<void> {
-  await page.goto("/");
-  // Unauthenticated users are redirected to Keycloak.
-  await page
-    .waitForURL(new RegExp(`^${KEYCLOAK_URL.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`), {
-      timeout: 15000,
-    })
-    .catch(() => {
-      // Already logged in (or the app shows its own login) — continue.
-    });
-  if (page.url().includes("/realms/factorymesh/")) {
-    await page.locator("#username").fill(user.email);
-    await page.locator("#password").fill(user.password);
-    await page.locator("#kc-login").click();
-    await page.waitForURL((url) => !url.toString().includes("/realms/factorymesh/"), {
-      timeout: 15000,
-    });
-  }
+  // The SPA does not auto-redirect: start the OIDC flow from /login.
+  await page.goto("/login");
+  await page.getByRole("link", { name: /đăng nhập với keycloak/i }).click();
+  // Keycloak login form (standard theme ids).
+  await page.locator("#username").fill(user.email);
+  await page.locator("#password").fill(user.password);
+  await page.locator("#kc-login").click();
+  await page.waitForURL((url) => !url.toString().includes("/realms/factorymesh/"), {
+    timeout: 15000,
+  });
 }
 
 async function gotoOrg(page: Page): Promise<void> {

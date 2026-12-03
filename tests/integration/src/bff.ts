@@ -6,6 +6,13 @@
 // coordinator contract (public client `factorymesh-web`, PKCE, redirect
 // URI http://localhost:3000/api/auth/callback).
 //
+// Keycloak 26 renders the login form INLINE with HTTP 200 for a fresh
+// authorize request (the form's action is the /login-actions/authenticate
+// URL); a 302 to the login page happens on resume/PAR paths. So step 2
+// below accepts either a 302 (follow Location) or a 200 (the body is the
+// login page) — see AuthorizationEndpointBase.handleBrowserAuthenticationRequest
+// + AuthenticationProcessor.authenticate() in Keycloak 26.8.2.
+//
 // A tiny cookie jar is kept manually because fetch follows cross-origin
 // redirects without carrying the Keycloak session cookies the login form
 // needs, so every step runs with `redirect: "manual"`.
@@ -82,22 +89,34 @@ export async function loginBff(
     throw new Error(`BFF login did not redirect to Keycloak: ${authorizeUrl}`);
   }
 
-  // 2. Keycloak authorize -> 302 to the login-actions/authenticate page.
+  // 2. Keycloak authorize -> the login page. Keycloak 26 renders the login
+  // form inline with HTTP 200 for a fresh authorize request (the form's
+  // action is the /login-actions/authenticate URL); a 302 to the login
+  // page happens on resume/PAR paths. Accept either.
   res = await fetchManual(authorizeUrl, jar);
-  if (res.status !== 302) {
-    throw new Error(`Keycloak authorize: expected 302, got ${res.status}`);
+  let html: string;
+  let loginPageUrl: string;
+  if (res.status === 302) {
+    loginPageUrl = resolveUrl(res.headers.get("location") ?? "", KEYCLOAK_URL);
+    // 3. GET the login page; the form's action URL carries the flow state.
+    res = await fetchManual(loginPageUrl, jar);
+    if (res.status !== 200) {
+      throw new Error(`Keycloak login page: expected 200, got ${res.status}`);
+    }
+    html = await res.text();
+  } else if (res.status === 200) {
+    // Login form rendered inline at the authorize endpoint.
+    loginPageUrl = authorizeUrl;
+    html = await res.text();
+  } else {
+    const snippet = (await res.text()).slice(0, 300);
+    throw new Error(`Keycloak authorize: expected 302 or 200, got ${res.status}: ${snippet}`);
   }
-  const loginPageUrl = resolveUrl(res.headers.get("location") ?? "", KEYCLOAK_URL);
-
-  // 3. GET the login page; the form's action URL carries the flow state.
-  res = await fetchManual(loginPageUrl, jar);
-  if (res.status !== 200) {
-    throw new Error(`Keycloak login page: expected 200, got ${res.status}`);
-  }
-  const html = await res.text();
   const actionMatch = html.match(/<form[^>]*action="([^"]+)"/i);
   if (!actionMatch) {
-    throw new Error("Keycloak login page: no <form action> found (page changed?)");
+    throw new Error(
+      `Keycloak login page: no <form action> found (page changed?): ${html.slice(0, 300)}`,
+    );
   }
   const actionUrl = resolveUrl(actionMatch[1].replaceAll("&amp;", "&"), loginPageUrl);
 
