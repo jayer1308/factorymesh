@@ -47,9 +47,25 @@ function stop(child) {
       return;
     }
     child.once("exit", resolve);
-    child.kill("SIGTERM");
+    // Kill the whole process GROUP, not just npx: `npx tsx ...` leaves the
+    // tsx server as npx's child, and killing npx alone orphans it. The
+    // orphaned server keeps running and holds the stdio pipes open, which
+    // keeps this script's event loop alive forever (the script never
+    // exits and `tail` never prints anything). The child is spawned with
+    // detached:true so it leads its own group; -pid kills the group.
+    try {
+      process.kill(-child.pid, "SIGTERM");
+    } catch {
+      child.kill("SIGTERM");
+    }
     setTimeout(() => {
-      if (child.exitCode === null) child.kill("SIGKILL");
+      if (child.exitCode === null) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          child.kill("SIGKILL");
+        }
+      }
     }, 5000).unref();
   });
 }
@@ -61,6 +77,11 @@ async function checkService({ name, port }) {
   const child = spawn("npx", ["tsx", `services/${name}/src/main.ts`], {
     cwd: ROOT,
     env,
+    // detached:true so the child leads its own process group: stop() kills
+    // the group (npx + the tsx server it spawns). Without it, killing npx
+    // alone orphans the server, which holds the stdio pipes open and this
+    // script never exits (see stop()).
+    detached: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
   let output = "";
@@ -70,10 +91,16 @@ async function checkService({ name, port }) {
   child.stderr.on("data", (chunk) => {
     output += chunk;
   });
+  const outputTail = () => output.trim().split("\n").slice(-8).join(" | ").slice(0, 600);
 
   try {
     if (!(await waitForHealth(port))) {
-      return { name, port, ok: false, detail: "/health did not return 200 within 30s" };
+      return {
+        name,
+        port,
+        ok: false,
+        detail: `/health did not return 200 within 30s :: ${outputTail()}`,
+      };
     }
 
     const res = await fetch(`http://localhost:${port}/api-json`, {
@@ -108,6 +135,10 @@ async function checkService({ name, port }) {
     return { name, port, ok: true, detail: `openapi ${doc.openapi}, title "${doc.info.title}"` };
   } finally {
     await stop(child);
+    // Defence in depth: close the pipes even if a grandchild survived the
+    // group kill, so nothing keeps this script's event loop alive.
+    child.stdout.destroy();
+    child.stderr.destroy();
   }
 }
 

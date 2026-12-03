@@ -37,18 +37,28 @@ for svc in $SERVICES; do
 SELECT format('CREATE DATABASE %I', :'db')
 WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'db')\gexec
 
--- Create the login role if it does not exist yet.
-DO $$
-BEGIN
-  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'usr') THEN
-    EXECUTE format('CREATE USER %I WITH LOGIN PASSWORD %L', :'usr', :'pw');
-  END IF;
-END
-$$;
+-- Create the login role if it does not exist yet. Generated and executed
+-- via \gexec, the same pattern as CREATE DATABASE above. NOTE: psql does
+-- NOT interpolate :'var' inside a dollar-quoted DO block — the literal
+-- text reaches the server and fails with a syntax error — so the role
+-- must be created this way, never via DO $$ ... :'usr' ... $$.
+SELECT format('CREATE USER %I WITH LOGIN PASSWORD %L', :'usr', :'pw')
+WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'usr')\gexec
 
 -- Isolate: nobody except the owning role may connect to this database.
 REVOKE CONNECT ON DATABASE :"db" FROM PUBLIC;
 GRANT CONNECT, CREATE ON DATABASE :"db" TO :"usr";
+EOSQL
+
+  # The owning role also needs USAGE + CREATE on its own database's public
+  # schema. PostgreSQL 15+ no longer lets non-owners create objects in
+  # public, and CONNECT + CREATE ON DATABASE alone does not cover it:
+  # without this grant `pnpm migrate` fails with "permission denied for
+  # schema public". This must run connected to the service database
+  # itself (the grant targets that database's public schema).
+  psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "${svc}_db" \
+    -v usr="${svc}_user" <<'EOSQL'
+GRANT USAGE, CREATE ON SCHEMA public TO :"usr";
 EOSQL
 done
 

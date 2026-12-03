@@ -4,19 +4,56 @@ Recorded 2026-12-03 by actual checks (not assumptions).
 
 ## Confirmed gaps
 
-- Docker is NOT installed in this VM (`docker: command not found`). The
-  mandatory stack needs Docker Compose (PostgreSQL 17, Redis, Mosquitto,
-  Keycloak, Mailpit, Caddy). `apt-get update` is running; the install
-  attempt follows. If Docker cannot run here (nested-container limits),
-  M0's compose verification is BLOCKED and must be recorded as such — no
-  fake "compose works" evidence. Fallback for development only: native
-  services (apt PostgreSQL/Redis/Mosquitto); Compose files stay the
-  deliverable and are verified where Docker exists.
+- **Docker daemon runs but `docker run` is BLOCKED on this VM (confirmed
+  2026-12-03, re-confirmed after the 13:34 VM restart).** dockerd 29.1.3
+  starts fine (`--iptables=false --bridge=none --storage-driver=vfs
+--data-root ~/workspace/docker-data`); all 9 pinned images pull (via
+  skopeo) and load. But every `docker run` fails in runc:
+  `unable to start container process: error spawning mount remapping
+thread: mount source thread: join container mntns: setns: operation not
+permitted` (`--privileged` fails identically). Root cause proven: a
+  Python `setns` into my OWN mount namespace fails EPERM despite
+  CAP_SYS_ADMIN effective; the shell runs under Seccomp:2 with 4 filters,
+  and the sandbox seccomp filter blocks setns(2). Namespace creation
+  works (`unshare -m` OK) but JOINING does not; every OCI runtime (runc,
+  crun) needs setns, so no container can start here. Consequence: M0
+  gate CHK-2 (compose up), CHK-3 (DB isolation via compose) and CHK-5
+  (UI smoke via compose) CANNOT pass on this VM. `docker build` RUN
+  steps cannot execute either. CI on GitHub Actions (normal runners) is
+  unaffected — the compose files and Dockerfiles remain valid
+  deliverables there. The gate result is recorded as evidence, not faked.
+  Native verification done instead (see below): PostgreSQL 16 installed
+  via apt; `init-db.sh` + all 5 service migrates + `/ready` 200 verified
+  against it.
+- **Native verification found and fixed 2 real bugs in
+  `infra/compose/init-db.sh` (2026-12-03).** (1) The role-creation
+  `DO $$ ... :'usr' ... $$` block failed: psql does NOT interpolate
+  `:'var'` inside dollar-quoted blocks, so the literal text reached the
+  server (`syntax error at or near ":"`); only the first database had
+  been created and the script aborted. Fixed by generating the CREATE
+  USER via `SELECT format(...) WHERE NOT EXISTS ... \gexec`, mirroring
+  the CREATE DATABASE pattern. (2) After the fix, every migrate failed
+  with `permission denied for schema public`: PostgreSQL 15+ no longer
+  lets non-owners create objects in `public`, and CONNECT + CREATE ON
+  DATABASE does not cover it. Fixed by granting `USAGE, CREATE ON
+SCHEMA public` to each role, connected to its own database. After
+  both fixes: all 5 databases + roles created; isolation matrix 5/5
+  own-DB connects succeed, 20/20 cross-DB connects denied (the
+  `postgres` maintenance DB is reachable by all roles, out of scope by
+  design); all 5 migrates OK (`outbox` table created); orders booted
+  with a real DATABASE_URL returns `/health` 200 and `/ready` 200
+  `{"status":"ready"}` (previously only the 503 no-DB path was
+  exercised). These bugs would have made CHK-2/CHK-3 red on GitHub
+  Actions too — they were caught here only because the native fallback
+  exists.
+- VM restarts wipe the apt-installed toolchain from the ephemeral root
+  filesystem (docker.io, skopeo, postgresql, pnpm all had to be
+  reinstalled after the 2026-12-03 13:34 restart; pnpm now lives in
+  `~/.npm-global`, which persists). Docker images survive restarts in
+  the persistent data-root (`~/workspace/docker-data`).
 - Resources are below the acceptance budget: VM reports 4 CPUs / ~8 GiB,
   cell limit 1.5 shared CPU / 6 GiB. Acceptance needs 8 vCPU / 16 GiB.
   Load profile (M8) is NOT evaluable here.
-- pnpm was missing; installed 10.34.9 via `npm install -g pnpm@10`.
-  Node v24.22.1 present. Disk 146 GiB free.
 - APOS is the 0.1.0-beta.1 release (installed 03/12). Known limitations
   from its release notes: #124 (unpinned Goal close with --json may succeed
   yet exit 3 — always check Goal state before retrying), #127 (package
