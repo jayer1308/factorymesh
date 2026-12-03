@@ -52,3 +52,5 @@ export const EventEnvelopeSchema = z.object({
   occurredAt: z.string().datetime(),
   payload: z.unknown(),
 });
+
+export * from "./catalog.js";
