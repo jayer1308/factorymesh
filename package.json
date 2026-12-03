@@ -1,0 +1,1 @@
+{"engines":{"node":">=24"},"name":"factorymesh","packageManager":"pnpm@10.34.9","private":true,"scripts":{"build":"pnpm -r run build","install:all":"pnpm install","lint":"pnpm -r run lint","test":"pnpm -r run test","typecheck":"pnpm -r run typecheck"},"version":"0.1.0"}
