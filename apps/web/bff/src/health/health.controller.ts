@@ -8,6 +8,7 @@ interface ServiceTarget {
 }
 
 const SERVICE_TARGETS: ServiceTarget[] = [
+  { name: "platform", envVar: "PLATFORM_URL", defaultUrl: "http://localhost:3008" },
   { name: "orders", envVar: "ORDERS_URL", defaultUrl: "http://localhost:3001" },
   { name: "inventory", envVar: "INVENTORY_URL", defaultUrl: "http://localhost:3002" },
   {

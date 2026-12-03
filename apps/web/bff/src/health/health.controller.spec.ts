@@ -3,6 +3,7 @@ import { HealthController } from "./health.controller.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  delete process.env.PLATFORM_URL;
   delete process.env.ORDERS_URL;
   delete process.env.INVENTORY_URL;
   delete process.env.MANUFACTURING_URL;
@@ -20,11 +21,14 @@ describe("HealthController", () => {
     });
   });
 
-  it("aggregates ok/unreachable across the 5 services in parallel", async () => {
+  it("aggregates ok/unreachable across the 6 services in parallel", async () => {
     const controller = new HealthController();
     vi.stubGlobal(
       "fetch",
       vi.fn().mockImplementation((url: string) => {
+        if (url.startsWith("http://localhost:3008")) {
+          return Promise.resolve(new Response("{}", { status: 200 }));
+        }
         if (url.startsWith("http://localhost:3001")) {
           return Promise.resolve(new Response("{}", { status: 200 }));
         }
@@ -35,8 +39,9 @@ describe("HealthController", () => {
       }),
     );
     const result = await controller.getServicesHealth();
-    expect(result.services).toHaveLength(5);
+    expect(result.services).toHaveLength(6);
     expect(result.services.map((s) => s.name)).toEqual([
+      "platform",
       "orders",
       "inventory",
       "manufacturing",
@@ -44,6 +49,8 @@ describe("HealthController", () => {
       "telemetry",
     ]);
     const byName = Object.fromEntries(result.services.map((s) => [s.name, s]));
+    expect(byName.platform.status).toBe("ok");
+    expect(byName.platform.httpStatus).toBe(200);
     expect(byName.orders.status).toBe("ok");
     expect(byName.orders.httpStatus).toBe(200);
     expect(byName.inventory.status).toBe("unreachable");
@@ -61,7 +68,8 @@ describe("HealthController", () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     const result = await controller.getServicesHealth();
-    expect(result.services[0].url).toBe("http://127.0.0.1:3999");
+    expect(result.services[1].name).toBe("orders");
+    expect(result.services[1].url).toBe("http://127.0.0.1:3999");
     expect(fetchMock).toHaveBeenCalledWith(
       "http://127.0.0.1:3999/health",
       expect.objectContaining({ signal: expect.any(AbortSignal) }),

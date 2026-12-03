@@ -1,0 +1,266 @@
+import { Readable } from "node:stream";
+import { describe, expect, it, vi } from "vitest";
+import {
+  checkTenantAccess,
+  createProxyMiddleware,
+  extractPathTenantId,
+  resolveProxyTarget,
+} from "./proxy.js";
+import { isCsrfValid } from "../auth/csrf.middleware.js";
+
+const T1 = "10000000-0000-4000-8000-000000000001";
+const T2 = "10000000-0000-4000-8000-000000000002";
+
+function mockRes(): {
+  statusCode: number;
+  body: unknown;
+  headers: Record<string, string>;
+  ended: boolean;
+  status: (code: number) => unknown;
+  json: (value: unknown) => unknown;
+  setHeader: (key: string, value: string) => void;
+  send: (value: unknown) => unknown;
+  end: () => unknown;
+} {
+  const res: ReturnType<typeof mockRes> = {
+    statusCode: 200,
+    body: undefined,
+    headers: {},
+    ended: false,
+    status(code: number) {
+      res.statusCode = code;
+      return res;
+    },
+    json(value: unknown) {
+      res.body = value;
+      return res;
+    },
+    setHeader(key: string, value: string) {
+      res.headers[key] = value;
+    },
+    send(value: unknown) {
+      res.body = value;
+      return res;
+    },
+    end() {
+      res.ended = true;
+      return res;
+    },
+  };
+  return res;
+}
+
+function mockReq(overrides: Record<string, unknown>, body?: string): unknown {
+  const stream = new Readable({ read() {} });
+  if (body !== undefined) {
+    stream.push(body);
+  }
+  stream.push(null);
+  return Object.assign(stream, {
+    method: "GET",
+    path: "/",
+    originalUrl: "/",
+    headers: {},
+    session: undefined,
+    ...overrides,
+  });
+}
+
+describe("resolveProxyTarget", () => {
+  it("routes partners to orders, items to inventory, boms to manufacturing", () => {
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/partners`)).toBe("orders");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/partners/abc`)).toBe("orders");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/items`)).toBe("inventory");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/items/x/convert`)).toBe("inventory");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/boms`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/boms/b1/versions/1`)).toBe("manufacturing");
+  });
+
+  it("routes all other tenant paths and non-tenant paths to platform", () => {
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/org-units`)).toBe("platform");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/members/me`)).toBe("platform");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/audit`)).toBe("platform");
+    expect(resolveProxyTarget("/api/v1/members/me")).toBe("platform");
+    expect(resolveProxyTarget("/api/v1/invites/abc/accept")).toBe("platform");
+  });
+
+  it("returns null outside /api/v1/", () => {
+    expect(resolveProxyTarget("/api/auth/me")).toBeNull();
+    expect(resolveProxyTarget("/health")).toBeNull();
+  });
+});
+
+describe("extractPathTenantId / checkTenantAccess", () => {
+  it("extracts the tenant from tenant-scoped paths only", () => {
+    expect(extractPathTenantId(`/api/v1/tenants/${T1}/items`)).toBe(T1);
+    expect(extractPathTenantId("/api/v1/members/me")).toBeNull();
+    expect(extractPathTenantId("/api/auth/me")).toBeNull();
+  });
+
+  it("allows matching tenant, rejects mismatch and missing selection", () => {
+    expect(checkTenantAccess(T1, T1)).toBe(true);
+    expect(checkTenantAccess(T1, T2)).toBe(false);
+    expect(checkTenantAccess(T1, null)).toBe(false);
+    expect(checkTenantAccess(T1, undefined)).toBe(false);
+    expect(checkTenantAccess(null, null)).toBe(true);
+  });
+});
+
+describe("CSRF enforcement (isCsrfValid)", () => {
+  const session = { csrfToken: "tok-123" };
+  it("allows GETs without a token", () => {
+    expect(isCsrfValid({ method: "GET", path: "/api/v1/x", session } as never)).toBe(true);
+  });
+  it("requires the matching header on mutations to /api/*", () => {
+    expect(
+      isCsrfValid({
+        method: "POST",
+        path: "/api/v1/x",
+        session,
+        header: () => "tok-123",
+      } as never),
+    ).toBe(true);
+    expect(
+      isCsrfValid({
+        method: "POST",
+        path: "/api/v1/x",
+        session,
+        header: () => "wrong",
+      } as never),
+    ).toBe(false);
+    expect(
+      isCsrfValid({
+        method: "DELETE",
+        path: "/api/v1/x",
+        session,
+        header: () => undefined,
+      } as never),
+    ).toBe(false);
+    expect(
+      isCsrfValid({
+        method: "POST",
+        path: "/api/v1/x",
+        session: {},
+        header: () => "tok-123",
+      } as never),
+    ).toBe(false);
+  });
+  it("ignores non-API paths", () => {
+    expect(
+      isCsrfValid({ method: "POST", path: "/other", session, header: () => undefined } as never),
+    ).toBe(true);
+  });
+});
+
+describe("createProxyMiddleware", () => {
+  const session = {
+    user: { id: "00000000-0000-4000-8000-000000000002", email: "owner-t1@demo.local" },
+    accessToken: "access-123",
+    selectedTenantId: T1,
+  };
+
+  it("forwards to the right service with the session Bearer token", async () => {
+    const fetchFn = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify([{ id: "p1" }]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const middleware = createProxyMiddleware({ fetchFn });
+    const req = mockReq({
+      method: "GET",
+      path: `/api/v1/tenants/${T1}/partners`,
+      originalUrl: `/api/v1/tenants/${T1}/partners?page=1`,
+      session,
+    });
+    const res = mockRes();
+    const next = vi.fn();
+    await middleware(req as never, res as never, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchFn.mock.calls[0] as [string, Record<string, unknown>];
+    expect(url).toBe(`http://localhost:3001/api/v1/tenants/${T1}/partners?page=1`);
+    expect((init.headers as Record<string, string>).authorization).toBe("Bearer access-123");
+    expect(res.statusCode).toBe(200);
+    expect(String(res.body)).toContain("p1");
+  });
+
+  it("rejects cross-tenant paths with 403 and never calls upstream", async () => {
+    const fetchFn = vi.fn();
+    const middleware = createProxyMiddleware({ fetchFn });
+    const req = mockReq({
+      method: "GET",
+      path: `/api/v1/tenants/${T2}/items`,
+      originalUrl: `/api/v1/tenants/${T2}/items`,
+      session,
+    });
+    const res = mockRes();
+    await middleware(req as never, res as never, vi.fn());
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(403);
+    expect(res.body).toMatchObject({ code: "TENANT_FORBIDDEN" });
+  });
+
+  it("rejects unauthenticated requests with 401", async () => {
+    const fetchFn = vi.fn();
+    const middleware = createProxyMiddleware({ fetchFn });
+    const req = mockReq({
+      method: "GET",
+      path: `/api/v1/tenants/${T1}/items`,
+      originalUrl: `/api/v1/tenants/${T1}/items`,
+      session: {},
+    });
+    const res = mockRes();
+    await middleware(req as never, res as never, vi.fn());
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(401);
+    expect(res.body).toMatchObject({ code: "UNAUTHORIZED" });
+  });
+
+  it("passes non-/api/v1 paths to next()", async () => {
+    const fetchFn = vi.fn();
+    const middleware = createProxyMiddleware({ fetchFn });
+    const req = mockReq({ method: "GET", path: "/api/auth/me", originalUrl: "/api/auth/me" });
+    const res = mockRes();
+    const next = vi.fn();
+    await middleware(req as never, res as never, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("forwards a POST body and returns the upstream status", async () => {
+    const fetchFn = vi.fn().mockResolvedValue(new Response("", { status: 201 }));
+    const middleware = createProxyMiddleware({ fetchFn });
+    const req = mockReq(
+      {
+        method: "POST",
+        path: `/api/v1/tenants/${T1}/items`,
+        originalUrl: `/api/v1/tenants/${T1}/items`,
+        headers: { "content-type": "application/json" },
+        session,
+      },
+      JSON.stringify({ code: "FM-01", name: "Bo dieu khien", baseUom: "cai" }),
+    );
+    const res = mockRes();
+    await middleware(req as never, res as never, vi.fn());
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    const [, init] = fetchFn.mock.calls[0] as [string, Record<string, unknown>];
+    expect(Buffer.from(init.body as Uint8Array).toString("utf8")).toContain("FM-01");
+    expect(res.statusCode).toBe(201);
+  });
+
+  it("returns 502 when the upstream is unreachable", async () => {
+    const fetchFn = vi.fn().mockRejectedValue(new Error("connect ECONNREFUSED"));
+    const middleware = createProxyMiddleware({ fetchFn });
+    const req = mockReq({
+      method: "GET",
+      path: `/api/v1/tenants/${T1}/boms`,
+      originalUrl: `/api/v1/tenants/${T1}/boms`,
+      session,
+    });
+    const res = mockRes();
+    await middleware(req as never, res as never, vi.fn());
+    expect(res.statusCode).toBe(502);
+    expect(res.body).toMatchObject({ code: "UPSTREAM_UNREACHABLE" });
+  });
+});
