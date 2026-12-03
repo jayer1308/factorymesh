@@ -149,11 +149,10 @@ async function checkService({ name, port }) {
 // MODULE_NOT_FOUND).
 function buildContracts() {
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      "pnpm",
-      ["--filter", "@factorymesh/contracts", "run", "build"],
-      { cwd: ROOT, stdio: "inherit" },
-    );
+    const child = spawn("pnpm", ["--filter", "@factorymesh/contracts", "run", "build"], {
+      cwd: ROOT,
+      stdio: "inherit",
+    });
     child.on("error", reject);
     child.on("exit", (code) => {
       if (code === 0) resolve();
