@@ -32,9 +32,7 @@ function joinUrl(baseUrl: string, path: string): string {
  * `baseUrl` is the BFF origin ("" for same-origin in the browser).
  * Throws ApiClientError on non-2xx responses.
  */
-export async function getServicesHealth(
-  baseUrl: string,
-): Promise<ServicesHealthResponse> {
+export async function getServicesHealth(baseUrl: string): Promise<ServicesHealthResponse> {
   const response = await fetchJson(joinUrl(baseUrl, "/api/services/health"), 5000);
   if (!response.ok) {
     throw new ApiClientError(
@@ -51,10 +49,7 @@ export async function getHealth(
 ): Promise<{ service: string; status: string; version: string }> {
   const response = await fetchJson(joinUrl(baseUrl, "/health"), 5000);
   if (!response.ok) {
-    throw new ApiClientError(
-      `GET /health failed with status ${response.status}`,
-      response.status,
-    );
+    throw new ApiClientError(`GET /health failed with status ${response.status}`, response.status);
   }
   return (await response.json()) as {
     service: string;

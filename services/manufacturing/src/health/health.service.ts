@@ -36,8 +36,7 @@ export class HealthService implements OnModuleDestroy {
       await this.pool.query("SELECT 1");
       return { ready: true };
     } catch (err: unknown) {
-      const reason =
-        err instanceof Error ? err.message : "database check failed";
+      const reason = err instanceof Error ? err.message : "database check failed";
       return { ready: false, reason };
     }
   }

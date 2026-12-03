@@ -47,18 +47,12 @@ describe("contracts schemas", () => {
       payload: { total: 100 },
     };
     expect(EventEnvelopeSchema.parse(good).aggregateVersion).toBe(2);
-    expect(
-      EventEnvelopeSchema.safeParse({ ...good, aggregateVersion: -1 }).success,
-    ).toBe(false);
-    expect(
-      EventEnvelopeSchema.safeParse({ ...good, eventVersion: 0 }).success,
-    ).toBe(false);
+    expect(EventEnvelopeSchema.safeParse({ ...good, aggregateVersion: -1 }).success).toBe(false);
+    expect(EventEnvelopeSchema.safeParse({ ...good, eventVersion: 0 }).success).toBe(false);
   });
 
   it("accepts a valid API error and rejects an empty one", () => {
-    expect(ApiErrorSchema.parse({ code: "NOT_FOUND", message: "missing" }).code).toBe(
-      "NOT_FOUND",
-    );
+    expect(ApiErrorSchema.parse({ code: "NOT_FOUND", message: "missing" }).code).toBe("NOT_FOUND");
     expect(ApiErrorSchema.safeParse({ code: "", message: "" }).success).toBe(false);
     expect(ServiceHealthSchema.safeParse({ name: "", status: "ok" }).success).toBe(false);
   });

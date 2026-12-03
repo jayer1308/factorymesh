@@ -1,8 +1,5 @@
 import { Controller, Get } from "@nestjs/common";
-import type {
-  ServiceHealth,
-  ServicesHealthResponse,
-} from "@factorymesh/contracts";
+import type { ServiceHealth, ServicesHealthResponse } from "@factorymesh/contracts";
 
 interface ServiceTarget {
   name: string;

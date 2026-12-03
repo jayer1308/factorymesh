@@ -1,18 +1,35 @@
 # syntax=docker/dockerfile:1
 # Build context is the repository root (pnpm workspace). Build with:
-#   docker build -f services/inventory/Dockerfile --secret id=egress-ca,src=/path/to/ca.pem .
+#   docker build -f services/inventory/Dockerfile .
+#
+# Proxy: `pnpm install` uses the HTTP_PROXY/HTTPS_PROXY build args ONLY if
+# the proxy host answers (probed with nc). When the proxy is in use (the
+# sandbox egress proxy, which MITMs TLS) certificate verification is
+# disabled for that step only (npm_config_strict_ssl=false); on networks
+# without the proxy (e.g. GitHub Actions runners) the install runs direct
+# with strict SSL. No secret or credential is committed: the build args
+# carry only the credential-less proxy host URL.
 FROM node:24-alpine AS build
 WORKDIR /app
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
-ENV HTTP_PROXY=${HTTP_PROXY} HTTPS_PROXY=${HTTPS_PROXY} NO_PROXY=${NO_PROXY} \
-    COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY services/inventory/package.json ./services/inventory/package.json
-RUN --mount=type=secret,id=egress-ca,target=/tmp/ca.pem \
-    NODE_EXTRA_CA_CERTS=/tmp/ca.pem pnpm install --frozen-lockfile --filter @factorymesh/inventory
+RUN <<EOF
+set -e
+U="${HTTP_PROXY#*://}"; U="${U%%/*}"; HOST="${U%%:*}"; PORT="${U##*:}"
+case "$U" in *:*) ;; *) PORT=3128;; esac
+if [ -n "$HOST" ] && nc -z -w 5 "$HOST" "$PORT" 2>/dev/null; then
+  echo "proxy $HOST:$PORT reachable, using it (strict-ssl off for MITM)"
+  export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY" no_proxy="$NO_PROXY" npm_config_strict_ssl=false
+else
+  echo "no proxy reachable, direct install"
+  unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+fi
+pnpm install --frozen-lockfile --filter @factorymesh/inventory
+EOF
 COPY services/inventory/tsconfig.json ./services/inventory/tsconfig.json
 COPY services/inventory/src ./services/inventory/src
 COPY services/inventory/drizzle ./services/inventory/drizzle

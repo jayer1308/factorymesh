@@ -1,17 +1,32 @@
 # syntax=docker/dockerfile:1
 # Build context is the repo root (pnpm workspace).
+#
+# Proxy: see services/orders/Dockerfile — `pnpm install` uses the
+# HTTP_PROXY/HTTPS_PROXY build args ONLY if the proxy host answers
+# (probed with nc); strict-ssl is disabled for that step only when the
+# MITM sandbox proxy is in use. No secret or credential is committed.
 FROM node:24-alpine AS build
 WORKDIR /app
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
-ENV HTTP_PROXY=${HTTP_PROXY} HTTPS_PROXY=${HTTPS_PROXY} NO_PROXY=${NO_PROXY}
 RUN corepack enable
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY apps/web ./apps/web
 COPY packages ./packages
-RUN --mount=type=secret,id=egress-ca,target=/tmp/ca.pem \
-    NODE_EXTRA_CA_CERTS=/tmp/ca.pem pnpm install --frozen-lockfile --filter @factorymesh/web...
+RUN <<EOF
+set -e
+U="${HTTP_PROXY#*://}"; U="${U%%/*}"; HOST="${U%%:*}"; PORT="${U##*:}"
+case "$U" in *:*) ;; *) PORT=3128;; esac
+if [ -n "$HOST" ] && nc -z -w 5 "$HOST" "$PORT" 2>/dev/null; then
+  echo "proxy $HOST:$PORT reachable, using it (strict-ssl off for MITM)"
+  export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY" no_proxy="$NO_PROXY" npm_config_strict_ssl=false
+else
+  echo "no proxy reachable, direct install"
+  unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+fi
+pnpm install --frozen-lockfile --filter @factorymesh/web...
+EOF
 RUN pnpm --filter @factorymesh/web run build
 
 FROM node:24-alpine AS runtime

@@ -8,10 +8,7 @@ async function main(): Promise<void> {
     console.error("DATABASE_URL is not set");
     process.exit(1);
   }
-  const sql = readFileSync(
-    join(__dirname, "..", "drizzle", "0001_init.sql"),
-    "utf8",
-  );
+  const sql = readFileSync(join(__dirname, "..", "drizzle", "0001_init.sql"), "utf8");
   const client = new Client({ connectionString: url });
   await client.connect();
   try {

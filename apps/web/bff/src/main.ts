@@ -12,10 +12,7 @@ import { AppModule } from "./app.module.js";
  * source runs from bff/src/ (two levels below it).
  */
 function resolveSpaDir(): string {
-  const candidates = [
-    join(__dirname, "..", "dist"),
-    join(__dirname, "..", "..", "dist"),
-  ];
+  const candidates = [join(__dirname, "..", "dist"), join(__dirname, "..", "..", "dist")];
   for (const candidate of candidates) {
     if (existsSync(join(candidate, "index.html"))) {
       return candidate;
@@ -33,11 +30,7 @@ async function bootstrap(): Promise<void> {
   app.useStaticAssets(spaDir);
   // SPA fallback: any non-API GET that is not a static file serves index.html.
   app.use((req: Request, res: Response, next: NextFunction) => {
-    if (
-      req.method === "GET" &&
-      !req.path.startsWith("/api") &&
-      req.path !== "/health"
-    ) {
+    if (req.method === "GET" && !req.path.startsWith("/api") && req.path !== "/health") {
       res.sendFile(join(spaDir, "index.html"));
       return;
     }

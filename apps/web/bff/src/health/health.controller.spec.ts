@@ -58,9 +58,7 @@ describe("HealthController", () => {
   it("honours the *_URL env overrides", async () => {
     process.env.ORDERS_URL = "http://127.0.0.1:3999";
     const controller = new HealthController();
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue(new Response("{}", { status: 200 }));
+    const fetchMock = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     const result = await controller.getServicesHealth();
     expect(result.services[0].url).toBe("http://127.0.0.1:3999");

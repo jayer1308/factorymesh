@@ -15,9 +15,9 @@ describe("test-support", () => {
   });
 
   it("waitFor rejects on timeout", async () => {
-    await expect(
-      waitFor(() => false, { timeoutMs: 50, intervalMs: 5 }),
-    ).rejects.toThrow(/timed out/);
+    await expect(waitFor(() => false, { timeoutMs: 50, intervalMs: 5 })).rejects.toThrow(
+      /timed out/,
+    );
   });
 
   it("uniqueId returns distinct ids with the given prefix", () => {

@@ -1,11 +1,7 @@
 import { z } from "zod";
 
 /** Health status of a single service. */
-export const ServiceHealthStatusSchema = z.enum([
-  "ok",
-  "unreachable",
-  "not-ready",
-]);
+export const ServiceHealthStatusSchema = z.enum(["ok", "unreachable", "not-ready"]);
 export type ServiceHealthStatus = z.infer<typeof ServiceHealthStatusSchema>;
 
 /** One entry of the aggregated services-health response. */

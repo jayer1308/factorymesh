@@ -1,25 +1,16 @@
 import { expect, test } from "@playwright/test";
 
-const SERVICE_NAMES = [
-  "orders",
-  "inventory",
-  "manufacturing",
-  "finance",
-  "telemetry",
-];
+const SERVICE_NAMES = ["orders", "inventory", "manufacturing", "finance", "telemetry"];
 
 test("health page lists all 5 services with a status", async ({ page }) => {
   const apiResponse = page.waitForResponse(
     (response) =>
-      response.url().includes("/api/services/health") &&
-      response.request().method() === "GET",
+      response.url().includes("/api/services/health") && response.request().method() === "GET",
   );
 
   await page.goto("/");
 
-  await expect(
-    page.getByRole("heading", { name: "Tình trạng dịch vụ" }),
-  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Tình trạng dịch vụ" })).toBeVisible();
   const table = page.getByRole("table");
   await expect(table).toBeVisible();
 
@@ -28,9 +19,7 @@ test("health page lists all 5 services with a status", async ({ page }) => {
   }
 
   // Each row shows a status (Hoạt động or Không kết nối được).
-  const statusCells = await page
-    .locator("tbody tr td:nth-child(2)")
-    .allTextContents();
+  const statusCells = await page.locator("tbody tr td:nth-child(2)").allTextContents();
   expect(statusCells).toHaveLength(5);
   for (const text of statusCells) {
     expect(["Hoạt động", "Không kết nối được"]).toContain(text.trim());

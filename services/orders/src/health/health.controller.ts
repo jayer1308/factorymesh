@@ -1,10 +1,4 @@
-import {
-  Controller,
-  Get,
-  HttpException,
-  HttpStatus,
-  Inject,
-} from "@nestjs/common";
+import { Controller, Get, HttpException, HttpStatus, Inject } from "@nestjs/common";
 import { ApiOperation, ApiResponse } from "@nestjs/swagger";
 import { HealthService } from "./health.service";
 

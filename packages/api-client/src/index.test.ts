@@ -30,13 +30,8 @@ describe("api-client", () => {
   });
 
   it("throws ApiClientError on a 500 response", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(new Response("boom", { status: 500 })),
-    );
-    await expect(getServicesHealth("http://localhost:3000")).rejects.toBeInstanceOf(
-      ApiClientError,
-    );
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("boom", { status: 500 })));
+    await expect(getServicesHealth("http://localhost:3000")).rejects.toBeInstanceOf(ApiClientError);
     await expect(getServicesHealth("http://localhost:3000")).rejects.toMatchObject({
       status: 500,
     });
@@ -46,10 +41,10 @@ describe("api-client", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({ service: "web", status: "ok", version: "0.1.0" }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        ),
+        new Response(JSON.stringify({ service: "web", status: "ok", version: "0.1.0" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
       ),
     );
     const result = await getHealth("http://localhost:3000");

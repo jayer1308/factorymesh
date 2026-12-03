@@ -2,13 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { getServicesHealth } from "@factorymesh/api-client";
 import { Button } from "@factorymesh/ui";
 
-const SERVICE_NAMES = [
-  "orders",
-  "inventory",
-  "manufacturing",
-  "finance",
-  "telemetry",
-];
+const SERVICE_NAMES = ["orders", "inventory", "manufacturing", "finance", "telemetry"];
 
 function formatCheckedAt(iso: string): string {
   const date = new Date(iso);
@@ -40,12 +34,7 @@ export default function HealthPage() {
             Không thể tải trạng thái dịch vụ
             {error instanceof Error ? `: ${error.message}` : "."}
           </p>
-          <Button
-            variant="outline"
-            size="sm"
-            className="mt-3"
-            onClick={() => void refetch()}
-          >
+          <Button variant="outline" size="sm" className="mt-3" onClick={() => void refetch()}>
             Thử lại
           </Button>
         </div>
@@ -61,9 +50,7 @@ export default function HealthPage() {
               <tr className="bg-slate-100">
                 <th className="border-b border-slate-200 px-4 py-2">Dịch vụ</th>
                 <th className="border-b border-slate-200 px-4 py-2">Trạng thái</th>
-                <th className="border-b border-slate-200 px-4 py-2">
-                  Thời gian kiểm tra
-                </th>
+                <th className="border-b border-slate-200 px-4 py-2">Thời gian kiểm tra</th>
               </tr>
             </thead>
             <tbody>
@@ -81,17 +68,13 @@ export default function HealthPage() {
                               : "rounded-full bg-red-100 px-2 py-0.5 text-red-800"
                           }
                         >
-                          {service.status === "ok"
-                            ? "Hoạt động"
-                            : "Không kết nối được"}
+                          {service.status === "ok" ? "Hoạt động" : "Không kết nối được"}
                         </span>
                       ) : (
                         <span className="text-slate-400">—</span>
                       )}
                     </td>
-                    <td className="px-4 py-2 text-slate-600">
-                      {formatCheckedAt(data.checkedAt)}
-                    </td>
+                    <td className="px-4 py-2 text-slate-600">{formatCheckedAt(data.checkedAt)}</td>
                   </tr>
                 );
               })}

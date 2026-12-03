@@ -1,0 +1,35 @@
+# OpenTelemetry Collector (contrib) — M0 observability skeleton.
+# Receives OTLP (gRPC 4317 / HTTP 4318), logs everything, and exposes the
+# collected metrics for Prometheus to scrape on :8889. The health_check
+# extension answers on :13133 (the contrib image is FROM scratch, so there
+# is no in-container healthcheck; probe it from the host instead).
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+exporters:
+  logging:
+    loglevel: info
+  prometheus:
+    endpoint: 0.0.0.0:8889
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [logging]
+    metrics:
+      receivers: [otlp]
+      exporters: [logging, prometheus]
+    logs:
+      receivers: [otlp]
+      exporters: [logging]

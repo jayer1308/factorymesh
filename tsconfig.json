@@ -12,5 +12,5 @@
     "forceConsistentCasingInFileNames": true,
     "noEmit": true
   },
-  "include": ["apps/web/bff/src"]
+  "include": ["apps/web/bff/src", "services/*/src", "apps/simulator/src"]
 }
