@@ -245,7 +245,7 @@ describe("createProxyMiddleware", () => {
     await middleware(req as never, res as never, vi.fn());
     expect(fetchFn).toHaveBeenCalledTimes(1);
     const [, init] = fetchFn.mock.calls[0] as [string, Record<string, unknown>];
-    expect(String(init.body)).toContain("FM-01");
+    expect(Buffer.from(init.body as Uint8Array).toString("utf8")).toContain("FM-01");
     expect(res.statusCode).toBe(201);
   });
 
