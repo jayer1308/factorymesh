@@ -80,8 +80,11 @@ export default function CatalogPage() {
         <p className="mt-6 text-slate-600">Đang tải…</p>
       ) : !me || !me.authenticated ? (
         <p className="mt-6 text-sm text-slate-700">
-          Vui lòng <Link to="/login" className="text-slate-900 underline">đăng nhập</Link> để xem
-          danh mục.
+          Vui lòng{" "}
+          <Link to="/login" className="text-slate-900 underline">
+            đăng nhập
+          </Link>{" "}
+          để xem danh mục.
         </p>
       ) : (
         <>
@@ -125,7 +128,11 @@ function PartnerSection({ tenantId, writable }: { tenantId: string; writable: bo
   const csrf = useCsrf();
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState<Partner | null>(null);
-  const { data: partners = [], isPending, isError } = useQuery({
+  const {
+    data: partners = [],
+    isPending,
+    isError,
+  } = useQuery({
     queryKey: ["partners", tenantId],
     queryFn: () => listPartners("", tenantId),
     retry: false,
@@ -297,7 +304,11 @@ function ItemSection({ tenantId, writable }: { tenantId: string; writable: boole
   const csrf = useCsrf();
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState<Item | null>(null);
-  const { data: items = [], isPending, isError } = useQuery({
+  const {
+    data: items = [],
+    isPending,
+    isError,
+  } = useQuery({
     queryKey: ["items", tenantId],
     queryFn: () => listItems("", tenantId),
     retry: false,
@@ -473,7 +484,11 @@ function BomSection({
   const queryClient = useQueryClient();
   const [selectedBomId, setSelectedBomId] = useState<string | null>(null);
   const [viewVersion, setViewVersion] = useState<number | "">("");
-  const { data: boms = [], isPending, isError } = useQuery({
+  const {
+    data: boms = [],
+    isPending,
+    isError,
+  } = useQuery({
     queryKey: ["boms", tenantId],
     queryFn: () => listBoms("", tenantId),
     retry: false,
@@ -584,7 +599,10 @@ function BomLinesView({ bom, itemName }: { bom: BomVersion; itemName: (id: strin
       </thead>
       <tbody>
         {bom.lines.map((line, index) => (
-          <tr key={`${line.componentItemId}-${index}`} className="border-b border-slate-100 last:border-0">
+          <tr
+            key={`${line.componentItemId}-${index}`}
+            className="border-b border-slate-100 last:border-0"
+          >
             <td className="px-4 py-2">{itemName(line.componentItemId)}</td>
             <td className="px-4 py-2">{line.qty}</td>
             <td className="px-4 py-2">{line.uom}</td>
@@ -751,9 +769,7 @@ function BomDetail({
               Hủy
             </Button>
           </div>
-          {updateMutation.isError && (
-            <p className="text-sm text-red-800">Không lưu được BOM.</p>
-          )}
+          {updateMutation.isError && <p className="text-sm text-red-800">Không lưu được BOM.</p>}
         </form>
       )}
     </div>

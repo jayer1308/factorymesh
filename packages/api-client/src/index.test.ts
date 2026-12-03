@@ -117,11 +117,7 @@ describe("api-client", () => {
       ),
     );
     vi.stubGlobal("fetch", fetchMock);
-    const result = await selectTenant(
-      "",
-      "10000000-0000-4000-8000-000000000001",
-      "csrf-1",
-    );
+    const result = await selectTenant("", "10000000-0000-4000-8000-000000000001", "csrf-1");
     expect(result.selectedTenantId).toBe("10000000-0000-4000-8000-000000000001");
     const [, init] = fetchMock.mock.calls[0] as [string, Record<string, unknown>];
     expect(init.method).toBe("POST");
@@ -130,10 +126,11 @@ describe("api-client", () => {
   });
 
   it("listOrgUnits and listItems hit the BFF proxy paths", async () => {
-    const fetchMock = vi.fn().mockImplementation(
-      () =>
-        new Response("[]", { status: 200, headers: { "content-type": "application/json" } }),
-    );
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(
+        () => new Response("[]", { status: 200, headers: { "content-type": "application/json" } }),
+      );
     vi.stubGlobal("fetch", fetchMock);
     await listOrgUnits("", "10000000-0000-4000-8000-000000000001", "warehouse");
     await listItems("", "10000000-0000-4000-8000-000000000001");

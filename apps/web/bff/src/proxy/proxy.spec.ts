@@ -129,10 +129,20 @@ describe("CSRF enforcement (isCsrfValid)", () => {
       } as never),
     ).toBe(false);
     expect(
-      isCsrfValid({ method: "DELETE", path: "/api/v1/x", session, header: () => undefined } as never),
+      isCsrfValid({
+        method: "DELETE",
+        path: "/api/v1/x",
+        session,
+        header: () => undefined,
+      } as never),
     ).toBe(false);
     expect(
-      isCsrfValid({ method: "POST", path: "/api/v1/x", session: {}, header: () => "tok-123" } as never),
+      isCsrfValid({
+        method: "POST",
+        path: "/api/v1/x",
+        session: {},
+        header: () => "tok-123",
+      } as never),
     ).toBe(false);
   });
   it("ignores non-API paths", () => {

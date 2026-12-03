@@ -66,7 +66,9 @@ export async function initSessionInfrastructure(): Promise<SessionInfrastructure
 
 export function getSessionInfrastructure(): SessionInfrastructure {
   if (!infrastructure) {
-    throw new Error("Session infrastructure not initialised (call initSessionInfrastructure first)");
+    throw new Error(
+      "Session infrastructure not initialised (call initSessionInfrastructure first)",
+    );
   }
   return infrastructure;
 }

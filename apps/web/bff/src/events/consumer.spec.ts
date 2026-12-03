@@ -88,11 +88,10 @@ describe("processFactoryMeshEvent", () => {
     const redis = fakeRedis();
     const revokeUserSessions = vi.fn().mockResolvedValue([]);
     await expect(
-      processFactoryMeshEvent(
-        "platform.member.revoked",
-        envelope({ payload: { userId: USER } }),
-        { redis, revokeUserSessions },
-      ),
+      processFactoryMeshEvent("platform.member.revoked", envelope({ payload: { userId: USER } }), {
+        redis,
+        revokeUserSessions,
+      }),
     ).rejects.toThrow();
     expect(revokeUserSessions).not.toHaveBeenCalled();
     expect(redis.processed.has("evt-1")).toBe(false);
@@ -125,10 +124,14 @@ describe("processFactoryMeshEvent", () => {
     const redis = fakeRedis();
     const revokeUserSessions = vi.fn().mockResolvedValue([]);
     await expect(
-      processFactoryMeshEvent("platform.member.revoked", { eventId: "x" }, {
-        redis,
-        revokeUserSessions,
-      }),
+      processFactoryMeshEvent(
+        "platform.member.revoked",
+        { eventId: "x" },
+        {
+          redis,
+          revokeUserSessions,
+        },
+      ),
     ).rejects.toThrow(/Invalid event envelope/);
     expect(revokeUserSessions).not.toHaveBeenCalled();
   });

@@ -45,8 +45,7 @@ export function resolveProxyTarget(pathname: string): ProxyServiceName | null {
   }
   const segments = pathname.split("/").filter((s) => s.length > 0);
   // segments: ["api", "v1", "tenants", "<tenantId>", "<resource>", ...]
-  const resource =
-    segments[1] === "v1" && segments[2] === "tenants" ? segments[4] : segments[2];
+  const resource = segments[1] === "v1" && segments[2] === "tenants" ? segments[4] : segments[2];
   if (resource === "partners") {
     return "orders";
   }
@@ -154,7 +153,9 @@ export function createProxyMiddleware(options: ProxyOptions = {}) {
       });
     } catch (error) {
       console.error(`[proxy] ${target} unreachable (${upstreamUrl}):`, error);
-      res.status(502).json({ code: "UPSTREAM_UNREACHABLE", message: "Dịch vụ không kết nối được." });
+      res
+        .status(502)
+        .json({ code: "UPSTREAM_UNREACHABLE", message: "Dịch vụ không kết nối được." });
       return;
     }
     res.status(upstream.status);

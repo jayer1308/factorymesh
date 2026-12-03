@@ -133,9 +133,7 @@ export class AuthController {
     }
     const membership = session!.memberships?.find((m) => m.tenantId === parsed.data.tenantId);
     if (!membership) {
-      res
-        .status(403)
-        .json({ code: "TENANT_FORBIDDEN", message: "Không thuộc tổ chức này." });
+      res.status(403).json({ code: "TENANT_FORBIDDEN", message: "Không thuộc tổ chức này." });
       return;
     }
     session!.selectedTenantId = parsed.data.tenantId;

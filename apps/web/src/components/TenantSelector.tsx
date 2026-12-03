@@ -47,7 +47,9 @@ export default function TenantSelector({ me }: { me: AuthMeResponse }) {
       </select>
       <Button
         size="sm"
-        disabled={!tenantId || !csrf || tenantId === me.selectedTenantId || selectMutation.isPending}
+        disabled={
+          !tenantId || !csrf || tenantId === me.selectedTenantId || selectMutation.isPending
+        }
         onClick={() => {
           if (csrf) {
             selectMutation.mutate({ tenantId, csrfToken: csrf });

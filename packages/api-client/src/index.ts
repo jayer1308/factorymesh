@@ -1,8 +1,4 @@
-import type {
-  AuthMeResponse,
-  CsrfResponse,
-  ServicesHealthResponse,
-} from "@factorymesh/contracts";
+import type { AuthMeResponse, CsrfResponse, ServicesHealthResponse } from "@factorymesh/contracts";
 
 /** Org unit (branch / factory / warehouse / location), platform service. */
 export interface OrgUnit {

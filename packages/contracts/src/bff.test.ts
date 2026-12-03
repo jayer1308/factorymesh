@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  AuthMeResponseSchema,
-  CsrfResponseSchema,
-  SelectTenantRequestSchema,
-} from "./bff.js";
+import { AuthMeResponseSchema, CsrfResponseSchema, SelectTenantRequestSchema } from "./bff.js";
 
 describe("bff schemas", () => {
   it("accepts a logged-in /api/auth/me response", () => {

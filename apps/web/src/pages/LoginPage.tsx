@@ -60,9 +60,7 @@ export default function LoginPage() {
           >
             Đăng xuất
           </Button>
-          {logoutMutation.isError && (
-            <p className="text-sm text-red-800">Đăng xuất thất bại.</p>
-          )}
+          {logoutMutation.isError && <p className="text-sm text-red-800">Đăng xuất thất bại.</p>}
         </div>
       )}
     </main>

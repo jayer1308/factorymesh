@@ -107,8 +107,11 @@ export default function OrgPage() {
         <p className="mt-6 text-slate-600">Đang tải…</p>
       ) : !me || !me.authenticated ? (
         <p className="mt-6 text-sm text-slate-700">
-          Vui lòng <Link to="/login" className="text-slate-900 underline">đăng nhập</Link> để xem
-          cây tổ chức.
+          Vui lòng{" "}
+          <Link to="/login" className="text-slate-900 underline">
+            đăng nhập
+          </Link>{" "}
+          để xem cây tổ chức.
         </p>
       ) : (
         <>
@@ -303,7 +306,10 @@ function EditOrgUnitForm({
       code: unit.code,
     },
   });
-  const parents = parentOptions(unit.kind, units.filter((u) => u.id !== unit.id));
+  const parents = parentOptions(
+    unit.kind,
+    units.filter((u) => u.id !== unit.id),
+  );
   return (
     <form className="mt-3 space-y-3" onSubmit={form.handleSubmit(onSubmit)}>
       <p className="text-sm text-slate-600">

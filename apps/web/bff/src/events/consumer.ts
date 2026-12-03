@@ -144,9 +144,7 @@ let clientFactoryInstalled = false;
  * BFF. BullMQ needs a node-redis client: `createNodeRedisClient`
  * adapts it to BullMQ's IRedisClient.
  */
-export async function startEventsConsumer(
-  options: StartConsumerOptions,
-): Promise<Worker | null> {
+export async function startEventsConsumer(options: StartConsumerOptions): Promise<Worker | null> {
   const logger = options.logger ?? console;
   let client: RedisClient;
   try {

@@ -18,9 +18,7 @@ describe("PKCE", () => {
   it("generates a 43-char verifier and the matching S256 challenge", () => {
     const verifier = generateCodeVerifier();
     expect(verifier).toHaveLength(43);
-    expect(codeChallenge(verifier)).toBe(
-      createHash("sha256").update(verifier).digest("base64url"),
-    );
+    expect(codeChallenge(verifier)).toBe(createHash("sha256").update(verifier).digest("base64url"));
   });
 
   it("generates distinct states", () => {
