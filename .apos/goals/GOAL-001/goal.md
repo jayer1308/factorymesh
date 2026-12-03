@@ -1,6 +1,6 @@
 # GOAL-001 v1: Workspace, Compose, CI and skeleton/migration/healthcheck of the 5 business services exist; a clean clone brings them all up.
 
-Status: executing
+Status: verified
 
 ```json
 {
