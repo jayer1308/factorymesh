@@ -1,1 +1,30 @@
-{"engines":{"node":">=24"},"name":"factorymesh","packageManager":"pnpm@10.34.9","private":true,"scripts":{"build":"pnpm -r run build","install:all":"pnpm install","lint":"pnpm -r run lint","test":"pnpm -r run test","typecheck":"pnpm -r run typecheck"},"version":"0.1.0"}
+{
+  "devDependencies": {
+    "eslint": "^9.37.0",
+    "prettier": "^3.6.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.46.0"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "name": "factorymesh",
+  "packageManager": "pnpm@10.34.9",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "pnpm -r run build",
+    "contract": "node scripts/check-contract.mjs",
+    "e2e-smoke": "bash scripts/check-ui-smoke.sh",
+    "format": "prettier --check .",
+    "format:write": "prettier --write .",
+    "install:all": "pnpm install",
+    "integration": "bash scripts/check-compose.sh && bash scripts/check-db-isolation.sh",
+    "lint": "pnpm -r run lint",
+    "test": "pnpm -r --filter=!@factorymesh/e2e run test",
+    "typecheck": "pnpm -r run typecheck",
+    "unit": "pnpm -r --filter=!@factorymesh/e2e run test"
+  },
+  "version": "0.1.0"
+}

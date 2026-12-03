@@ -1,0 +1,321 @@
+# FactoryMesh M0 — Docker Compose stack.
+#
+# HOST NETWORKING (mandatory on this VM): the VM has no iptables and dockerd
+# runs with --iptables=false --bridge=none, so Docker cannot publish ports.
+# Every service therefore uses `network_mode: host` and listens on a distinct
+# host port (see the port map in infra/compose/README.md). Do NOT add a
+# `ports:` section to any service here — it is silently ignored with host
+# networking and would mislead readers.
+#
+# EGRESS PROXY: image pulls go through the MITM egress proxy; in-image
+# `pnpm install` steps use the proxy build args ONLY if the proxy host
+# answers (the Dockerfiles probe it with nc). The build args carry only
+# the credential-less proxy host URL (http://hatch-egress-proxy:3128);
+# the proxy password rotates, so it must never be committed. On machines
+# without that host (e.g. GitHub Actions runners) the probe fails and the
+# install runs direct with strict SSL — no secret file is needed anywhere.
+
+x-service-build: &service-build
+  args:
+    HTTP_PROXY: http://hatch-egress-proxy:3128
+    HTTPS_PROXY: http://hatch-egress-proxy:3128
+    NO_PROXY: localhost,127.0.0.1
+
+x-host-service: &host-service
+  network_mode: host
+  restart: unless-stopped
+
+services:
+  postgres:
+    <<: *host-service
+    image: postgres:17.7
+    profiles: ["core"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-factorymesh-demo}
+      POSTGRES_DB: postgres
+      ORDERS_DB_PASSWORD: ${ORDERS_DB_PASSWORD:-orders-demo}
+      INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD:-inventory-demo}
+      MANUFACTURING_DB_PASSWORD: ${MANUFACTURING_DB_PASSWORD:-manufacturing-demo}
+      FINANCE_DB_PASSWORD: ${FINANCE_DB_PASSWORD:-finance-demo}
+      TELEMETRY_DB_PASSWORD: ${TELEMETRY_DB_PASSWORD:-telemetry-demo}
+    command: postgres -c shared_buffers=64MB -c max_connections=50
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init-db.sh:/docker-entrypoint-initdb.d/01-init-db.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    <<: *host-service
+    image: redis:8.2.2
+    profiles: ["core"]
+    command: redis-server --maxmemory 128mb --maxmemory-policy allkeys-lru --appendonly no
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  mailpit:
+    <<: *host-service
+    image: axllent/mailpit:v1.34.1
+    profiles: ["core"]
+    # NOTE: the spec named mailpit/mailpit, but that namespace serves no tags
+    # through the Docker Hub API (every tag lookup 404s). axllent/mailpit is
+    # the author's image (v1.34.1 verified) and is what everyone pulls.
+    # The image is Alpine-based, so busybox wget is available for the
+    # healthcheck; the image also ships its own HEALTHCHECK (/mailpit readyz),
+    # which this explicit check replaces.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8025/ >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  keycloak:
+    <<: *host-service
+    image: keycloak/keycloak:26.8.2
+    profiles: ["core"]
+    # M0 uses start-dev for the skeleton. Production `start` mode (hostname,
+    # TLS, external database) is required before M8 acceptance (spec §16).
+    # NOTE: the Keycloak image contains no curl/wget, so the healthcheck is a
+    # bash /dev/tcp probe of the management port (9000) instead of an HTTP
+    # GET of /health/ready. The endpoint itself is still /health/ready on
+    # port 9000 (KC_HEALTH_ENABLED=true) and is what check-compose.sh curls
+    # from the host.
+    command: start-dev
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_ADMIN_USER:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD:-admin}
+      JAVA_OPTS_APPEND: -Xms256m -Xmx512m
+      KC_HEALTH_ENABLED: "true"
+      KC_METRICS_ENABLED: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9000'"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 60s
+
+  orders:
+    <<: *host-service
+    build:
+      <<: *service-build
+      context: ../..
+      dockerfile: services/orders/Dockerfile
+    profiles: ["core"]
+    environment:
+      DATABASE_URL: postgres://orders_user:${ORDERS_DB_PASSWORD:-orders-demo}@localhost:5432/orders_db
+      PORT: "3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # NOTE: the service image must provide wget (used by this healthcheck).
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3001/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  inventory:
+    <<: *host-service
+    build:
+      <<: *service-build
+      context: ../..
+      dockerfile: services/inventory/Dockerfile
+    profiles: ["core"]
+    environment:
+      DATABASE_URL: postgres://inventory_user:${INVENTORY_DB_PASSWORD:-inventory-demo}@localhost:5432/inventory_db
+      PORT: "3002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3002/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  manufacturing:
+    <<: *host-service
+    build:
+      <<: *service-build
+      context: ../..
+      dockerfile: services/manufacturing/Dockerfile
+    profiles: ["core"]
+    environment:
+      DATABASE_URL: postgres://manufacturing_user:${MANUFACTURING_DB_PASSWORD:-manufacturing-demo}@localhost:5432/manufacturing_db
+      PORT: "3003"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3003/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  finance:
+    <<: *host-service
+    build:
+      <<: *service-build
+      context: ../..
+      dockerfile: services/finance/Dockerfile
+    profiles: ["core"]
+    environment:
+      DATABASE_URL: postgres://finance_user:${FINANCE_DB_PASSWORD:-finance-demo}@localhost:5432/finance_db
+      PORT: "3004"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3004/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  telemetry:
+    <<: *host-service
+    build:
+      <<: *service-build
+      context: ../..
+      dockerfile: services/telemetry/Dockerfile
+    profiles: ["core"]
+    environment:
+      DATABASE_URL: postgres://telemetry_user:${TELEMETRY_DB_PASSWORD:-telemetry-demo}@localhost:5432/telemetry_db
+      PORT: "3005"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3005/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  web:
+    <<: *host-service
+    build:
+      <<: *service-build
+      context: ../..
+      dockerfile: apps/web/Dockerfile
+    profiles: ["core"]
+    environment:
+      ORDERS_URL: http://localhost:3001
+      INVENTORY_URL: http://localhost:3002
+      MANUFACTURING_URL: http://localhost:3003
+      FINANCE_URL: http://localhost:3004
+      TELEMETRY_URL: http://localhost:3005
+      PORT: "3000"
+    volumes:
+      - filedata:/data/files
+    depends_on:
+      orders:
+        condition: service_healthy
+      inventory:
+        condition: service_healthy
+      manufacturing:
+        condition: service_healthy
+      finance:
+        condition: service_healthy
+      telemetry:
+        condition: service_healthy
+    # NOTE: the web image must provide wget (used by this healthcheck).
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  mosquitto:
+    <<: *host-service
+    image: eclipse-mosquitto:2.0.23
+    profiles: ["iot"]
+    command: mosquitto -c /mosquitto/config/mosquitto.conf
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    healthcheck:
+      test: ["CMD", "mosquitto_pub", "-h", "localhost", "-p", "1883", "-t", "health", "-m", "ok"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  simulator:
+    <<: *host-service
+    build:
+      <<: *service-build
+      context: ../..
+      dockerfile: apps/simulator/Dockerfile
+    profiles: ["iot"]
+    environment:
+      MQTT_URL: mqtt://localhost:1883
+      SIM_PORT: "3006"
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+    # NOTE: the simulator image must provide wget (used by this healthcheck).
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3006/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  otel-collector:
+    <<: *host-service
+    image: otel/opentelemetry-collector-contrib:0.166.0
+    profiles: ["observability"]
+    # NOTE: no in-container healthcheck is possible — the contrib image is
+    # FROM scratch (only the otelcol-contrib binary + CA certs, no shell,
+    # no curl, no wget). Readiness is observable from the host at
+    # http://localhost:13133/ (health_check extension).
+    command: --config /etc/otel-collector.yaml
+    volumes:
+      - ./otel-collector.yaml:/etc/otel-collector.yaml:ro
+
+  prometheus:
+    <<: *host-service
+    image: prom/prometheus:v3.16.0
+    profiles: ["observability"]
+    # NOTE: the image is busybox-based: it has wget but no curl, so the
+    # healthcheck uses wget against /-/healthy.
+    command: --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9090/-/healthy >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  grafana:
+    <<: *host-service
+    image: grafana/grafana:12.4.16
+    profiles: ["observability"]
+    # NOTE: the image is Alpine-based: it has wget but no curl, so the
+    # healthcheck uses wget against /api/health.
+    environment:
+      GF_SERVER_HTTP_PORT: "3007"
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3007/api/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+volumes:
+  pgdata:
+  filedata:

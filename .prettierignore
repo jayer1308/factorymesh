@@ -1,0 +1,13 @@
+# APOS-managed and generated files: never reformat.
+.apos/
+.agents/
+.claude/
+# Parent-owned docs: keep byte-for-byte (README was rewritten by the
+# assignment giver on main; the acceptance docs are approved content).
+README.md
+AGENTS.md
+docs/acceptance-matrix.md
+docs/adr/ADR-004-events-saga.md
+docs/goals/
+# Generated lockfile.
+pnpm-lock.yaml

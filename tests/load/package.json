@@ -1,0 +1,15 @@
+{
+  "devDependencies": {
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "name": "@factorymesh/load",
+  "private": true,
+  "scripts": {
+    "build": "exit 0",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "version": "0.1.0"
+}
