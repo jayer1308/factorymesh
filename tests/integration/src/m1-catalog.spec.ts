@@ -98,7 +98,7 @@ describe("m1-catalog", () => {
       const badUom = await request(INVENTORY_URL)
         .post(`/api/v1/tenants/${T1}/items`)
         .set(ownerAuth)
-        .send({ code: uniqueCode("ITEM"), name: "Bad", baseUom: "thung" });
+        .send({ code: uniqueCode("ITEM"), name: "Bad", baseUom: "invalid-uom" });
       expectStatus(badUom, 400, "VALIDATION_FAILED");
 
       const deleted = await request(INVENTORY_URL)

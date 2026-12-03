@@ -1,27 +1,55 @@
 #!/bin/bash
-# FactoryMesh M0 — UI smoke gate.
+# FactoryMesh M0/M1 — UI smoke gate (CI e2e-smoke job).
 #
-# Installs dependencies if needed, installs Playwright Chromium only when no
-# chromium build is cached yet, brings the `core` profile up, waits for the
-# web BFF, runs the Playwright smoke suite (@factorymesh/e2e), prints the
+# Unconditionally installs dependencies (M0 lesson: a partial node_modules
+# must never skip the install), builds the contracts package (the BFF
+# imports its dist), installs Playwright Chromium only when no chromium
+# build is cached yet, brings the `core` profile up, waits for health
+# (web, platform, Keycloak), runs migrations + the demo seed, runs the
+# Playwright suite (@factorymesh/e2e: M0 smoke + M1 m1-ui), prints the
 # result, and always tears the stack down again (trap, `down -v`).
-# Exits non-zero on any failure.
+# The seed is required: m1-ui.spec.ts asserts on seeded org data
+# (KHO-01, NM-01, KHO-04); without it the org page is empty and every
+# UI test fails at its first assertion. Exits non-zero on any failure.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_FILE="$ROOT/infra/compose/docker-compose.yml"
+ENV_FILE="$ROOT/infra/compose/.env"
 
 cleanup() {
   docker compose -f "$COMPOSE_FILE" --profile core down -v >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
+# Demo passwords from .env when present, else the compose defaults.
+if [ -f "$ENV_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
+wait_for() {
+  local name="$1" url="$2"
+  echo "== waiting for $name =="
+  for _ in $(seq 1 120); do
+    if curl -fsS --max-time 5 "$url" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "FAIL: $name did not become ready: $url"
+  exit 1
+}
+
 cd "$ROOT"
 
-if [ ! -d "$ROOT/node_modules" ]; then
-  echo "== installing dependencies =="
-  pnpm install --frozen-lockfile
-fi
+echo "== installing dependencies =="
+pnpm install --frozen-lockfile
+
+echo "== building contracts (the BFF imports its dist) =="
+pnpm --filter @factorymesh/contracts run build
 
 # Install Playwright Chromium only when no chromium build is cached yet.
 if ! ls ~/.cache/ms-playwright 2>/dev/null | grep -qi chromium; then
@@ -34,14 +62,18 @@ fi
 echo "== bringing up core profile =="
 docker compose -f "$COMPOSE_FILE" --profile core up -d --wait --build --wait-timeout 600
 
-echo "== waiting for web :3000 =="
-for _ in $(seq 1 120); do
-  if curl -fsS --max-time 5 http://localhost:3000/health >/dev/null 2>&1; then
-    break
-  fi
-  sleep 1
-done
-curl -fsS --max-time 10 http://localhost:3000/health >/dev/null
+wait_for "web :3000/health" "http://localhost:3000/health"
+wait_for "platform :3008/health" "http://localhost:3008/health"
+wait_for "keycloak :9000/health/ready" "http://localhost:9000/health/ready"
+
+echo "== running migrations =="
+DATABASE_URL="postgres://platform_user:${PLATFORM_DB_PASSWORD:-platform-demo}@localhost:5432/platform_db" pnpm --filter @factorymesh/platform run migrate
+DATABASE_URL="postgres://orders_user:${ORDERS_DB_PASSWORD:-orders-demo}@localhost:5432/orders_db" pnpm --filter @factorymesh/orders run migrate
+DATABASE_URL="postgres://inventory_user:${INVENTORY_DB_PASSWORD:-inventory-demo}@localhost:5432/inventory_db" pnpm --filter @factorymesh/inventory run migrate
+DATABASE_URL="postgres://manufacturing_user:${MANUFACTURING_DB_PASSWORD:-manufacturing-demo}@localhost:5432/manufacturing_db" pnpm --filter @factorymesh/manufacturing run migrate
+
+echo "== seeding demo data =="
+node scripts/seed-demo.mjs
 
 echo "== running Playwright smoke suite =="
 E2E_BASE_URL=http://localhost:3000 pnpm --filter @factorymesh/e2e exec playwright test

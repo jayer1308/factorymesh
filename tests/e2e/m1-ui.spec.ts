@@ -5,19 +5,16 @@
 // the UI; an executive sees no create/edit controls; a T2 admin never
 // sees T1 data. The M0 smoke.spec.ts is untouched and must keep passing.
 //
-// UI ASSUMPTIONS (reconcile with W3's UI at merge time — this worker's
-// worktree is based at b57b891, before the BFF/UI work landed):
-//   - Org-tree page lives at /org and lists org-unit codes.
-//   - A single-tenant user lands on their tenant's tree (no manual
-//     tenant pick needed); a tenant selector, if present, defaults to
-//     the user's tenant.
-//   - The create-warehouse control is a button named like "Tạo kho" /
-//     "Thêm kho", opening a form with fields labelled code ("Mã") and
-//     name ("Tên").
+// UI FACTS (reconciled with W3's OrgPage at merge time, 2026-12-04):
+//   - Org-tree page lives at /org and lists org-unit codes in a table.
+//   - A single-tenant user lands on their tenant's tree: the BFF
+//     auto-selects the tenant at login (no manual pick needed).
+//   - The create form is always visible (no button opens it). Its kind
+//     select defaults to branch: the test selects warehouse and a parent
+//     factory, because the platform rejects a warehouse without a parent.
+//     Submit button is "Thêm đơn vị"; fields are labelled "Mã" and "Tên".
 //   - Keycloak's login page uses the standard theme ids (#username,
 //     #password, #kc-login).
-// If W3 names the route or controls differently, only the selectors in
-// this file need to change — the flow and assertions stay the same.
 import { expect, test, type Page } from "@playwright/test";
 
 const KEYCLOAK_URL = process.env.KEYCLOAK_URL ?? "http://localhost:8080";
@@ -63,22 +60,14 @@ test("admin creates a warehouse in the UI", async ({ page }) => {
   await expect(page.getByText("NM-01", { exact: true }).first()).toBeVisible();
 
   const code = `KHO-UI${Date.now().toString(36).toUpperCase()}`;
-  await page
-    .getByRole("button", { name: /tạo kho|thêm kho/i })
-    .first()
-    .click();
-  await page
-    .getByLabel(/mã|code/i)
-    .first()
-    .fill(code);
-  await page
-    .getByLabel(/tên|name/i)
-    .first()
-    .fill(`Kho ${code}`);
-  await page
-    .getByRole("button", { name: /lưu|tạo|save|create/i })
-    .first()
-    .click();
+  // The create form is always visible (no button opens it). A warehouse
+  // needs a kind and a parent factory — the platform rejects a warehouse
+  // without a parent.
+  await page.getByLabel(/loại đơn vị/i).selectOption("warehouse");
+  await page.getByLabel(/đơn vị cha/i).selectOption({ label: "Nha may 01 (NM-01)" });
+  await page.getByLabel(/mã/i).first().fill(code);
+  await page.getByLabel(/tên/i).first().fill(`Kho ${code}`);
+  await page.getByRole("button", { name: "Thêm đơn vị" }).click();
 
   await expect(page.getByText(code, { exact: true }).first()).toBeVisible();
 });
@@ -88,7 +77,7 @@ test("executive sees no create/edit controls", async ({ page }) => {
   await gotoOrg(page);
 
   await expect(page.getByText("KHO-01", { exact: true }).first()).toBeVisible();
-  await expect(page.getByRole("button", { name: /tạo kho|thêm kho/i })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /thêm đơn vị/i })).toHaveCount(0);
   await expect(page.getByRole("button", { name: /sửa|chỉnh sửa|edit/i })).toHaveCount(0);
 });
 
