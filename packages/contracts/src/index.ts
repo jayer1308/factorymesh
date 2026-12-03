@@ -56,3 +56,4 @@ export const EventEnvelopeSchema = z.object({
 export * from "./platform.js";
 export * from "./jwt.js";
 export * from "./bff.js";
+export * from "./catalog.js";
