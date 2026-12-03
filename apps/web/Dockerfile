@@ -27,7 +27,7 @@ else
 fi
 pnpm install --frozen-lockfile --filter @factorymesh/web...
 EOF
-RUN pnpm --filter @factorymesh/web run build
+RUN pnpm --filter @factorymesh/web... run build
 
 FROM node:24-alpine AS runtime
 WORKDIR /app
