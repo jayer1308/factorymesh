@@ -48,6 +48,9 @@ pnpm install --frozen-lockfile
 echo "== building test-support (integration suites import its dist) =="
 pnpm --filter @factorymesh/test-support run build
 
+echo "== building contracts (integration suites import its dist) =="
+pnpm --filter @factorymesh/contracts run build
+
 echo "== bringing up core profile =="
 docker compose -f "$COMPOSE_FILE" --profile core up -d --wait --build --wait-timeout 600
 

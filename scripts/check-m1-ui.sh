@@ -45,6 +45,9 @@ cd "$ROOT"
 echo "== installing dependencies =="
 pnpm install --frozen-lockfile
 
+echo "== building contracts (the BFF imports its dist) =="
+pnpm --filter @factorymesh/contracts run build
+
 # Install Playwright Chromium only when no chromium build is cached yet.
 if ! ls ~/.cache/ms-playwright 2>/dev/null | grep -qi chromium; then
   echo "== installing Playwright Chromium =="

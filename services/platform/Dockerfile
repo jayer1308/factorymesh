@@ -10,8 +10,9 @@
 # with strict SSL. No secret or credential is committed: the build args
 # carry only the credential-less proxy host URL.
 #
-# NOTE: unlike the other services, platform imports @factorymesh/contracts
-# at RUNTIME (validateKeycloakToken + Zod schemas), not just as types. The
+# NOTE: platform imports @factorymesh/contracts at RUNTIME
+# (validateKeycloakToken + Zod schemas), not just as types — as do the
+# orders, inventory and manufacturing services and the web BFF. The
 # runtime stage therefore also copies /app/packages/contracts (the symlink
 # target of services/platform/node_modules/@factorymesh/contracts), and the
 # build stage builds contracts before building the service.
@@ -35,7 +36,7 @@ else
   echo "no proxy reachable, direct install"
   unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
 fi
-pnpm install --frozen-lockfile --filter @factorymesh/platform
+pnpm install --frozen-lockfile
 EOF
 COPY packages/contracts/tsconfig.json ./packages/contracts/tsconfig.json
 COPY packages/contracts/src ./packages/contracts/src
