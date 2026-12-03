@@ -30,11 +30,18 @@ EOF
 RUN pnpm --filter @factorymesh/simulator run build
 
 FROM node:24-alpine AS runtime
-WORKDIR /app
+# Runtime layout mirrors the pnpm workspace: the simulator's dependencies
+# live in its OWN node_modules (apps/simulator/node_modules), symlinked
+# into the shared store at /app/node_modules/.pnpm. Copying only the root
+# node_modules leaves its deps unresolvable, so `node dist/main.js`
+# crashes with "Cannot find module" and the container exits immediately.
+# Keep both copies.
+WORKDIR /app/apps/simulator
 ENV NODE_ENV=production
+COPY --from=build /app/node_modules /app/node_modules
 COPY --from=build /app/apps/simulator/dist ./dist
 COPY --from=build /app/apps/simulator/package.json ./package.json
-COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/apps/simulator/node_modules ./node_modules
 EXPOSE 3006
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- http://localhost:3006/health || exit 1

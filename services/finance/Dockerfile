@@ -37,11 +37,18 @@ COPY services/finance/scripts ./services/finance/scripts
 RUN pnpm --filter @factorymesh/finance run build
 
 FROM node:24-alpine AS runtime
-WORKDIR /app
+# Runtime layout mirrors the pnpm workspace: each package's dependencies
+# live in its OWN node_modules (services/finance/node_modules), symlinked
+# into the shared store at /app/node_modules/.pnpm. Copying only the root
+# node_modules leaves @nestjs/* etc. unresolvable, so `node dist/main.js`
+# crashes with "Cannot find module" and the container exits immediately
+# (compose then reports the service unhealthy). Keep both copies.
+WORKDIR /app/services/finance
 ENV NODE_ENV=production
+COPY --from=build /app/node_modules /app/node_modules
 COPY --from=build /app/services/finance/dist ./dist
 COPY --from=build /app/services/finance/package.json ./package.json
-COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/services/finance/node_modules ./node_modules
 EXPOSE 3004
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
   CMD wget -q --spider http://localhost:3004/health || exit 1

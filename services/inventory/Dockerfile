@@ -37,11 +37,18 @@ COPY services/inventory/scripts ./services/inventory/scripts
 RUN pnpm --filter @factorymesh/inventory run build
 
 FROM node:24-alpine AS runtime
-WORKDIR /app
+# Runtime layout mirrors the pnpm workspace: each package's dependencies
+# live in its OWN node_modules (services/inventory/node_modules), symlinked
+# into the shared store at /app/node_modules/.pnpm. Copying only the root
+# node_modules leaves @nestjs/* etc. unresolvable, so `node dist/main.js`
+# crashes with "Cannot find module" and the container exits immediately
+# (compose then reports the service unhealthy). Keep both copies.
+WORKDIR /app/services/inventory
 ENV NODE_ENV=production
+COPY --from=build /app/node_modules /app/node_modules
 COPY --from=build /app/services/inventory/dist ./dist
 COPY --from=build /app/services/inventory/package.json ./package.json
-COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/services/inventory/node_modules ./node_modules
 EXPOSE 3002
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
   CMD wget -q --spider http://localhost:3002/health || exit 1

@@ -30,12 +30,20 @@ EOF
 RUN pnpm --filter @factorymesh/web... run build
 
 FROM node:24-alpine AS runtime
-WORKDIR /app
+# Runtime layout mirrors the pnpm workspace: the BFF's dependencies live
+# in apps/web/node_modules, symlinked into the shared store at
+# /app/node_modules/.pnpm. Copying only the root node_modules leaves
+# @nestjs/* etc. unresolvable, so `node dist-bff/main.js` crashes with
+# "Cannot find module" and the container exits immediately. Keep both
+# copies. The SPA is still served from ./dist (the BFF resolves it from
+# __dirname, so the WORKDIR change does not affect it).
+WORKDIR /app/apps/web
 ENV NODE_ENV=production
+COPY --from=build /app/node_modules /app/node_modules
 COPY --from=build /app/apps/web/dist ./dist
 COPY --from=build /app/apps/web/dist-bff ./dist-bff
 COPY --from=build /app/apps/web/package.json ./package.json
-COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/apps/web/node_modules ./node_modules
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- http://localhost:3000/health || exit 1

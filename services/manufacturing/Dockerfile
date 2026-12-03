@@ -37,11 +37,19 @@ COPY services/manufacturing/scripts ./services/manufacturing/scripts
 RUN pnpm --filter @factorymesh/manufacturing run build
 
 FROM node:24-alpine AS runtime
-WORKDIR /app
+# Runtime layout mirrors the pnpm workspace: each package's dependencies
+# live in its OWN node_modules (services/manufacturing/node_modules),
+# symlinked into the shared store at /app/node_modules/.pnpm. Copying only
+# the root node_modules leaves @nestjs/* etc. unresolvable, so
+# `node dist/main.js` crashes with "Cannot find module" and the container
+# exits immediately (compose then reports the service unhealthy). Keep both
+# copies.
+WORKDIR /app/services/manufacturing
 ENV NODE_ENV=production
+COPY --from=build /app/node_modules /app/node_modules
 COPY --from=build /app/services/manufacturing/dist ./dist
 COPY --from=build /app/services/manufacturing/package.json ./package.json
-COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/services/manufacturing/node_modules ./node_modules
 EXPOSE 3003
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
   CMD wget -q --spider http://localhost:3003/health || exit 1
