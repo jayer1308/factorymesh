@@ -39,6 +39,7 @@ services:
       MANUFACTURING_DB_PASSWORD: ${MANUFACTURING_DB_PASSWORD:-manufacturing-demo}
       FINANCE_DB_PASSWORD: ${FINANCE_DB_PASSWORD:-finance-demo}
       TELEMETRY_DB_PASSWORD: ${TELEMETRY_DB_PASSWORD:-telemetry-demo}
+      PLATFORM_DB_PASSWORD: ${PLATFORM_DB_PASSWORD:-platform-demo}
     command: postgres -c shared_buffers=64MB -c max_connections=50
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -87,7 +88,12 @@ services:
     # GET of /health/ready. The endpoint itself is still /health/ready on
     # port 9000 (KC_HEALTH_ENABLED=true) and is what check-compose.sh curls
     # from the host.
-    command: start-dev
+    # M1: the factorymesh realm (clients + demo users) is imported from
+    # ./keycloak/realm.json at startup (--import-realm reads
+    # /opt/keycloak/data/import/*.json).
+    command: start-dev --import-realm
+    volumes:
+      - ./keycloak/realm.json:/opt/keycloak/data/import/realm.json:ro
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_ADMIN_USER:-admin}
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD:-admin}
@@ -202,6 +208,28 @@ services:
       retries: 12
       start_period: 30s
 
+  platform:
+    <<: *host-service
+    build:
+      <<: *service-build
+      context: ../..
+      dockerfile: services/platform/Dockerfile
+    profiles: ["core"]
+    environment:
+      DATABASE_URL: postgres://platform_user:${PLATFORM_DB_PASSWORD:-platform-demo}@localhost:5432/platform_db
+      REDIS_URL: redis://localhost:6379
+      PORT: "3008"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # NOTE: the service image must provide wget (used by this healthcheck).
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3008/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
   web:
     <<: *host-service
     build:
@@ -215,10 +243,13 @@ services:
       MANUFACTURING_URL: http://localhost:3003
       FINANCE_URL: http://localhost:3004
       TELEMETRY_URL: http://localhost:3005
+      PLATFORM_URL: http://localhost:3008
       PORT: "3000"
     volumes:
       - filedata:/data/files
     depends_on:
+      platform:
+        condition: service_healthy
       orders:
         condition: service_healthy
       inventory:

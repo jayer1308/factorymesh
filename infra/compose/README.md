@@ -23,6 +23,7 @@ anywhere in `docker-compose.yml` — with host networking it would be ignored.
 | telemetry        | 3005                                                                            |                                  |
 | simulator health | 3006                                                                            | iot profile                      |
 | grafana          | 3007                                                                            | observability profile            |
+| platform         | 3008                                                                            | M1: tenants, org tree, members   |
 | postgres         | 5432                                                                            |                                  |
 | redis            | 6379                                                                            |                                  |
 | keycloak         | 8080                                                                            | management (health/metrics) 9000 |
@@ -43,7 +44,7 @@ docker compose -f infra/compose/docker-compose.yml --profile core --profile iot 
 Profiles:
 
 - `core` — web, keycloak, orders, inventory, manufacturing, finance,
-  telemetry, postgres, redis, mailpit.
+  telemetry, platform, postgres, redis, mailpit.
 - `iot` — adds mosquitto, simulator.
 - `observability` — adds otel-collector, prometheus, grafana.
 

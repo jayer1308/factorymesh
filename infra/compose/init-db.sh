@@ -24,7 +24,7 @@ set -e
 : "${POSTGRES_USER:=postgres}"
 : "${POSTGRES_DB:=postgres}"
 
-SERVICES="orders inventory manufacturing finance telemetry"
+SERVICES="orders inventory manufacturing finance telemetry platform"
 
 for svc in $SERVICES; do
   pw_var="$(printf '%s_DB_PASSWORD' "$(printf '%s' "$svc" | tr 'a-z' 'A-Z')")"
