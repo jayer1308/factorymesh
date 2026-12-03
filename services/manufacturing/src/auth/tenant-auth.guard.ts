@@ -10,15 +10,15 @@ import {
 import { Reflector } from "@nestjs/core";
 import type { MembershipClient } from "./membership-client";
 import { MembershipCheckError } from "./membership-client";
-import type { KeycloakTokenPayload } from "./validate-keycloak-token.stub";
-import { validateKeycloakToken } from "./validate-keycloak-token.stub";
+import type { KeycloakTokenPayload } from "@factorymesh/contracts";
+import { validateKeycloakToken } from "@factorymesh/contracts";
 
 /**
  * Tenant auth guard (M1 auth model, coordinator notes).
  *
  * 1. Extract the Bearer token; missing/malformed -> 401 UNAUTHORIZED.
- * 2. Validate the Keycloak token (RS256; stubbed locally, W1's
- *    packages/contracts/src/jwt.ts at merge) -> 401 on any failure.
+ * 2. Validate the Keycloak token (RS256 via the real helper in
+ *    packages/contracts/src/jwt.ts) -> 401 on any failure.
  * 3. Check membership via the platform service (Bearer forwarded, no
  *    caching) -> 403 NOT_MEMBER when the caller is not a member.
  * 4. When the handler is marked with @RequireWrite(), only
@@ -29,8 +29,8 @@ import { validateKeycloakToken } from "./validate-keycloak-token.stub";
  *
  * The token validator and membership client are injectable providers so
  * unit tests can substitute stubs; production defaults are the real
- * implementations. At merge the TOKEN_VALIDATOR default becomes W1's
- * `validateKeycloakToken` from "@factorymesh/contracts".
+ * implementations (TOKEN_VALIDATOR defaults to the real
+ * `validateKeycloakToken` from "@factorymesh/contracts").
  */
 
 export const TOKEN_VALIDATOR = "TOKEN_VALIDATOR";

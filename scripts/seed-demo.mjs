@@ -344,10 +344,25 @@ async function itemId(client, tenantId, code) {
   return res.rows[0].id;
 }
 
-async function seedManufacturing(client) {
-  const fm01Id = await itemId(client, T1, "FM-01");
-  const fm02Id = await itemId(client, T1, "FM-02");
-  const fm03Id = await itemId(client, T1, "FM-03");
+async function seedManufacturing(client, Client) {
+  // Items live in the INVENTORY database, not manufacturing: the item-id
+  // lookups must run against the inventory connection. (Before this fix
+  // they ran on the manufacturing client and the seed died here with
+  // `relation "items" does not exist`.)
+  const inventoryUrl = DATABASES.find((d) => d.key === "inventory")?.url;
+  if (!inventoryUrl) throw new Error("seed inventory database URL missing");
+  const inv = new Client({ connectionString: inventoryUrl });
+  await inv.connect();
+  let fm01Id;
+  let fm02Id;
+  let fm03Id;
+  try {
+    fm01Id = await itemId(inv, T1, "FM-01");
+    fm02Id = await itemId(inv, T1, "FM-02");
+    fm03Id = await itemId(inv, T1, "FM-03");
+  } finally {
+    await inv.end();
+  }
   const bomId = await upsertRow(client, {
     keySql: "SELECT id FROM boms WHERE tenant_id = $1 AND item_id = $2",
     keyParams: [T1, fm01Id],
@@ -488,7 +503,7 @@ async function main() {
     platform: seedPlatform,
     orders: seedOrders,
     inventory: (client) => seedInventory(client, planned),
-    manufacturing: seedManufacturing,
+    manufacturing: (client) => seedManufacturing(client, Client),
   };
   let Client;
   try {
