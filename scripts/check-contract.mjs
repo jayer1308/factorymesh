@@ -142,6 +142,27 @@ async function checkService({ name, port }) {
   }
 }
 
+// The services import @factorymesh/contracts at runtime, and the package
+// resolves to its built output (dist/index.js). Build it first so this
+// check works on a fresh checkout with no prior `pnpm build` (CI lesson,
+// M1: the contract job runs without building, and tsx then fails with
+// MODULE_NOT_FOUND).
+function buildContracts() {
+  return new Promise((resolve, reject) => {
+    const child = spawn("pnpm", ["--filter", "@factorymesh/contracts", "run", "build"], {
+      cwd: ROOT,
+      stdio: "inherit",
+    });
+    child.on("error", reject);
+    child.on("exit", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`contracts build failed with exit code ${code}`));
+    });
+  });
+}
+
+await buildContracts();
+
 const results = [];
 for (const service of SERVICES) {
   const result = await checkService(service);

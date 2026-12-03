@@ -17,6 +17,7 @@ ARG NO_PROXY
 RUN corepack enable
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY services/manufacturing/package.json ./services/manufacturing/package.json
+COPY packages/contracts/package.json ./packages/contracts/package.json
 RUN <<EOF
 set -e
 U="${HTTP_PROXY#*://}"; U="${U%%/*}"; HOST="${U%%:*}"; PORT="${U##*:}"
@@ -28,8 +29,11 @@ else
   echo "no proxy reachable, direct install"
   unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
 fi
-pnpm install --frozen-lockfile --filter @factorymesh/manufacturing
+pnpm install --frozen-lockfile
 EOF
+COPY packages/contracts/tsconfig.json ./packages/contracts/tsconfig.json
+COPY packages/contracts/src ./packages/contracts/src
+RUN pnpm --filter @factorymesh/contracts run build
 COPY services/manufacturing/tsconfig.json ./services/manufacturing/tsconfig.json
 COPY services/manufacturing/src ./services/manufacturing/src
 COPY services/manufacturing/drizzle ./services/manufacturing/drizzle
@@ -47,6 +51,7 @@ FROM node:24-alpine AS runtime
 WORKDIR /app/services/manufacturing
 ENV NODE_ENV=production
 COPY --from=build /app/node_modules /app/node_modules
+COPY --from=build /app/packages/contracts /app/packages/contracts
 COPY --from=build /app/services/manufacturing/dist ./dist
 COPY --from=build /app/services/manufacturing/package.json ./package.json
 COPY --from=build /app/services/manufacturing/node_modules ./node_modules

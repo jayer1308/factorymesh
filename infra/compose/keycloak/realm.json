@@ -1,0 +1,144 @@
+{
+  "bruteForceProtected": false,
+  "clients": [
+    {
+      "adminUrl": "http://localhost:3000",
+      "attributes": { "pkce.code.challenge.method": "S256" },
+      "clientId": "factorymesh-web",
+      "description": "FactoryMesh web app / BFF",
+      "directAccessGrantsEnabled": true,
+      "enabled": true,
+      "frontchannelLogout": true,
+      "implicitFlowEnabled": false,
+      "name": "FactoryMesh Web (BFF)",
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "redirectUris": ["http://localhost:3000/api/auth/callback"],
+      "rootUrl": "http://localhost:3000",
+      "serviceAccountsEnabled": false,
+      "standardFlowEnabled": true,
+      "webOrigins": ["http://localhost:3000"]
+    }
+  ],
+  "defaultRoles": ["default-roles-factorymesh", "offline_access", "uma_authorization"],
+  "duplicateEmailsAllowed": false,
+  "editUsernameAllowed": false,
+  "enabled": true,
+  "groups": [],
+  "loginWithEmailAllowed": true,
+  "realm": "factorymesh",
+  "registrationAllowed": false,
+  "requiredCredentials": ["password"],
+  "resetPasswordAllowed": false,
+  "roles": {
+    "client": {},
+    "realm": [
+      {
+        "clientRole": false,
+        "composite": true,
+        "composites": { "realm": ["offline_access", "uma_authorization"] },
+        "description": "${role_default-roles}",
+        "name": "default-roles-factorymesh"
+      },
+      {
+        "clientRole": false,
+        "composite": false,
+        "description": "${role_offline-access}",
+        "name": "offline_access"
+      },
+      {
+        "clientRole": false,
+        "composite": false,
+        "description": "${role_uma_authorization}",
+        "name": "uma_authorization"
+      }
+    ]
+  },
+  "sslRequired": "external",
+  "users": [
+    {
+      "clientRoles": {},
+      "credentials": [{ "temporary": false, "type": "password", "value": "demo-admin-2026" }],
+      "email": "admin@factorymesh.local",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Admin",
+      "id": "00000000-0000-4000-8000-000000000001",
+      "lastName": "Platform",
+      "realmRoles": ["default-roles-factorymesh"],
+      "username": "admin@factorymesh.local"
+    },
+    {
+      "clientRoles": {},
+      "credentials": [{ "temporary": false, "type": "password", "value": "demo-owner-2026" }],
+      "email": "owner-t1@demo.local",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Owner",
+      "id": "00000000-0000-4000-8000-000000000002",
+      "lastName": "T1",
+      "realmRoles": ["default-roles-factorymesh"],
+      "username": "owner-t1@demo.local"
+    },
+    {
+      "clientRoles": {},
+      "credentials": [{ "temporary": false, "type": "password", "value": "demo-sales-2026" }],
+      "email": "sales-t1@demo.local",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Sales",
+      "id": "00000000-0000-4000-8000-000000000003",
+      "lastName": "T1",
+      "realmRoles": ["default-roles-factorymesh"],
+      "username": "sales-t1@demo.local"
+    },
+    {
+      "clientRoles": {},
+      "credentials": [{ "temporary": false, "type": "password", "value": "demo-exec-2026" }],
+      "email": "exec-t1@demo.local",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Exec",
+      "id": "00000000-0000-4000-8000-000000000004",
+      "lastName": "T1",
+      "realmRoles": ["default-roles-factorymesh"],
+      "username": "exec-t1@demo.local"
+    },
+    {
+      "clientRoles": {},
+      "credentials": [{ "temporary": false, "type": "password", "value": "demo-owner-2026" }],
+      "email": "owner-t2@demo.local",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Owner",
+      "id": "00000000-0000-4000-8000-000000000005",
+      "lastName": "T2",
+      "realmRoles": ["default-roles-factorymesh"],
+      "username": "owner-t2@demo.local"
+    },
+    {
+      "clientRoles": {},
+      "credentials": [{ "temporary": false, "type": "password", "value": "demo-owner-2026" }],
+      "email": "owner-t3@demo.local",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Owner",
+      "id": "00000000-0000-4000-8000-000000000006",
+      "lastName": "T3",
+      "realmRoles": ["default-roles-factorymesh"],
+      "username": "owner-t3@demo.local"
+    },
+    {
+      "clientRoles": {},
+      "credentials": [{ "temporary": false, "type": "password", "value": "demo-invited-2026" }],
+      "email": "invited@demo.local",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Invited",
+      "id": "00000000-0000-4000-8000-000000000007",
+      "lastName": "User",
+      "realmRoles": ["default-roles-factorymesh"],
+      "username": "invited@demo.local"
+    }
+  ]
+}

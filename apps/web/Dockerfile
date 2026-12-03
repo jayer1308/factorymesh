@@ -25,8 +25,9 @@ else
   echo "no proxy reachable, direct install"
   unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
 fi
-pnpm install --frozen-lockfile --filter @factorymesh/web...
+pnpm install --frozen-lockfile
 EOF
+RUN pnpm --filter @factorymesh/contracts run build
 RUN pnpm --filter @factorymesh/web... run build
 
 FROM node:24-alpine AS runtime
@@ -40,6 +41,7 @@ FROM node:24-alpine AS runtime
 WORKDIR /app/apps/web
 ENV NODE_ENV=production
 COPY --from=build /app/node_modules /app/node_modules
+COPY --from=build /app/packages/contracts /app/packages/contracts
 COPY --from=build /app/apps/web/dist ./dist
 COPY --from=build /app/apps/web/dist-bff ./dist-bff
 COPY --from=build /app/apps/web/package.json ./package.json
