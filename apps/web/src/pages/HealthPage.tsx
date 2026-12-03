@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { getServicesHealth } from "@factorymesh/api-client";
 import { Button } from "@factorymesh/ui";
 
-const SERVICE_NAMES = ["orders", "inventory", "manufacturing", "finance", "telemetry"];
+const SERVICE_NAMES = ["platform", "orders", "inventory", "manufacturing", "finance", "telemetry"];
 
 function formatCheckedAt(iso: string): string {
   const date = new Date(iso);

@@ -1,0 +1,69 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { getAuthMe, getCsrfToken, logout, selectTenant } from "@factorymesh/api-client";
+import type { AuthMeResponse } from "@factorymesh/contracts";
+
+export function useAuthMe() {
+  return useQuery({
+    queryKey: ["auth-me"],
+    queryFn: () => getAuthMe(""),
+    retry: false,
+    staleTime: 30_000,
+  });
+}
+
+export function useCsrfToken(enabled: boolean) {
+  return useQuery({
+    queryKey: ["csrf"],
+    queryFn: () => getCsrfToken(""),
+    enabled,
+    retry: false,
+  });
+}
+
+export function useSelectTenant() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ tenantId, csrfToken }: { tenantId: string; csrfToken: string }) =>
+      selectTenant("", tenantId, csrfToken),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["auth-me"] });
+      void queryClient.invalidateQueries({ queryKey: ["org-units"] });
+      void queryClient.invalidateQueries({ queryKey: ["partners"] });
+      void queryClient.invalidateQueries({ queryKey: ["items"] });
+      void queryClient.invalidateQueries({ queryKey: ["boms"] });
+    },
+  });
+}
+
+export function useLogout() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (csrfToken: string) => logout("", csrfToken),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["auth-me"] });
+      void queryClient.invalidateQueries({ queryKey: ["csrf"] });
+    },
+  });
+}
+
+/** Role of the user in the currently selected tenant. */
+export function selectedRole(me: AuthMeResponse | undefined): string | undefined {
+  if (!me?.selectedTenantId) {
+    return undefined;
+  }
+  return me.memberships.find((m) => m.tenantId === me.selectedTenantId)?.role;
+}
+
+/** M1 write permission: company_admin (own tenant) or platform_admin. */
+export function canManage(me: AuthMeResponse | undefined): boolean {
+  const role = selectedRole(me);
+  return role === "company_admin" || role === "platform_admin";
+}
+
+export function selectedTenantName(me: AuthMeResponse | undefined): string | undefined {
+  if (!me?.selectedTenantId) {
+    return undefined;
+  }
+  const membership = me.memberships.find((m) => m.tenantId === me.selectedTenantId);
+  return membership?.tenantName ?? membership?.tenantCode ?? me.selectedTenantId;
+}
