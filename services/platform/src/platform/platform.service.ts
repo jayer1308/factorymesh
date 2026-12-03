@@ -960,10 +960,7 @@ export class PlatformService implements OnModuleDestroy {
    * Returns the latest revocation, or revoked=false when the user has
    * no session revocation in the tenant.
    */
-  async getMySessionRevocation(
-    userId: string,
-    tenantId: string,
-  ): Promise<SessionRevocationStatus> {
+  async getMySessionRevocation(userId: string, tenantId: string): Promise<SessionRevocationStatus> {
     const actor = await this.resolveActor(this.pool, tenantId, userId);
     if (!actor) {
       throw PlatformApiError.notMember();
@@ -983,8 +980,7 @@ export class PlatformService implements OnModuleDestroy {
     const revokedAt = rows[0].revoked_at as Date | string;
     return {
       revoked: true,
-      revokedAt:
-        revokedAt instanceof Date ? revokedAt.toISOString() : String(revokedAt),
+      revokedAt: revokedAt instanceof Date ? revokedAt.toISOString() : String(revokedAt),
     };
   }
 

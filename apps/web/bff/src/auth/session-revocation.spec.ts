@@ -1,8 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  createSessionRevocationMiddleware,
-  isSessionRevoked,
-} from "./session-revocation.js";
+import { createSessionRevocationMiddleware, isSessionRevoked } from "./session-revocation.js";
 
 const PLATFORM = "http://localhost:3008";
 const T1 = "10000000-0000-4000-8000-000000000001";
@@ -29,9 +26,7 @@ describe("isSessionRevoked", () => {
   it("returns true when the revocation is after the login", async () => {
     const fetchFn = vi
       .fn()
-      .mockResolvedValue(
-        jsonResponse({ revoked: true, revokedAt: "2026-12-04T01:00:01.000Z" }),
-      );
+      .mockResolvedValue(jsonResponse({ revoked: true, revokedAt: "2026-12-04T01:00:01.000Z" }));
     const result = await isSessionRevoked(PLATFORM, "at-1", T1, LOGIN_AT, fetchFn as never);
     expect(result).toBe(true);
   });
@@ -39,9 +34,7 @@ describe("isSessionRevoked", () => {
   it("returns false when the revocation predates the login (re-login after a revoke)", async () => {
     const fetchFn = vi
       .fn()
-      .mockResolvedValue(
-        jsonResponse({ revoked: true, revokedAt: "2026-12-04T00:59:59.000Z" }),
-      );
+      .mockResolvedValue(jsonResponse({ revoked: true, revokedAt: "2026-12-04T00:59:59.000Z" }));
     const result = await isSessionRevoked(PLATFORM, "at-1", T1, LOGIN_AT, fetchFn as never);
     expect(result).toBe(false);
   });
@@ -61,13 +54,7 @@ describe("isSessionRevoked", () => {
       vi.fn().mockRejectedValue(new Error("connect ECONNREFUSED")),
     ];
     for (const fetchFn of cases) {
-      const result = await isSessionRevoked(
-        PLATFORM,
-        "at-1",
-        T1,
-        LOGIN_AT,
-        fetchFn as never,
-      );
+      const result = await isSessionRevoked(PLATFORM, "at-1", T1, LOGIN_AT, fetchFn as never);
       expect(result).toBe(false);
     }
   });
@@ -106,11 +93,7 @@ describe("createSessionRevocationMiddleware", () => {
     const middleware = createSessionRevocationMiddleware(PLATFORM, fetchFn as never);
     const next = vi.fn();
     // Not an /api path.
-    await middleware(
-      mockReq("/org", authedSession) as never,
-      mockRes() as never,
-      next as never,
-    );
+    await middleware(mockReq("/org", authedSession) as never, mockRes() as never, next as never);
     // Unauthenticated session.
     await middleware(
       mockReq("/api/auth/me", undefined) as never,
@@ -132,11 +115,7 @@ describe("createSessionRevocationMiddleware", () => {
     const middleware = createSessionRevocationMiddleware(PLATFORM, fetchFn as never);
     const next = vi.fn();
     const res = mockRes();
-    await middleware(
-      mockReq("/api/auth/me", authedSession) as never,
-      res as never,
-      next as never,
-    );
+    await middleware(mockReq("/api/auth/me", authedSession) as never, res as never, next as never);
     expect(next).toHaveBeenCalledTimes(1);
     expect(fetchFn).toHaveBeenCalledTimes(1);
     expect(res.status).not.toHaveBeenCalled();
@@ -145,9 +124,7 @@ describe("createSessionRevocationMiddleware", () => {
   it("destroys the session and answers 401 when the revocation postdates the login", async () => {
     const fetchFn = vi
       .fn()
-      .mockResolvedValue(
-        jsonResponse({ revoked: true, revokedAt: "2026-12-04T01:00:01.000Z" }),
-      );
+      .mockResolvedValue(jsonResponse({ revoked: true, revokedAt: "2026-12-04T01:00:01.000Z" }));
     const middleware = createSessionRevocationMiddleware(PLATFORM, fetchFn as never);
     const next = vi.fn();
     const req = mockReq("/api/auth/me", authedSession);
@@ -156,8 +133,6 @@ describe("createSessionRevocationMiddleware", () => {
     expect(next).not.toHaveBeenCalled();
     expect(req.destroyMock).toHaveBeenCalledTimes(1);
     expect(res.status).toHaveBeenCalledWith(401);
-    expect(res.json).toHaveBeenCalledWith(
-      expect.objectContaining({ code: "UNAUTHORIZED" }),
-    );
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ code: "UNAUTHORIZED" }));
   });
 });

@@ -41,7 +41,9 @@ export async function isSessionRevoked(
   fetchFn: typeof fetch = fetch,
 ): Promise<boolean> {
   const base = platformUrl.replace(/\/+$/, "");
-  let res: Response;
+  // NB: `Response` here is the fetch Response, not Express's — spell it
+  // out so the Express import in this file cannot shadow it.
+  let res: Awaited<ReturnType<typeof fetch>>;
   try {
     res = await fetchFn(`${base}/api/v1/tenants/${tenantId}/sessions/me/revoked`, {
       headers: { authorization: `Bearer ${accessToken}` },
@@ -117,9 +119,7 @@ export function createSessionRevocationMiddleware(
       return;
     }
     for (const tenantId of tenantIds) {
-      if (
-        await isSessionRevoked(platformUrl, session!.accessToken, tenantId, loginAt, fetchFn)
-      ) {
+      if (await isSessionRevoked(platformUrl, session!.accessToken, tenantId, loginAt, fetchFn)) {
         const registry = getSessionRegistryOrNull();
         const userId = session!.user?.id;
         if (userId && registry) {
