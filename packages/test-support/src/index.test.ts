@@ -1,0 +1,51 @@
+import { describe, expect, it } from "vitest";
+import { isoNow, stubHealthServer, uniqueId, waitFor } from "./index.js";
+
+describe("test-support", () => {
+  it("waitFor resolves when the condition becomes true", async () => {
+    let calls = 0;
+    await waitFor(
+      () => {
+        calls += 1;
+        return calls >= 3;
+      },
+      { timeoutMs: 1000, intervalMs: 5 },
+    );
+    expect(calls).toBe(3);
+  });
+
+  it("waitFor rejects on timeout", async () => {
+    await expect(
+      waitFor(() => false, { timeoutMs: 50, intervalMs: 5 }),
+    ).rejects.toThrow(/timed out/);
+  });
+
+  it("uniqueId returns distinct ids with the given prefix", () => {
+    const a = uniqueId("tenant");
+    const b = uniqueId("tenant");
+    expect(a).not.toBe(b);
+    expect(a.startsWith("tenant-")).toBe(true);
+    expect(uniqueId().startsWith("id-")).toBe(true);
+  });
+
+  it("isoNow returns a parseable ISO timestamp", () => {
+    expect(Number.isNaN(Date.parse(isoNow()))).toBe(false);
+  });
+
+  it("stubHealthServer answers /health", async () => {
+    const stub = await stubHealthServer(0, "orders");
+    try {
+      const res = await fetch(`${stub.url}/health`);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        service: "orders",
+        status: "ok",
+        version: "0.1.0",
+      });
+      const missing = await fetch(`${stub.url}/nope`);
+      expect(missing.status).toBe(404);
+    } finally {
+      await stub.close();
+    }
+  });
+});
