@@ -23,9 +23,10 @@ vi.mock("@factorymesh/contracts", async (importOriginal) => {
       if (parts.length !== 3) {
         throw new Error("mock validator: malformed JWT");
       }
-      const payload = JSON.parse(
-        Buffer.from(parts[1], "base64url").toString("utf8"),
-      ) as Record<string, unknown>;
+      const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as Record<
+        string,
+        unknown
+      >;
       if (typeof payload.sub !== "string") {
         throw new Error("mock validator: JWT payload has no sub");
       }
@@ -134,14 +135,16 @@ describe("fetchMemberships", () => {
   });
 
   it("flags platform_admin when members/me returns a null-tenant entry", async () => {
-    const fetchFn = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify([
-          { tenantId: null, tenantCode: null, tenantName: null, role: "platform_admin" },
-        ]),
-        { status: 200, headers: { "content-type": "application/json" } },
-      ),
-    );
+    const fetchFn = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(
+          JSON.stringify([
+            { tenantId: null, tenantCode: null, tenantName: null, role: "platform_admin" },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
     const result = await fetchMemberships("http://localhost:3008", "at-1", fetchFn as never);
     expect(result).toEqual({ memberships: [], isPlatformAdmin: true });
     expect(fetchFn).toHaveBeenCalledTimes(1);

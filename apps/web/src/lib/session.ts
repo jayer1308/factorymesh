@@ -1,5 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { getAuthMe, getCsrfToken, listTenants, logout, selectTenant } from "@factorymesh/api-client";
+import {
+  getAuthMe,
+  getCsrfToken,
+  listTenants,
+  logout,
+  selectTenant,
+} from "@factorymesh/api-client";
 import type { AuthMeResponse } from "@factorymesh/contracts";
 
 export function useAuthMe() {

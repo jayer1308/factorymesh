@@ -15,8 +15,9 @@ export default function TenantSelector({ me }: { me: AuthMeResponse }) {
   const { data: tenants } = useTenants(me.isPlatformAdmin);
   const [tenantId, setTenantId] = useState(me.selectedTenantId ?? "");
 
-  const options: { tenantId: string; tenantName?: string; tenantCode?: string; role: string }[] =
-    [...me.memberships];
+  const options: { tenantId: string; tenantName?: string; tenantCode?: string; role: string }[] = [
+    ...me.memberships,
+  ];
   if (me.isPlatformAdmin && tenants) {
     for (const t of tenants) {
       if (!options.some((o) => o.tenantId === t.id)) {
