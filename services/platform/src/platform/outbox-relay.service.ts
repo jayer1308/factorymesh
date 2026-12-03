@@ -53,7 +53,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     this.running = true;
     try {
       const { rows } = await this.pool.query(
-        `SELECT id, event_id, payload FROM outbox
+        `SELECT id, event_id, event_type, payload FROM outbox
           WHERE published_at IS NULL ORDER BY created_at ASC LIMIT 100`,
       );
       let published = 0;
@@ -62,7 +62,13 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
           const queue = this.getQueue();
           const payload =
             typeof row.payload === "string" ? JSON.parse(row.payload as string) : row.payload;
-          await queue.add(payload?.eventType ?? "platform.event", payload, {
+          // The job name is the event type, and it lives in the event_type
+          // column — the envelope payload has no eventType field, so reading
+          // it from the payload always fell back to "platform.event" and the
+          // BFF consumer rejected every real event as an unknown type.
+          const jobName =
+            (row.event_type as string) || payload?.eventType || "platform.event";
+          await queue.add(jobName, payload, {
             jobId: row.event_id as string,
           });
           await this.pool.query(`UPDATE outbox SET published_at = now() WHERE id = $1`, [row.id]);
