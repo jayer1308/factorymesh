@@ -66,8 +66,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
           // column — the envelope payload has no eventType field, so reading
           // it from the payload always fell back to "platform.event" and the
           // BFF consumer rejected every real event as an unknown type.
-          const jobName =
-            (row.event_type as string) || payload?.eventType || "platform.event";
+          const jobName = (row.event_type as string) || payload?.eventType || "platform.event";
           await queue.add(jobName, payload, {
             jobId: row.event_id as string,
           });

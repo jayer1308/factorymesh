@@ -68,9 +68,7 @@ describe("OutboxRelayService.relayOnce", () => {
   it("falls back to the payload eventType when the column is empty", async () => {
     mockAdd.mockClear();
     const payload = { ...ENVELOPE, eventType: "platform.member.role_changed" };
-    const { pool } = makePool([
-      { id: "row-2", event_id: "evt-2", event_type: "", payload },
-    ]);
+    const { pool } = makePool([{ id: "row-2", event_id: "evt-2", event_type: "", payload }]);
     const relay = new OutboxRelayService(pool as never);
     const published = await relay.relayOnce();
     expect(published).toBe(1);
