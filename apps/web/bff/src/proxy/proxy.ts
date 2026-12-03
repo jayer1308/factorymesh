@@ -124,9 +124,7 @@ export function createProxyMiddleware(options: ProxyOptions = {}) {
       return;
     }
     const pathTenantId = extractPathTenantId(fullPath);
-    if (
-      !checkTenantAccess(pathTenantId, session.selectedTenantId, session.isPlatformAdmin)
-    ) {
+    if (!checkTenantAccess(pathTenantId, session.selectedTenantId, session.isPlatformAdmin)) {
       res.status(403).json({ code: "TENANT_FORBIDDEN", message: "Không thuộc tổ chức này." });
       return;
     }
