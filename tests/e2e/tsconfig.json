@@ -9,5 +9,5 @@
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["playwright.config.ts", "smoke.spec.ts"]
+  "include": ["playwright.config.ts", "smoke.spec.ts", "m1-ui.spec.ts"]
 }

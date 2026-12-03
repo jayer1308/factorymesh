@@ -13,6 +13,9 @@
   "packageManager": "pnpm@10.34.9",
   "private": true,
   "type": "module",
+  "dependencies": {
+    "pg": "^8.16.3"
+  },
   "scripts": {
     "build": "pnpm -r run build",
     "contract": "node scripts/check-contract.mjs",
@@ -20,7 +23,7 @@
     "format": "prettier --check .",
     "format:write": "prettier --write .",
     "install:all": "pnpm install",
-    "integration": "bash scripts/check-compose.sh && bash scripts/check-db-isolation.sh",
+    "integration": "bash scripts/check-compose.sh && bash scripts/check-db-isolation.sh && bash scripts/check-m1-integration.sh",
     "lint": "pnpm -r run lint",
     "test": "pnpm -r --filter=!@factorymesh/e2e run test",
     "typecheck": "pnpm -r run typecheck",

@@ -6,6 +6,12 @@ settings:
 
 catalogs:
   default:
+    '@types/supertest':
+      specifier: ^6.0.3
+      version: 6.0.3
+    supertest:
+      specifier: ^7.1.4
+      version: 7.3.2
     typescript:
       specifier: ^5.9.3
       version: 5.9.3
@@ -16,6 +22,10 @@ catalogs:
 importers:
 
   .:
+    dependencies:
+      pg:
+        specifier: ^8.16.3
+        version: 8.23.1
     devDependencies:
       eslint:
         specifier: ^9.37.0
@@ -613,6 +623,39 @@ importers:
       typescript-eslint:
         specifier: ^8.44.0
         version: 8.74.0(eslint@9.39.5(jiti@2.7.0))(typescript@5.9.3)
+
+  tests/integration:
+    devDependencies:
+      '@eslint/js':
+        specifier: ^9.36.0
+        version: 9.39.5
+      '@factorymesh/test-support':
+        specifier: workspace:*
+        version: link:../../packages/test-support
+      '@types/node':
+        specifier: ^24.3.0
+        version: 24.19.4
+      '@types/supertest':
+        specifier: 'catalog:'
+        version: 6.0.3
+      bullmq:
+        specifier: ^5.34.0
+        version: 5.81.6
+      eslint:
+        specifier: ^9.36.0
+        version: 9.39.5(jiti@2.7.0)
+      supertest:
+        specifier: 'catalog:'
+        version: 7.3.2
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      typescript-eslint:
+        specifier: ^8.44.0
+        version: 8.74.0(eslint@9.39.5(jiti@2.7.0))(typescript@5.9.3)
+      vitest:
+        specifier: 'catalog:'
+        version: 3.2.7(@types/node@24.19.4)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15)
 
   tests/load:
     devDependencies:

@@ -1,5 +1,7 @@
 import http from "node:http";
 
+export * from "./auth.js";
+
 export interface WaitForOptions {
   timeoutMs?: number;
   intervalMs?: number;
