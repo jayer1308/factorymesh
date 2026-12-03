@@ -7,6 +7,8 @@ import type { NestExpressApplication } from "@nestjs/platform-express";
 import type { NextFunction, Request, Response } from "express";
 import { AppModule } from "./app.module.js";
 import { createCsrfMiddleware } from "./auth/csrf.middleware.js";
+import { platformUrl } from "./auth/auth.controller.js";
+import { createSessionRevocationMiddleware } from "./auth/session-revocation.js";
 import { startEventsConsumer } from "./events/consumer.js";
 import { createProxyMiddleware } from "./proxy/proxy.js";
 import { initSessionInfrastructure, redisUrl } from "./session-store.js";
@@ -37,7 +39,7 @@ async function bootstrap(): Promise<void> {
   const port = Number(process.env.PORT ?? "3000");
   const spaDir = resolveSpaDir();
 
-  // Middleware order matters: session -> CSRF -> proxy -> Nest routes.
+  // Middleware order matters: session -> revocation -> CSRF -> proxy -> Nest routes.
   app.use(
     session({
       store: infra.store,
@@ -58,6 +60,10 @@ async function bootstrap(): Promise<void> {
       },
     }),
   );
+  // Synchronous revocation check (AC-3): a session revoke must take
+  // effect on the very next request, which the async outbox -> BullMQ ->
+  // consumer path cannot guarantee (the relay polls every 2s).
+  app.use(createSessionRevocationMiddleware(platformUrl()));
   app.use(createCsrfMiddleware());
   app.use(createProxyMiddleware());
 

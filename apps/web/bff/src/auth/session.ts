@@ -28,6 +28,13 @@ export type BffSession = Session & {
   selectedTenantId?: string | null;
   csrfToken?: string;
   pkce?: { verifier: string; state: string };
+  /**
+   * ISO timestamp of the login that created this session (set in the
+   * OIDC callback). The revocation middleware compares it with the
+   * platform's latest session-revocation time: a session created before
+   * the revoke is dead, a session created after it (re-login) lives.
+   */
+  loginAt?: string;
 };
 
 export function isAuthenticated(session: BffSession | undefined | null): boolean {

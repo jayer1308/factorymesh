@@ -29,6 +29,7 @@ import {
   type MyMembershipsEntry,
   type OrgUnit,
   type Role,
+  type SessionRevocationStatus,
   type Tenant,
 } from "@factorymesh/contracts";
 import { JwtAuthGuard, type RequestUser } from "./auth.guard";
@@ -307,6 +308,18 @@ export class PlatformController {
       reason,
     });
     return { revoked: true };
+  }
+
+  @Get("tenants/:tenantId/sessions/me/revoked")
+  @ApiOperation({
+    summary:
+      "Caller's own session-revocation status in the tenant (used by the BFF on every authenticated request)",
+  })
+  async getMySessionRevocation(
+    @Req() req: AuthedRequest,
+    @Param("tenantId") tenantId: string,
+  ): Promise<SessionRevocationStatus> {
+    return this.platform.getMySessionRevocation(req.user.userId, tenantId);
   }
 
   @Get("tenants/:tenantId/audit")

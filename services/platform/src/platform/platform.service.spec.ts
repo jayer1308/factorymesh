@@ -225,6 +225,84 @@ describe("PlatformService (stubbed pool)", () => {
     expect(clientCalls.some((c) => c.text.includes("INSERT INTO org_units"))).toBe(false);
     await service.onModuleDestroy();
   });
+
+  it("revokeSessions writes the session_revocations row in the SAME transaction", async () => {
+    const { service, pool, clientCalls } = makeStub(
+      (text) => (text.includes("FROM memberships") ? [actorRow(ADMIN, "company_admin")] : []),
+      (text) => {
+        if (text.includes("FROM memberships")) {
+          return [{ id: MEMBER_ID }];
+        }
+        return [];
+      },
+    );
+
+    await service.revokeSessions(ADMIN, T1, SALES, {
+      reason: "test revoke",
+      correlationId: "corr-1",
+    });
+
+    expect(pool.connect).toHaveBeenCalledTimes(1);
+    const texts = clientCalls.map((c) => c.text);
+    expect(texts[0]).toBe("BEGIN");
+    expect(texts[texts.length - 1]).toBe("COMMIT");
+    // Audit + session_revocations + outbox inserts, all on that client, before COMMIT.
+    const audits = auditInserts(clientCalls);
+    expect(audits).toHaveLength(1);
+    expect(audits[0].params[3]).toBe("session.revoked");
+    const revocations = clientCalls.filter((c) =>
+      c.text.includes("INSERT INTO session_revocations"),
+    );
+    expect(revocations).toHaveLength(1);
+    expect(revocations[0].params).toEqual([T1, SALES, "test revoke", "corr-1"]);
+    const outbox = outboxInserts(clientCalls);
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0].params[3]).toBe("platform.member.revoked");
+    expect(clientCalls.indexOf(revocations[0])).toBeLessThan(texts.length - 1);
+    await service.onModuleDestroy();
+  });
+});
+
+describe("PlatformService.getMySessionRevocation", () => {
+  function stubWithRevocation(revokedAt: Date | null) {
+    return makeStub(
+      (text) => {
+        if (text.includes("FROM memberships")) {
+          return [actorRow(SALES, "sales")];
+        }
+        if (text.includes("FROM session_revocations")) {
+          return revokedAt === null ? [] : [{ revoked_at: revokedAt }];
+        }
+        return [];
+      },
+      () => [],
+    );
+  }
+
+  it("returns the latest revocation time when one exists", async () => {
+    const { service } = stubWithRevocation(new Date("2026-12-04T01:00:00.000Z"));
+    const status = await service.getMySessionRevocation(SALES, T1);
+    expect(status).toEqual({ revoked: true, revokedAt: "2026-12-04T01:00:00.000Z" });
+    await service.onModuleDestroy();
+  });
+
+  it("returns revoked=false when the user has no session revocation", async () => {
+    const { service } = stubWithRevocation(null);
+    const status = await service.getMySessionRevocation(SALES, T1);
+    expect(status).toEqual({ revoked: false, revokedAt: null });
+    await service.onModuleDestroy();
+  });
+
+  it("a non-member gets NOT_MEMBER", async () => {
+    const { service } = makeStub(
+      () => [],
+      () => [],
+    );
+    await expect(service.getMySessionRevocation("stranger", T1)).rejects.toMatchObject({
+      code: "NOT_MEMBER",
+    });
+    await service.onModuleDestroy();
+  });
 });
 
 describe("PlatformService.listMyMemberships", () => {

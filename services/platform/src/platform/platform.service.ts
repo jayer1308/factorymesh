@@ -13,6 +13,7 @@ import {
   type OrgUnit,
   type OrgUnitKind,
   type Role,
+  type SessionRevocationStatus,
   type Tenant,
   type UpdateOrgUnit,
   type UpdateTenant,
@@ -909,6 +910,18 @@ export class PlatformService implements OnModuleDestroy {
         reason: opts.reason ?? null,
         correlationId: opts.correlationId,
       });
+      // Durable read model for the revocation, in the SAME transaction:
+      // the BFF checks this table synchronously on each authenticated
+      // request, so the revocation takes effect on the very next request
+      // (AC-3) instead of waiting for the async outbox -> BullMQ ->
+      // consumer path. The outbox event below remains the durable
+      // propagation; this row is the synchronous read model for it.
+      await client.query(
+        `INSERT INTO session_revocations
+           (tenant_id, keycloak_user_id, reason, correlation_id)
+         VALUES ($1, $2, $3, $4)`,
+        [tenantId, targetUserId, opts.reason ?? null, opts.correlationId ?? null],
+      );
       // Outbox IN THE SAME TRANSACTION; the BFF consumer deletes the
       // user's sessions when it processes this event.
       await this.insertOutbox(client, {
@@ -937,6 +950,42 @@ export class PlatformService implements OnModuleDestroy {
       throw PlatformApiError.sessionRevoked();
     }
     return { userId, tenantId, role: actor.role };
+  }
+
+  /**
+   * The caller's own session-revocation status in a tenant (GET
+   * /tenants/:tenantId/sessions/me/revoked, used by the BFF on every
+   * authenticated request). A revoked membership throws SESSION_REVOKED,
+   * like getMyMembership — the BFF treats that as a dead session too.
+   * Returns the latest revocation, or revoked=false when the user has
+   * no session revocation in the tenant.
+   */
+  async getMySessionRevocation(
+    userId: string,
+    tenantId: string,
+  ): Promise<SessionRevocationStatus> {
+    const actor = await this.resolveActor(this.pool, tenantId, userId);
+    if (!actor) {
+      throw PlatformApiError.notMember();
+    }
+    if (actor.status === "revoked") {
+      throw PlatformApiError.sessionRevoked();
+    }
+    const { rows } = await this.pool.query(
+      `SELECT revoked_at FROM session_revocations
+        WHERE tenant_id = $1 AND keycloak_user_id = $2
+        ORDER BY revoked_at DESC LIMIT 1`,
+      [tenantId, userId],
+    );
+    if (rows.length === 0) {
+      return { revoked: false, revokedAt: null };
+    }
+    const revokedAt = rows[0].revoked_at as Date | string;
+    return {
+      revoked: true,
+      revokedAt:
+        revokedAt instanceof Date ? revokedAt.toISOString() : String(revokedAt),
+    };
   }
 
   /**

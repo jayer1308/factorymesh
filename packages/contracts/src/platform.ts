@@ -205,6 +205,19 @@ export const RevokeSessionSchema = z.object({
 });
 export type RevokeSession = z.infer<typeof RevokeSessionSchema>;
 
+/**
+ * Caller's own session-revocation status in a tenant
+ * (GET /tenants/:tenantId/sessions/me/revoked). `revokedAt` is the latest
+ * revocation time, null when the user has no session revocation in the
+ * tenant. The BFF compares it with the session's login time so a
+ * revocation takes effect on the very next request (AC-3).
+ */
+export const SessionRevocationStatusSchema = z.object({
+  revoked: z.boolean(),
+  revokedAt: z.string().datetime().nullable(),
+});
+export type SessionRevocationStatus = z.infer<typeof SessionRevocationStatusSchema>;
+
 /** platform.member.revoked v1 payload. */
 export const PlatformMemberRevokedPayloadSchema = z.object({
   tenantId: z.string().uuid(),

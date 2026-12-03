@@ -83,6 +83,10 @@ export class AuthController {
       session.refreshToken = tokens.refresh_token;
       session.memberships = memberships;
       session.isPlatformAdmin = isPlatformAdmin;
+      // Login time: the revocation middleware kills sessions created
+      // before a session revocation, and lets re-logins (created after
+      // the revoke) through.
+      session.loginAt = new Date().toISOString();
       // Auto-select when the user belongs to exactly one tenant.
       session.selectedTenantId =
         memberships.length === 1 ? memberships[0].tenantId : (session.selectedTenantId ?? null);
