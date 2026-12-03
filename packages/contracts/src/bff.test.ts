@@ -14,6 +14,7 @@ describe("bff schemas", () => {
         },
       ],
       selectedTenantId: "10000000-0000-4000-8000-000000000001",
+      isPlatformAdmin: false,
     });
     expect(parsed.memberships).toHaveLength(1);
     expect(parsed.memberships[0].role).toBe("company_admin");
@@ -25,6 +26,7 @@ describe("bff schemas", () => {
       user: null,
       memberships: [],
       selectedTenantId: null,
+      isPlatformAdmin: false,
     });
     expect(parsed.authenticated).toBe(false);
   });

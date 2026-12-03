@@ -75,8 +75,14 @@ export function extractPathTenantId(pathname: string): string | null {
 export function checkTenantAccess(
   pathTenantId: string | null,
   selectedTenantId: string | null | undefined,
+  isPlatformAdmin = false,
 ): boolean {
   if (!pathTenantId) {
+    return true;
+  }
+  // platform_admin may administer any tenant; the downstream service
+  // re-checks the membership server-side, so this stays a UX guard.
+  if (isPlatformAdmin) {
     return true;
   }
   return selectedTenantId === pathTenantId;
@@ -118,7 +124,9 @@ export function createProxyMiddleware(options: ProxyOptions = {}) {
       return;
     }
     const pathTenantId = extractPathTenantId(fullPath);
-    if (!checkTenantAccess(pathTenantId, session.selectedTenantId)) {
+    if (
+      !checkTenantAccess(pathTenantId, session.selectedTenantId, session.isPlatformAdmin)
+    ) {
       res.status(403).json({ code: "TENANT_FORBIDDEN", message: "Không thuộc tổ chức này." });
       return;
     }

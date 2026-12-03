@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { getAuthMe, getCsrfToken, logout, selectTenant } from "@factorymesh/api-client";
+import { getAuthMe, getCsrfToken, listTenants, logout, selectTenant } from "@factorymesh/api-client";
 import type { AuthMeResponse } from "@factorymesh/contracts";
 
 export function useAuthMe() {
@@ -15,6 +15,15 @@ export function useCsrfToken(enabled: boolean) {
   return useQuery({
     queryKey: ["csrf"],
     queryFn: () => getCsrfToken(""),
+    enabled,
+    retry: false,
+  });
+}
+
+export function useTenants(enabled: boolean) {
+  return useQuery({
+    queryKey: ["tenants"],
+    queryFn: () => listTenants(""),
     enabled,
     retry: false,
   });
@@ -56,6 +65,9 @@ export function selectedRole(me: AuthMeResponse | undefined): string | undefined
 
 /** M1 write permission: company_admin (own tenant) or platform_admin. */
 export function canManage(me: AuthMeResponse | undefined): boolean {
+  if (me?.isPlatformAdmin) {
+    return true;
+  }
   const role = selectedRole(me);
   return role === "company_admin" || role === "platform_admin";
 }

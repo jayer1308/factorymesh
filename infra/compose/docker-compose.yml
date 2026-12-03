@@ -244,6 +244,9 @@ services:
       FINANCE_URL: http://localhost:3004
       TELEMETRY_URL: http://localhost:3005
       PLATFORM_URL: http://localhost:3008
+      KEYCLOAK_URL: http://localhost:8080
+      REDIS_URL: redis://localhost:6379
+      SESSION_SECRET: ${SESSION_SECRET:-fm-demo-session-secret}
       PORT: "3000"
     volumes:
       - filedata:/data/files

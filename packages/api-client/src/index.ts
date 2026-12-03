@@ -23,6 +23,13 @@ export interface OrgUnitUpdate {
   code?: string;
 }
 
+/** Tenant, platform service. */
+export interface Tenant {
+  id: string;
+  code: string;
+  name: string;
+}
+
 /** Partner (customer / supplier), orders service. */
 export interface Partner {
   id: string;
@@ -221,6 +228,11 @@ export async function selectTenant(
     body: JSON.stringify({ tenantId }),
     csrfToken,
   });
+}
+
+/** GET /api/v1/tenants (platform_admin only). */
+export async function listTenants(baseUrl: string): Promise<Tenant[]> {
+  return requestJson<Tenant[]>(baseUrl, "/api/v1/tenants");
 }
 
 /** GET /api/v1/tenants/:tenantId/org-units (optional ?kind= filter). */

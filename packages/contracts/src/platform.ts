@@ -153,6 +153,18 @@ export const MyMembershipSchema = z.object({
 });
 export type MyMembership = z.infer<typeof MyMembershipSchema>;
 
+/**
+ * One entry of GET /api/v1/members/me: an active membership of token.sub.
+ * tenantId is null for the global platform_admin membership.
+ */
+export const MyMembershipsEntrySchema = z.object({
+  tenantId: z.string().uuid().nullable(),
+  tenantCode: z.string().min(1).nullable(),
+  tenantName: z.string().min(1).nullable(),
+  role: RoleSchema,
+});
+export type MyMembershipsEntry = z.infer<typeof MyMembershipsEntrySchema>;
+
 export const InviteSchema = z.object({
   id: z.string().uuid(),
   tenantId: z.string().uuid(),

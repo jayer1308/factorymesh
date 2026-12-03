@@ -32,13 +32,20 @@ export function platformUrl(): string {
 function meResponse(req: Request): AuthMeResponse {
   const session = req.session as BffSession | undefined;
   if (!isAuthenticated(session)) {
-    return { authenticated: false, user: null, memberships: [], selectedTenantId: null };
+    return {
+      authenticated: false,
+      user: null,
+      memberships: [],
+      selectedTenantId: null,
+      isPlatformAdmin: false,
+    };
   }
   return {
     authenticated: true,
     user: session!.user ?? null,
     memberships: session!.memberships ?? [],
     selectedTenantId: session!.selectedTenantId ?? null,
+    isPlatformAdmin: session!.isPlatformAdmin ?? false,
   };
 }
 
@@ -67,11 +74,15 @@ export class AuthController {
     try {
       const tokens = await exchangeCodeForTokens(keycloakConfig(), code, pkce.verifier);
       const user = await userFromAccessToken(tokens.access_token);
-      const memberships = await fetchMemberships(platformUrl(), tokens.access_token);
+      const { memberships, isPlatformAdmin } = await fetchMemberships(
+        platformUrl(),
+        tokens.access_token,
+      );
       session.user = { id: user.id, email: user.email, name: user.name };
       session.accessToken = tokens.access_token;
       session.refreshToken = tokens.refresh_token;
       session.memberships = memberships;
+      session.isPlatformAdmin = isPlatformAdmin;
       // Auto-select when the user belongs to exactly one tenant.
       session.selectedTenantId =
         memberships.length === 1 ? memberships[0].tenantId : (session.selectedTenantId ?? null);
@@ -131,7 +142,10 @@ export class AuthController {
       res.status(400).json({ code: "VALIDATION_FAILED", message: "tenantId không hợp lệ." });
       return;
     }
-    const membership = session!.memberships?.find((m) => m.tenantId === parsed.data.tenantId);
+    const isAdmin = session!.isPlatformAdmin === true;
+    const membership = isAdmin
+      ? true
+      : session!.memberships?.find((m) => m.tenantId === parsed.data.tenantId);
     if (!membership) {
       res.status(403).json({ code: "TENANT_FORBIDDEN", message: "Không thuộc tổ chức này." });
       return;

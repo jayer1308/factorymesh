@@ -27,6 +27,8 @@ export const AuthMeResponseSchema = z.object({
   user: BffSessionUserSchema.nullable(),
   memberships: z.array(BffMembershipSchema),
   selectedTenantId: z.string().uuid().nullable(),
+  /** True when the user holds the global platform_admin membership. */
+  isPlatformAdmin: z.boolean(),
 });
 export type AuthMeResponse = z.infer<typeof AuthMeResponseSchema>;
 

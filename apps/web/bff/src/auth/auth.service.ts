@@ -1,5 +1,5 @@
 import type { BffMembership } from "@factorymesh/contracts";
-import { validateKeycloakToken } from "./token-validation.js";
+import { validateKeycloakToken } from "@factorymesh/contracts";
 
 /** Fixed demo tenant ids (coordinator contract) used only as a fallback. */
 export const KNOWN_TENANT_IDS = [
@@ -80,7 +80,7 @@ export async function userFromAccessToken(accessToken: string): Promise<SessionU
   return {
     id: claims.sub,
     email,
-    name: claims.name,
+    name: typeof claims.name === "string" ? claims.name : undefined,
   };
 }
 
@@ -100,6 +100,38 @@ function toMembership(raw: unknown): BffMembership | null {
   };
 }
 
+/** Memberships of the token owner, plus whether they hold the global platform_admin membership. */
+export interface MembershipsResult {
+  memberships: BffMembership[];
+  isPlatformAdmin: boolean;
+}
+
+/** Split raw members/me entries into tenant memberships + the platform_admin flag. */
+function collectMemberships(list: unknown[]): MembershipsResult {
+  const memberships: BffMembership[] = [];
+  let isPlatformAdmin = false;
+  for (const raw of list) {
+    const record = raw as Record<string, unknown>;
+    if (
+      record &&
+      typeof record === "object" &&
+      record.tenantId === null &&
+      record.role === "platform_admin"
+    ) {
+      isPlatformAdmin = true;
+      continue;
+    }
+    const parsed = toMembership(raw);
+    if (parsed) {
+      memberships.push(parsed);
+      if (parsed.role === "platform_admin") {
+        isPlatformAdmin = true;
+      }
+    }
+  }
+  return { memberships, isPlatformAdmin };
+}
+
 /**
  * Fetch all memberships of the token owner from the platform service.
  *
@@ -115,7 +147,7 @@ export async function fetchMemberships(
   accessToken: string,
   fetchFn: typeof fetch = fetch,
   knownTenantIds: string[] = KNOWN_TENANT_IDS,
-): Promise<BffMembership[]> {
+): Promise<MembershipsResult> {
   const headers = { authorization: `Bearer ${accessToken}` };
   const base = platformUrl.replace(/\/+$/, "");
   const primary = await fetchFn(`${base}/api/v1/members/me`, { headers });
@@ -123,24 +155,29 @@ export async function fetchMemberships(
     const body = (await primary.json()) as unknown;
     const list = Array.isArray(body) ? body : (body as { memberships?: unknown }).memberships;
     if (Array.isArray(list)) {
-      return list.map(toMembership).filter((m): m is BffMembership => m !== null);
+      return collectMemberships(list);
     }
-    return [];
+    return { memberships: [], isPlatformAdmin: false };
   }
   if (primary.status !== 404) {
     // Auth failure or platform error: do not probe further.
-    return [];
+    return { memberships: [], isPlatformAdmin: false };
   }
   const memberships: BffMembership[] = [];
+  let isPlatformAdmin = false;
   for (const tenantId of knownTenantIds) {
     const response = await fetchFn(`${base}/api/v1/tenants/${tenantId}/members/me`, { headers });
     if (!response.ok) {
       continue;
     }
-    const membership = toMembership(await response.json());
-    if (membership) {
-      memberships.push(membership);
+    const parsed = toMembership(await response.json());
+    if (!parsed) {
+      continue;
     }
+    if (parsed.role === "platform_admin") {
+      isPlatformAdmin = true;
+    }
+    memberships.push(parsed);
   }
-  return memberships;
+  return { memberships, isPlatformAdmin };
 }

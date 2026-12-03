@@ -226,3 +226,55 @@ describe("PlatformService (stubbed pool)", () => {
     await service.onModuleDestroy();
   });
 });
+
+describe("PlatformService.listMyMemberships", () => {
+  it("returns active memberships with tenant code/name (SQL filters status='active')", async () => {
+    const { service, poolCalls } = makeStub(
+      (text) => {
+        if (text.includes("FROM memberships")) {
+          return [
+            {
+              tenant_id: T1,
+              role: "company_admin",
+              tenant_code: "APHAT",
+              tenant_name: "An Phat Irrigation",
+            },
+            { tenant_id: null, role: "platform_admin", tenant_code: null, tenant_name: null },
+            {
+              tenant_id: "10000000-0000-4000-8000-000000000002",
+              role: "sales",
+              tenant_code: "MEKONG",
+              tenant_name: "Mekong AgriTech",
+            },
+          ];
+        }
+        return [];
+      },
+      () => [],
+    );
+    const result = await service.listMyMemberships(ADMIN);
+    expect(result).toEqual([
+      {
+        tenantId: T1,
+        tenantCode: "APHAT",
+        tenantName: "An Phat Irrigation",
+        role: "company_admin",
+      },
+      {
+        tenantId: null,
+        tenantCode: null,
+        tenantName: null,
+        role: "platform_admin",
+      },
+      {
+        tenantId: "10000000-0000-4000-8000-000000000002",
+        tenantCode: "MEKONG",
+        tenantName: "Mekong AgriTech",
+        role: "sales",
+      },
+    ]);
+    // Revoked memberships are excluded by the query itself.
+    expect(poolCalls.some((c) => c.text.includes("status = 'active'"))).toBe(true);
+    await service.onModuleDestroy();
+  });
+});

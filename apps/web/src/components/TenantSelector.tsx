@@ -1,22 +1,40 @@
 import { useState } from "react";
 import { Button } from "@factorymesh/ui";
 import type { AuthMeResponse } from "@factorymesh/contracts";
-import { useCsrfToken, useSelectTenant } from "../lib/session.js";
+import { useCsrfToken, useSelectTenant, useTenants } from "../lib/session.js";
 
 /**
  * Tenant selector, shown when the user belongs to more than one tenant.
  * With a single membership the tenant is shown as read-only text.
+ * A platform_admin sees every tenant (fetched from the API) and may
+ * select any of them; other users only see their own memberships.
  */
 export default function TenantSelector({ me }: { me: AuthMeResponse }) {
   const { data: csrf } = useCsrfToken(me.authenticated);
   const selectMutation = useSelectTenant();
+  const { data: tenants } = useTenants(me.isPlatformAdmin);
   const [tenantId, setTenantId] = useState(me.selectedTenantId ?? "");
 
-  if (me.memberships.length === 0) {
+  const options: { tenantId: string; tenantName?: string; tenantCode?: string; role: string }[] =
+    [...me.memberships];
+  if (me.isPlatformAdmin && tenants) {
+    for (const t of tenants) {
+      if (!options.some((o) => o.tenantId === t.id)) {
+        options.push({
+          tenantId: t.id,
+          tenantName: t.name,
+          tenantCode: t.code,
+          role: "platform_admin",
+        });
+      }
+    }
+  }
+
+  if (options.length === 0) {
     return <p className="text-sm text-amber-800">Tài khoản chưa thuộc tổ chức nào.</p>;
   }
-  if (me.memberships.length === 1) {
-    const only = me.memberships[0];
+  if (options.length === 1) {
+    const only = options[0];
     return (
       <p className="text-sm text-slate-600">
         Tổ chức:{" "}
@@ -39,7 +57,7 @@ export default function TenantSelector({ me }: { me: AuthMeResponse }) {
         onChange={(event) => setTenantId(event.target.value)}
       >
         <option value="">— Chọn tổ chức —</option>
-        {me.memberships.map((m) => (
+        {options.map((m) => (
           <option key={m.tenantId} value={m.tenantId}>
             {m.tenantName ?? m.tenantCode ?? m.tenantId} ({m.role})
           </option>

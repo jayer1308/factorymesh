@@ -9,6 +9,7 @@ import {
   type EventEnvelope,
   type Invite,
   type Membership,
+  type MyMembershipsEntry,
   type OrgUnit,
   type OrgUnitKind,
   type Role,
@@ -936,6 +937,27 @@ export class PlatformService implements OnModuleDestroy {
       throw PlatformApiError.sessionRevoked();
     }
     return { userId, tenantId, role: actor.role };
+  }
+
+  /**
+   * All ACTIVE memberships of a user across tenants (GET /api/v1/members/me,
+   * used by the BFF at login). Revoked memberships are excluded. The global
+   * platform_admin membership has tenantId/tenantCode/tenantName null.
+   */
+  async listMyMemberships(userId: string): Promise<MyMembershipsEntry[]> {
+    const { rows } = await this.pool.query(
+      `SELECT m.tenant_id, m.role, t.code AS tenant_code, t.name AS tenant_name
+         FROM memberships m LEFT JOIN tenants t ON t.id = m.tenant_id
+        WHERE m.keycloak_user_id = $1 AND m.status = 'active'
+        ORDER BY m.created_at`,
+      [userId],
+    );
+    return rows.map((row) => ({
+      tenantId: (row.tenant_id as string | null) ?? null,
+      tenantCode: (row.tenant_code as string | null) ?? null,
+      tenantName: (row.tenant_name as string | null) ?? null,
+      role: row.role as Role,
+    }));
   }
 
   async listAudit(userId: string, tenantId: string, limit = 100): Promise<AuditEntry[]> {

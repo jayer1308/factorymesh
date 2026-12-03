@@ -12,6 +12,7 @@ declare module "express-session" {
     accessToken?: string;
     refreshToken?: string;
     memberships?: BffMembership[];
+    isPlatformAdmin?: boolean;
     selectedTenantId?: string | null;
     csrfToken?: string;
     pkce?: { verifier: string; state: string };
@@ -23,6 +24,7 @@ export type BffSession = Session & {
   accessToken?: string;
   refreshToken?: string;
   memberships?: BffMembership[];
+  isPlatformAdmin?: boolean;
   selectedTenantId?: string | null;
   csrfToken?: string;
   pkce?: { verifier: string; state: string };

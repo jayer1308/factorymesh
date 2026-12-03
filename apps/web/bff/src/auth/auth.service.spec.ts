@@ -8,6 +8,41 @@ import {
   userFromAccessToken,
 } from "./auth.service.js";
 
+/**
+ * The real validateKeycloakToken (RS256 against the Keycloak JWKS) cannot
+ * run in unit tests — there is no Keycloak here. Mock it with a payload
+ * decoder so userFromAccessToken's claim mapping is still tested; the real
+ * validator is exercised by the Codespace gate against live Keycloak.
+ */
+vi.mock("@factorymesh/contracts", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@factorymesh/contracts")>();
+  return {
+    ...original,
+    validateKeycloakToken: async (token: string) => {
+      const parts = token.split(".");
+      if (parts.length !== 3) {
+        throw new Error("mock validator: malformed JWT");
+      }
+      const payload = JSON.parse(
+        Buffer.from(parts[1], "base64url").toString("utf8"),
+      ) as Record<string, unknown>;
+      if (typeof payload.sub !== "string") {
+        throw new Error("mock validator: JWT payload has no sub");
+      }
+      return {
+        sub: payload.sub,
+        email: typeof payload.email === "string" ? payload.email : undefined,
+        preferred_username:
+          typeof payload.preferred_username === "string" ? payload.preferred_username : undefined,
+        name: typeof payload.name === "string" ? payload.name : undefined,
+        iss: "http://localhost:8080/realms/factorymesh",
+        exp: 9999999999,
+        iat: 0,
+      };
+    },
+  };
+});
+
 const CONFIG = {
   keycloakUrl: "http://localhost:8080",
   clientId: "factorymesh-web",
@@ -67,7 +102,7 @@ describe("exchangeCodeForTokens", () => {
 });
 
 describe("userFromAccessToken", () => {
-  it("decodes sub/email from the token payload (stub validator)", async () => {
+  it("decodes sub/email from the token payload (mocked validator)", async () => {
     const payload = Buffer.from(
       JSON.stringify({ sub: "00000000-0000-4000-8000-000000000002", email: "owner-t1@demo.local" }),
     ).toString("base64url");
@@ -93,9 +128,23 @@ describe("fetchMemberships", () => {
       }),
     );
     const result = await fetchMemberships("http://localhost:3008", "at-1", fetchFn as never);
-    expect(result).toEqual([membership]);
+    expect(result).toEqual({ memberships: [membership], isPlatformAdmin: false });
     expect(fetchFn).toHaveBeenCalledTimes(1);
     expect(fetchFn).toHaveBeenCalledWith("http://localhost:3008/api/v1/members/me", { headers });
+  });
+
+  it("flags platform_admin when members/me returns a null-tenant entry", async () => {
+    const fetchFn = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify([
+          { tenantId: null, tenantCode: null, tenantName: null, role: "platform_admin" },
+        ]),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const result = await fetchMemberships("http://localhost:3008", "at-1", fetchFn as never);
+    expect(result).toEqual({ memberships: [], isPlatformAdmin: true });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
   it("falls back to per-tenant probes when /members/me is 404", async () => {
@@ -117,14 +166,14 @@ describe("fetchMemberships", () => {
       "10000000-0000-4000-8000-000000000001",
       "10000000-0000-4000-8000-000000000002",
     ]);
-    expect(result).toEqual([membership]);
+    expect(result).toEqual({ memberships: [membership], isPlatformAdmin: false });
     expect(fetchFn).toHaveBeenCalledTimes(3);
   });
 
-  it("returns [] on 401 without probing", async () => {
+  it("returns empty memberships without probing on 401", async () => {
     const fetchFn = vi.fn().mockResolvedValue(new Response("unauthorized", { status: 401 }));
     const result = await fetchMemberships("http://localhost:3008", "at-1", fetchFn as never);
-    expect(result).toEqual([]);
+    expect(result).toEqual({ memberships: [], isPlatformAdmin: false });
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 });

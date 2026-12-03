@@ -26,6 +26,7 @@ import {
   type AuditEntry,
   type Invite,
   type Membership,
+  type MyMembershipsEntry,
   type OrgUnit,
   type Role,
   type Tenant,
@@ -197,6 +198,14 @@ export class PlatformController {
     @Param("tenantId") tenantId: string,
   ): Promise<{ userId: string; tenantId: string; role: Role }> {
     return this.platform.getMyMembership(req.user.userId, tenantId);
+  }
+
+  @Get("members/me")
+  @ApiOperation({
+    summary: "All active memberships of the caller (used by the BFF at login)",
+  })
+  async listMyMemberships(@Req() req: AuthedRequest): Promise<MyMembershipsEntry[]> {
+    return this.platform.listMyMemberships(req.user.userId);
   }
 
   @Get("tenants/:tenantId/members")
