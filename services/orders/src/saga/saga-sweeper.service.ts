@@ -145,9 +145,7 @@ export class SagaSweeperService implements OnModuleInit, OnModuleDestroy {
       // next tick — same rule as the outbox relay and the inventory
       // expiry sweeper. Without this, the first tick (~10s after boot)
       // throws an unhandled rejection and Node exits (M2 CI lesson).
-      this.logger.warn(
-        `Saga sweeper tick failed: ${err instanceof Error ? err.message : err}`,
-      );
+      this.logger.warn(`Saga sweeper tick failed: ${err instanceof Error ? err.message : err}`);
       return 0;
     } finally {
       this.running = false;

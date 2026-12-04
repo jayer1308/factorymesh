@@ -17,9 +17,7 @@ export default defineConfig({
       "@factorymesh/api-client": fileURLToPath(
         new URL("../../packages/api-client/src/index.ts", import.meta.url),
       ),
-      "@factorymesh/ui": fileURLToPath(
-        new URL("../../packages/ui/src/index.ts", import.meta.url),
-      ),
+      "@factorymesh/ui": fileURLToPath(new URL("../../packages/ui/src/index.ts", import.meta.url)),
     },
   },
   test: {
