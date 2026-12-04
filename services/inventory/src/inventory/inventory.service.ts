@@ -179,7 +179,12 @@ export class InventoryService {
       if ((updated.rowCount ?? 0) === 0) {
         // Roll back (nothing was written yet) and report how much is
         // actually available, best effort, for a useful error message.
-        throw insufficientStock(await this.insufficientMessage(tenantId, input.itemId));
+        // NOTE: the lookup MUST run on this transaction's client: a
+        // pool.query here would wait for a free pool client while this
+        // request already holds one, and under contention (pool max 5)
+        // five simultaneous failures deadlock the whole pool forever
+        // (found by the native 20-parallel-reserve repro, 2026-12-04).
+        throw insufficientStock(await this.insufficientMessage(client, tenantId, input.itemId));
       }
       const inserted = await client.query<Row>(
         `INSERT INTO reservations
@@ -852,10 +857,14 @@ export class InventoryService {
     return Math.max(0, toInt(row["on_hand"]) - toInt(row["reserved"]));
   }
 
-  /** Best-effort "available" for the REST 409 message (outside any TX). */
-  private async insufficientMessage(tenantId: string, itemId: string): Promise<string> {
+  /** Best-effort "available" for the REST 409 message (same TX client). */
+  private async insufficientMessage(
+    client: PoolClient,
+    tenantId: string,
+    itemId: string,
+  ): Promise<string> {
     try {
-      const result = await this.pool.query<Row>(
+      const result = await client.query<Row>(
         `SELECT COALESCE(SUM(on_hand - reserved), 0) AS available
           FROM stock WHERE tenant_id = $1 AND item_id = $2`,
         [tenantId, itemId],
