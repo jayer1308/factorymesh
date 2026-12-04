@@ -478,12 +478,29 @@ function ShipForm({
   error: boolean;
 }) {
   const form = useForm<ShipForm>({
-    resolver: zodResolver(shipSchema),
     defaultValues: { lineId: shippableLines[0]?.id ?? "", qty: 1 },
   });
   const selectedLineId = form.watch("lineId");
   const selectedLine = shippableLines.find((l) => l.id === selectedLineId);
   const maxQty = selectedLine ? remaining(selectedLine) : 0;
+
+  // The ship is submitted from the button's onClick, not via
+  // form.handleSubmit. handleSubmit (react-hook-form + zodResolver)
+  // never completes for this form in the Playwright offline flow:
+  // the submit event fires but neither the valid nor the invalid
+  // callback ever runs, with no error and no unhandled rejection,
+  // so the mutation never starts and nothing is queued. Reading
+  // the values with getValues() and validating them synchronously
+  // with the same zod schema avoids that path entirely. The server
+  // remains the authority on ship validity (SHIP_CONFLICT,
+  // over-ship rejection), so this does not weaken the checks.
+  const submitShip = (): void => {
+    const parsed = shipSchema.safeParse(form.getValues());
+    if (!parsed.success) {
+      return;
+    }
+    onShip(parsed.data);
+  };
 
   return (
     <section className="rounded-md border border-slate-200 bg-white p-4">
@@ -501,15 +518,7 @@ function ShipForm({
           // stale) remaining quantity, so the mutation would never be
           // queued and no conflict screen could ever appear.
           noValidate
-          onSubmit={(e) => {
-            // TEMP-DIAG (round 15): log whether the submit EVENT
-            // fires at all, before handleSubmit runs.
-            console.log("[diag-queue] form onSubmit event fired");
-            form.handleSubmit(
-              (values) => onShip(values),
-              (errors) => console.log("[diag-queue] ship form INVALID", JSON.stringify(errors)),
-            )(e);
-          }}
+          onSubmit={(e) => e.preventDefault()}
         >
           <label className="block text-sm">
             <span className="text-slate-700">Dòng</span>
@@ -536,7 +545,12 @@ function ShipForm({
               {...form.register("qty", { valueAsNumber: true })}
             />
           </label>
-          <Button type="submit" size="sm" disabled={(online && !csrf) || pending}>
+          <Button
+            type="button"
+            size="sm"
+            disabled={(online && !csrf) || pending}
+            onClick={submitShip}
+          >
             Xuất kho
           </Button>
         </form>
