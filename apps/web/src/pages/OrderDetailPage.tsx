@@ -217,11 +217,19 @@ function OrderDetail({
     mutationFn: async (values: ShipForm) => {
       const url = `/api/v1/tenants/${tenantId}/orders/${orderId}/ship`;
       const body = { lineId: values.lineId, qty: values.qty };
+      // TEMP-DIAG (round 12): trace which branch the ship takes.
+      console.log(
+        "[diag-queue] ship mutationFn start",
+        JSON.stringify({ onLine: navigator.onLine, isOnline: isOnline() }),
+      );
       if (!isOnline()) {
+        console.log("[diag-queue] ship offline branch: enqueue");
         const item = await offlineQueue.enqueue("ship", url, "POST", body);
+        console.log("[diag-queue] ship enqueue done", item.id);
         notifyQueueChanged();
         return { queuedId: item.id } as const;
       }
+      console.log("[diag-queue] ship ONLINE branch: shipOrder");
       try {
         return {
           order: await shipOrder(
@@ -236,6 +244,10 @@ function OrderDetail({
           ),
         } as const;
       } catch (error) {
+        console.log(
+          "[diag-queue] shipOrder threw",
+          error instanceof Error ? error.message : String(error),
+        );
         if (error instanceof ApiClientError && error.status === undefined) {
           // Network dropped: queue the ship instead of losing it. The
           // clientMutationId in the queue item dedups the replay.
