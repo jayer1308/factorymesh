@@ -122,8 +122,15 @@ export class IndexedDBMutationStore implements MutationStore {
     const db = await openDb();
     try {
       const tx = db.transaction(STORE_NAME, "readwrite");
+      // Attach oncomplete BEFORE the request: a transaction with no
+      // pending requests can commit as soon as the current microtask
+      // yields, and an oncomplete attached after the put resolves
+      // would never fire — put() would hang forever and the
+      // mutation would stay pending (button disabled, nothing
+      // queued). Attaching first guarantees the handler is in place.
+      const done = awaitTransaction(tx);
       await promisify(tx.objectStore(STORE_NAME).put(item));
-      await awaitTransaction(tx);
+      await done;
     } finally {
       db.close();
     }
@@ -133,8 +140,9 @@ export class IndexedDBMutationStore implements MutationStore {
     const db = await openDb();
     try {
       const tx = db.transaction(STORE_NAME, "readwrite");
+      const done = awaitTransaction(tx);
       await promisify(tx.objectStore(STORE_NAME).delete(id));
-      await awaitTransaction(tx);
+      await done;
     } finally {
       db.close();
     }
@@ -144,8 +152,9 @@ export class IndexedDBMutationStore implements MutationStore {
     const db = await openDb();
     try {
       const tx = db.transaction(STORE_NAME, "readwrite");
+      const done = awaitTransaction(tx);
       await promisify(tx.objectStore(STORE_NAME).clear());
-      await awaitTransaction(tx);
+      await done;
     } finally {
       db.close();
     }
