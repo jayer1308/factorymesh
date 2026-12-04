@@ -43,6 +43,15 @@ export const DEFAULT_TOKEN_VALIDATOR: TokenValidator = validateKeycloakToken;
 export const RequireWrite = (): MethodDecorator & ClassDecorator =>
   SetMetadata("requireWrite", true) as MethodDecorator & ClassDecorator;
 
+/**
+ * Require one of the given business roles (M2 writes). `executive` and
+ * every role not listed are read-only on these routes -> 403
+ * ROLE_FORBIDDEN. Combines with @RequireWrite() (write-only routes stay
+ * company_admin-only); when both are present the role list wins.
+ */
+export const RequireRoles = (...roles: string[]): MethodDecorator & ClassDecorator =>
+  SetMetadata("requireRoles", roles) as MethodDecorator & ClassDecorator;
+
 @Injectable()
 export class TenantAuthGuard implements CanActivate {
   constructor(
@@ -112,6 +121,19 @@ export class TenantAuthGuard implements CanActivate {
     }
     request.membership = membership;
     request.userId = payload.sub;
+    const requireRoles = this.reflector.getAllAndOverride<string[]>("requireRoles", [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (requireRoles) {
+      if (!requireRoles.includes(membership.role)) {
+        throw new HttpException(
+          { code: "ROLE_FORBIDDEN", message: `one of roles ${requireRoles.join(", ")} required` },
+          HttpStatus.FORBIDDEN,
+        );
+      }
+      return true;
+    }
     const requireWrite = this.reflector.getAllAndOverride<boolean>("requireWrite", [
       context.getHandler(),
       context.getClass(),
