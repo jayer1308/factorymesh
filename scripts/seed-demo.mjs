@@ -1,15 +1,17 @@
 #!/usr/bin/env node
-// FactoryMesh M1 — deterministic demo seed.
+// FactoryMesh M1+M2 — deterministic demo seed.
 //
-// Seeds the org/catalog slice of the assignment §10 demo profile:
-// 3 tenants, org tree (2 factories, 5 warehouses), memberships, partners,
-// items (incl. FM-01) and the FM-01 BOM v1. Plain node + `pg`, no other
-// dependencies. Deterministic + idempotent: every row is looked up by its
-// unique key first and only inserted when missing (or updated in place
-// without touching its id), so the script is safe to run multiple times
-// AND safe against rows created earlier with different (random) ids —
-// e.g. W1's native-testing rows in the shared local database. Never
-// deletes rows: other tenants/org units created by tests are left alone.
+// Seeds the org/catalog slice of the assignment §10 demo profile (M1:
+// 3 tenants, org tree, memberships, partners, items incl. FM-01 and the
+// FM-01 BOM v1) plus the M2 sales slice (quotes, orders in varied states,
+// FM-01 stock 120 on hand in KHO-01, a live reservation, a contention
+// fixture of 10 FM-02 units). Plain node + `pg`, no other dependencies.
+// Deterministic + idempotent: every row is looked up by its unique key
+// first and only inserted when missing (or updated in place without
+// touching its id), so the script is safe to run multiple times AND safe
+// against rows created earlier with different (random) ids — e.g. W1's
+// native-testing rows in the shared local database. Never deletes rows:
+// other tenants/org units created by tests are left alone.
 //
 // Usage:
 //   node scripts/seed-demo.mjs [--dry-run] [--help]
@@ -35,9 +37,21 @@
 //   this worktree, base b57b891) — if a W2 migration names a column
 //   differently, only the SQL strings in this file need to change; the
 //   seeded identities and counts do not.
+//   M2 sales tables (quotes, quote_lines, sales_orders, order_lines,
+//   stock, reservations, stock_movements) use exactly the table/column
+//   names the M2 coordinator contract names, plus the M1 snake_case
+//   conventions (id uuid PK, created_at DEFAULT now()). They are NOT yet
+//   verified against the W1/W2 migrations (separate worktrees) — the
+//   seed FAILS LOUDLY in its preflight, listing any missing column, if a
+//   migration names something differently; reconcile at merge time
+//   against the merged branch. If the sales tables do not exist at all
+//   (a pre-M2 database), the sales slice is skipped with a warning so
+//   the M1 seed keeps working.
 // `pg` is imported dynamically inside main() (after --help/--dry-run are
 // handled) so argument/env validation works even before `pnpm install`.
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // ---------------------------------------------------------------------------
 // Fixed identities (coordinator contract — do not change).
@@ -132,6 +146,9 @@ function dbUrl(envName, fallback) {
 }
 
 const DATABASES = [
+  // Order matters: inventory BEFORE orders — the M2 sales slice in the
+  // orders DB resolves item ids from the inventory DB, and the inventory
+  // sales slice resolves warehouse ids from the platform DB.
   {
     key: "platform",
     url: dbUrl(
@@ -140,17 +157,17 @@ const DATABASES = [
     ),
   },
   {
-    key: "orders",
-    url: dbUrl(
-      "ORDERS_DATABASE_URL",
-      "postgres://orders_user:orders-demo@localhost:5432/orders_db",
-    ),
-  },
-  {
     key: "inventory",
     url: dbUrl(
       "INVENTORY_DATABASE_URL",
       "postgres://inventory_user:inventory-demo@localhost:5432/inventory_db",
+    ),
+  },
+  {
+    key: "orders",
+    url: dbUrl(
+      "ORDERS_DATABASE_URL",
+      "postgres://orders_user:orders-demo@localhost:5432/orders_db",
     ),
   },
   {
@@ -167,7 +184,9 @@ function usage() {
     "Usage: node scripts/seed-demo.mjs [--dry-run] [--help]\n" +
       "\n" +
       "Seeds the deterministic M1 demo data (3 tenants, org tree, memberships,\n" +
-      "partners, items incl. FM-01, FM-01 BOM v1). Idempotent: safe to re-run.\n" +
+      "partners, items incl. FM-01, FM-01 BOM v1) plus the M2 sales slice\n" +
+      "(quotes, orders, FM-01 stock 120 on hand in KHO-01). Idempotent:\n" +
+      "safe to re-run.\n" +
       "\n" +
       "  --dry-run   Validate arguments/env and print what would be seeded,\n" +
       "              without connecting to any database.\n" +
@@ -207,6 +226,85 @@ function parseArgs(argv) {
     }
   }
   return opts;
+}
+
+// ---------------------------------------------------------------------------
+// M2 sales slice (coordinator contract — frozen).
+//
+// Quotes: [tenantId, code, partnerCode, status, lines: [itemCode, qty, unitPrice]].
+// Orders: [tenantId, code, quoteCode|null, partnerCode, status,
+//   lines: [itemCode, qtyOrdered, qtyReserved, qtyShipped, qtyReturned,
+//   qtyCancelled, unitPrice]].
+// Stock: [tenantId, itemCode, warehouseCode, onHand, reserved].
+//
+// FM-01/KHO-01 on_hand=120 is the golden-scenario number, AFTER the
+// DH-002 shipment: 128 received, 8 shipped, 22 still reserved (10 for
+// DH-001 + 12 remaining on DH-002). FM-02/KHO-01 on_hand=10 is the
+// contention fixture for CHK-3 (100 concurrent reserves on 10 units).
+// No seeded demand: every seeded order is covered by stock, so no
+// shortage arises from the seed itself.
+// ---------------------------------------------------------------------------
+const QUOTES = [
+  [T1, "BG-001", "KH-01", "draft", [["FM-01", 5, 1500000]]],
+  [T1, "BG-002", "KH-02", "confirmed", [["FM-01", 10, 1500000]]],
+  [T1, "BG-003", "KH-01", "converted", [["FM-01", 10, 1500000]]],
+  [T2, "BG-001", "KH-01", "draft", [["FM-01", 2, 1500000]]],
+  [T3, "BG-001", "KH-01", "draft", [["FM-01", 2, 1500000]]],
+];
+const ORDERS = [
+  [T1, "DH-001", "BG-003", "KH-01", "reserved", [["FM-01", 10, 10, 0, 0, 0, 1500000]]],
+  [
+    T1,
+    "DH-002",
+    null,
+    "KH-02",
+    "partially_shipped",
+    [["FM-01", 20, 12, 8, 0, 0, 1500000]],
+  ],
+  [T1, "DH-003", null, "KH-01", "draft", [["FM-01", 5, 0, 0, 0, 0, 1500000]]],
+];
+const STOCK = [
+  [T1, "FM-01", "KHO-01", 120, 22],
+  [T1, "FM-02", "KHO-01", 10, 0],
+];
+
+/** Structured sales plan (pure: shared by dry-run, the seeders and unit tests). */
+function salesPlan() {
+  const quotes = QUOTES.map(([tenantId, code, partnerCode, status, lines]) => ({
+    tenantId,
+    code,
+    partnerCode,
+    status,
+    lines: lines.map(([itemCode, qty, unitPrice]) => ({ itemCode, qty, unitPrice })),
+    totalAmount: lines.reduce((sum, [, qty, unitPrice]) => sum + qty * unitPrice, 0),
+  }));
+  const orders = ORDERS.map(([tenantId, code, quoteCode, partnerCode, status, lines]) => ({
+    tenantId,
+    code,
+    quoteCode,
+    partnerCode,
+    status,
+    lines: lines.map(
+      ([itemCode, ordered, reserved, shipped, returned, cancelled, unitPrice]) => ({
+        itemCode,
+        ordered,
+        reserved,
+        shipped,
+        returned,
+        cancelled,
+        unitPrice,
+      }),
+    ),
+    totalAmount: lines.reduce((sum, [, ordered, , , , , unitPrice]) => sum + ordered * unitPrice, 0),
+  }));
+  const stock = STOCK.map(([tenantId, itemCode, warehouseCode, onHand, reserved]) => ({
+    tenantId,
+    itemCode,
+    warehouseCode,
+    onHand,
+    reserved,
+  }));
+  return { quotes, orders, stock };
 }
 
 // Planned rows (shared by dry-run output and the real seed).
@@ -400,6 +498,415 @@ async function seedManufacturing(client, Client) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// M2 sales seeders.
+// ---------------------------------------------------------------------------
+
+// Columns the seed needs, per sales table (coordinator contract names).
+const SALES_COLUMNS = {
+  quotes: ["id", "tenant_id", "partner_id", "code", "status", "total_amount", "currency"],
+  quote_lines: ["id", "quote_id", "item_id", "qty", "unit_price"],
+  sales_orders: [
+    "id",
+    "tenant_id",
+    "quote_id",
+    "partner_id",
+    "code",
+    "status",
+    "total_amount",
+    "currency",
+  ],
+  order_lines: [
+    "id",
+    "order_id",
+    "item_id",
+    "qty_ordered",
+    "qty_reserved",
+    "qty_shipped",
+    "qty_returned",
+    "qty_cancelled",
+    "unit_price",
+  ],
+  stock: ["id", "tenant_id", "item_id", "warehouse_id", "on_hand", "reserved"],
+  reservations: [
+    "id",
+    "tenant_id",
+    "item_id",
+    "warehouse_id",
+    "order_id",
+    "order_line_id",
+    "qty",
+    "status",
+    "expires_at",
+    "correlation_id",
+  ],
+  stock_movements: [
+    "id",
+    "tenant_id",
+    "item_id",
+    "warehouse_id",
+    "kind",
+    "qty",
+    "ref_type",
+    "ref_id",
+  ],
+};
+
+/**
+ * Preflight for one database's sales tables. Returns "present" when every
+ * table exists with every required column, "absent" when NONE of the
+ * tables exist (pre-M2 database — the caller skips the slice), and throws
+ * listing the missing tables/columns otherwise (partial migration =
+ * contract drift; fail loudly instead of seeding partial data).
+ */
+async function assertSalesTables(client, tables) {
+  const missingTables = [];
+  const missingColumns = [];
+  for (const table of Object.keys(tables)) {
+    const res = await client.query(
+      "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1",
+      [table],
+    );
+    if (res.rows.length === 0) {
+      missingTables.push(table);
+      continue;
+    }
+    const present = new Set(res.rows.map((r) => r.column_name));
+    for (const col of tables[table]) {
+      if (!present.has(col)) missingColumns.push(`${table}.${col}`);
+    }
+  }
+  if (missingTables.length === Object.keys(tables).length) return "absent";
+  if (missingTables.length > 0) {
+    throw new Error(
+      `sales tables missing (contract drift): ${missingTables.join(", ")} — ` +
+        "did the W1/W2 migrations run?",
+    );
+  }
+  if (missingColumns.length > 0) {
+    throw new Error(
+      `sales columns missing (contract drift vs W1/W2 migrations): ${missingColumns.join(", ")}`,
+    );
+  }
+  return "present";
+}
+
+async function partnerId(client, tenantId, code) {
+  const res = await client.query(
+    "SELECT id FROM partners WHERE tenant_id = $1 AND code = $2",
+    [tenantId, code],
+  );
+  if (res.rows.length === 0) {
+    throw new Error(`seed partner missing: ${code} in tenant ${tenantId}`);
+  }
+  return res.rows[0].id;
+}
+
+async function warehouseId(platformClient, tenantId, code) {
+  const res = await platformClient.query(
+    "SELECT id FROM org_units WHERE tenant_id = $1 AND code = $2",
+    [tenantId, code],
+  );
+  if (res.rows.length === 0) {
+    throw new Error(`seed warehouse missing: ${code} in tenant ${tenantId}`);
+  }
+  return res.rows[0].id;
+}
+
+async function seedSalesOrders(client, Client) {
+  const state = await assertSalesTables(client, {
+    quotes: SALES_COLUMNS.quotes,
+    quote_lines: SALES_COLUMNS.quote_lines,
+    sales_orders: SALES_COLUMNS.sales_orders,
+    order_lines: SALES_COLUMNS.order_lines,
+  });
+  if (state === "absent") {
+    console.log("  orders: sales tables not present (pre-M2 DB) — skipping sales slice");
+    return;
+  }
+  // Item ids live in the INVENTORY database (same pattern as seedManufacturing).
+  const inventoryUrl = DATABASES.find((d) => d.key === "inventory")?.url;
+  if (!inventoryUrl) throw new Error("seed inventory database URL missing");
+  const inv = new Client({ connectionString: inventoryUrl });
+  await inv.connect();
+  const itemIds = new Map();
+  try {
+    for (const code of ["FM-01", "FM-02"]) {
+      itemIds.set(code, await itemId(inv, T1, code));
+    }
+  } finally {
+    await inv.end();
+  }
+  const planned = salesPlan();
+  const quoteIds = new Map(); // `${tenantId}:${code}` -> actual id
+  for (const quote of planned.quotes) {
+    const partner = await partnerId(client, quote.tenantId, quote.partnerCode);
+    const id = await upsertRow(client, {
+      keySql: "SELECT id FROM quotes WHERE tenant_id = $1 AND code = $2",
+      keyParams: [quote.tenantId, quote.code],
+      insertSql:
+        "INSERT INTO quotes (id, tenant_id, partner_id, code, status, total_amount, currency) VALUES ($1, $2, $3, $4, $5, $6, 'VND')",
+      insertParams: [
+        deterministicUuid(`quote:${quote.tenantId}:${quote.code}`),
+        quote.tenantId,
+        partner,
+        quote.code,
+        quote.status,
+        quote.totalAmount,
+      ],
+      updateSql: "UPDATE quotes SET partner_id = $1, status = $2, total_amount = $3 WHERE id = $4",
+      updateParams: [partner, quote.status, quote.totalAmount],
+    });
+    quoteIds.set(`${quote.tenantId}:${quote.code}`, id);
+    for (const line of quote.lines) {
+      await upsertRow(client, {
+        keySql: "SELECT id FROM quote_lines WHERE quote_id = $1 AND item_id = $2",
+        keyParams: [id, itemIds.get(line.itemCode)],
+        insertSql:
+          "INSERT INTO quote_lines (id, quote_id, item_id, qty, unit_price) VALUES ($1, $2, $3, $4, $5)",
+        insertParams: [
+          deterministicUuid(`quote-line:${id}:${line.itemCode}`),
+          id,
+          itemIds.get(line.itemCode),
+          line.qty,
+          line.unitPrice,
+        ],
+        updateSql: "UPDATE quote_lines SET qty = $1, unit_price = $2 WHERE id = $3",
+        updateParams: [line.qty, line.unitPrice],
+      });
+    }
+  }
+  for (const order of planned.orders) {
+    const partner = await partnerId(client, order.tenantId, order.partnerCode);
+    const quoteId = order.quoteCode
+      ? quoteIds.get(`${order.tenantId}:${order.quoteCode}`)
+      : null;
+    const id = await upsertRow(client, {
+      keySql: "SELECT id FROM sales_orders WHERE tenant_id = $1 AND code = $2",
+      keyParams: [order.tenantId, order.code],
+      insertSql:
+        "INSERT INTO sales_orders (id, tenant_id, quote_id, partner_id, code, status, total_amount, currency) VALUES ($1, $2, $3, $4, $5, $6, $7, 'VND')",
+      insertParams: [
+        deterministicUuid(`order:${order.tenantId}:${order.code}`),
+        order.tenantId,
+        quoteId,
+        partner,
+        order.code,
+        order.status,
+        order.totalAmount,
+      ],
+      updateSql:
+        "UPDATE sales_orders SET quote_id = $1, partner_id = $2, status = $3, total_amount = $4 WHERE id = $5",
+      updateParams: [quoteId, partner, order.status, order.totalAmount],
+    });
+    for (const line of order.lines) {
+      await upsertRow(client, {
+        keySql: "SELECT id FROM order_lines WHERE order_id = $1 AND item_id = $2",
+        keyParams: [id, itemIds.get(line.itemCode)],
+        insertSql:
+          "INSERT INTO order_lines (id, order_id, item_id, qty_ordered, qty_reserved, qty_shipped, qty_returned, qty_cancelled, unit_price) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        insertParams: [
+          deterministicUuid(`order-line:${id}:${line.itemCode}`),
+          id,
+          itemIds.get(line.itemCode),
+          line.ordered,
+          line.reserved,
+          line.shipped,
+          line.returned,
+          line.cancelled,
+          line.unitPrice,
+        ],
+        updateSql:
+          "UPDATE order_lines SET qty_ordered = $1, qty_reserved = $2, qty_shipped = $3, qty_returned = $4, qty_cancelled = $5, unit_price = $6 WHERE id = $7",
+        updateParams: [
+          line.ordered,
+          line.reserved,
+          line.shipped,
+          line.returned,
+          line.cancelled,
+          line.unitPrice,
+        ],
+      });
+    }
+  }
+}
+
+async function seedSalesInventory(client, Client) {
+  const state = await assertSalesTables(client, {
+    stock: SALES_COLUMNS.stock,
+    reservations: SALES_COLUMNS.reservations,
+    stock_movements: SALES_COLUMNS.stock_movements,
+  });
+  if (state === "absent") {
+    console.log("  inventory: sales tables not present (pre-M2 DB) — skipping sales slice");
+    return;
+  }
+  // Warehouse ids live in the PLATFORM database (org_units).
+  const platformUrl = DATABASES.find((d) => d.key === "platform")?.url;
+  if (!platformUrl) throw new Error("seed platform database URL missing");
+  const plat = new Client({ connectionString: platformUrl });
+  await plat.connect();
+  let kho01Id;
+  try {
+    kho01Id = await warehouseId(plat, T1, "KHO-01");
+  } finally {
+    await plat.end();
+  }
+  const planned = salesPlan();
+  const fm01Id = await itemId(client, T1, "FM-01");
+  const fm02Id = await itemId(client, T1, "FM-02");
+  const itemIds = new Map([
+    ["FM-01", fm01Id],
+    ["FM-02", fm02Id],
+  ]);
+  for (const row of planned.stock) {
+    await upsertRow(client, {
+      keySql:
+        "SELECT id FROM stock WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3",
+      keyParams: [row.tenantId, itemIds.get(row.itemCode), kho01Id],
+      insertSql:
+        "INSERT INTO stock (id, tenant_id, item_id, warehouse_id, on_hand, reserved) VALUES ($1, $2, $3, $4, $5, $6)",
+      insertParams: [
+        deterministicUuid(`stock:${row.tenantId}:${row.itemCode}:KHO-01`),
+        row.tenantId,
+        itemIds.get(row.itemCode),
+        kho01Id,
+        row.onHand,
+        row.reserved,
+      ],
+      // Reset to the demo baseline: the seeded stock numbers are the fixture.
+      updateSql: "UPDATE stock SET on_hand = $1, reserved = $2 WHERE id = $3",
+      updateParams: [row.onHand, row.reserved],
+    });
+  }
+  // Live reservations for the seeded orders (DH-001: 10, DH-002: 12).
+  // Order/line ids are deterministic, so no orders-DB lookup is needed.
+  const reservations = [
+    { orderCode: "DH-001", qty: 10 },
+    { orderCode: "DH-002", qty: 12 },
+  ];
+  for (const { orderCode, qty } of reservations) {
+    const orderId = deterministicUuid(`order:${T1}:${orderCode}`);
+    const lineId = deterministicUuid(`order-line:${orderId}:FM-01`);
+    const id = deterministicUuid(`reservation:${orderId}:FM-01`);
+    await upsertRow(client, {
+      keySql: "SELECT id FROM reservations WHERE id = $1",
+      keyParams: [id],
+      insertSql:
+        "INSERT INTO reservations (id, tenant_id, item_id, warehouse_id, order_id, order_line_id, qty, status, expires_at, correlation_id) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', now() + interval '1 hour', $8)",
+      insertParams: [
+        id,
+        T1,
+        fm01Id,
+        kho01Id,
+        orderId,
+        lineId,
+        qty,
+        `seed-${orderCode}-FM-01`,
+      ],
+      updateSql:
+        "UPDATE reservations SET qty = $1, status = 'active', expires_at = now() + interval '1 hour', correlation_id = $2 WHERE id = $3",
+      updateParams: [qty, `seed-${orderCode}-FM-01`],
+    });
+  }
+  // Append-only movements, keyed by deterministic id so re-runs do not duplicate.
+  const movements = [
+    { key: "receive-FM-01", itemCode: "FM-01", kind: "receive", qty: 128, refType: "seed", refId: deterministicUuid("seed-receive:FM-01") },
+    { key: "reserve-DH-001", itemCode: "FM-01", kind: "reserve", qty: 10, refType: "order", refId: deterministicUuid(`order:${T1}:DH-001`) },
+    { key: "reserve-DH-002", itemCode: "FM-01", kind: "reserve", qty: 12, refType: "order", refId: deterministicUuid(`order:${T1}:DH-002`) },
+    { key: "ship-DH-002", itemCode: "FM-01", kind: "ship", qty: -8, refType: "order", refId: deterministicUuid(`order:${T1}:DH-002`) },
+    { key: "receive-FM-02", itemCode: "FM-02", kind: "receive", qty: 10, refType: "seed", refId: deterministicUuid("seed-receive:FM-02") },
+  ];
+  for (const m of movements) {
+    await upsertRow(client, {
+      keySql: "SELECT id FROM stock_movements WHERE id = $1",
+      keyParams: [deterministicUuid(`stock-movement:${m.key}`)],
+      insertSql:
+        "INSERT INTO stock_movements (id, tenant_id, item_id, warehouse_id, kind, qty, ref_type, ref_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+      insertParams: [
+        deterministicUuid(`stock-movement:${m.key}`),
+        T1,
+        itemIds.get(m.itemCode),
+        kho01Id,
+        m.kind,
+        m.qty,
+        m.refType,
+        m.refId,
+      ],
+      updateSql: null,
+      updateParams: [],
+    });
+  }
+}
+
+// Presence-based verification for the seeded sales slice (same rule as
+// verifyCounts: assert the SEEDED rows exist, never exact table totals).
+async function verifySalesCounts(client, key) {
+  const count = async (sql, params = []) => {
+    const res = await client.query(sql, params);
+    return Number(res.rows[0].count);
+  };
+  const mustBe = (actual, expected, what) => {
+    if (actual !== expected) {
+      throw new Error(`seed verification failed: expected ${expected} ${what}, got ${actual}`);
+    }
+  };
+  if (key === "orders") {
+    const state = await assertSalesTables(client, {
+      quotes: SALES_COLUMNS.quotes,
+      quote_lines: SALES_COLUMNS.quote_lines,
+      sales_orders: SALES_COLUMNS.sales_orders,
+      order_lines: SALES_COLUMNS.order_lines,
+    });
+    if (state === "absent") return;
+    const quotes = await count(
+      "SELECT COUNT(*) AS count FROM quotes WHERE tenant_id = $1 AND code IN ('BG-001','BG-002','BG-003')",
+      [T1],
+    );
+    const orders = await count(
+      "SELECT COUNT(*) AS count FROM sales_orders WHERE tenant_id = $1 AND code IN ('DH-001','DH-002','DH-003')",
+      [T1],
+    );
+    const lines = await count(
+      "SELECT COUNT(*) AS count FROM order_lines l JOIN sales_orders o ON o.id = l.order_id WHERE o.tenant_id = $1 AND o.code IN ('DH-001','DH-002','DH-003')",
+      [T1],
+    );
+    console.log(`  orders: sales quotes=${quotes} orders=${orders} order_lines=${lines}`);
+    mustBe(quotes, 3, "seeded T1 quotes");
+    mustBe(orders, 3, "seeded T1 orders");
+    mustBe(lines, 3, "seeded T1 order lines");
+  } else if (key === "inventory") {
+    const state = await assertSalesTables(client, {
+      stock: SALES_COLUMNS.stock,
+      reservations: SALES_COLUMNS.reservations,
+      stock_movements: SALES_COLUMNS.stock_movements,
+    });
+    if (state === "absent") return;
+    const fm01 = await client.query(
+      "SELECT on_hand, reserved FROM stock s JOIN items i ON i.id = s.item_id WHERE s.tenant_id = $1 AND i.code = 'FM-01'",
+      [T1],
+    );
+    if (fm01.rows.length === 0) {
+      throw new Error("seed verification failed: no FM-01 stock row");
+    }
+    const row = fm01.rows[0];
+    console.log(`  inventory: FM-01 stock on_hand=${row.on_hand} reserved=${row.reserved}`);
+    mustBe(Number(row.on_hand), 120, "FM-01 on_hand");
+    mustBe(Number(row.reserved), 22, "FM-01 reserved");
+    const fm02 = await count(
+      "SELECT COUNT(*) AS count FROM stock s JOIN items i ON i.id = s.item_id WHERE s.tenant_id = $1 AND i.code = 'FM-02' AND s.on_hand = 10 AND s.reserved = 0",
+      [T1],
+    );
+    mustBe(fm02, 1, "FM-02 contention stock row (10 on hand, 0 reserved)");
+    const reservations = await count(
+      "SELECT COUNT(*) AS count FROM reservations WHERE tenant_id = $1 AND status = 'active'",
+      [T1],
+    );
+    console.log(`  inventory: active reservations=${reservations}`);
+    mustBe(reservations, 2, "seeded active reservations");
+  }
+}
+
 // Presence-based verification: assert the SEEDED rows exist (right codes,
 // right tenants), never exact table totals — the database may also hold
 // rows created by other workers' native testing (e.g. W1's KE-A1), and the
@@ -491,6 +998,17 @@ async function main() {
     console.log(`  partners: ${PARTNERS.length}`);
     console.log(`  items: ${planned.items.length} (FM-01 in 3 tenants)`);
     console.log("  boms: 1 (FM-01 v1, lines FM-02 x1, FM-03 x1)");
+    const sales = salesPlan();
+    console.log(
+      `  sales quotes: ${sales.quotes.length} (T1 BG-001 draft, BG-002 confirmed, BG-003 converted; T2/T3 BG-001 draft)`,
+    );
+    console.log(
+      `  sales orders: ${sales.orders.length} (T1 DH-001 reserved, DH-002 partially_shipped, DH-003 draft)`,
+    );
+    console.log(
+      `  sales stock: FM-01/KHO-01 on_hand=120 reserved=22; FM-02/KHO-01 on_hand=10 reserved=0 (contention fixture)`,
+    );
+    console.log("  sales reservations: 2 active (DH-001 x10, DH-002 x12)");
     for (const db of DATABASES) {
       const masked = db.url.replace(/:\/\/[^@]+@/, "://***@");
       console.log(`  ${db.key}: ${masked}`);
@@ -527,6 +1045,14 @@ async function main() {
     try {
       await seeders[db.key](client);
       await verifyCounts(client, db.key);
+      if (db.key === "orders") {
+        await seedSalesOrders(client, Client);
+        await verifySalesCounts(client, "orders");
+      }
+      if (db.key === "inventory") {
+        await seedSalesInventory(client, Client);
+        await verifySalesCounts(client, "inventory");
+      }
     } catch (err) {
       console.error(`Seeding ${db.key} failed: ${err.message}`);
       process.exit(1);
@@ -534,10 +1060,21 @@ async function main() {
       await client.end();
     }
   }
-  console.log("PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present)");
+  console.log(
+    "PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present, sales slice seeded)",
+  );
 }
 
-main().catch((err) => {
-  console.error(`seed failed: ${err.message}`);
-  process.exit(1);
-});
+// Exported for unit tests (scripts/seed-demo.test.mjs). Importing this
+// module must NOT run the seed — main() only runs when invoked directly.
+export { deterministicUuid, plan, salesPlan };
+
+const invokedAsMain =
+  process.argv[1] !== undefined &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invokedAsMain) {
+  main().catch((err) => {
+    console.error(`seed failed: ${err.message}`);
+    process.exit(1);
+  });
+}

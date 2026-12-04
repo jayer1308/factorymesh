@@ -1,0 +1,120 @@
+// Unit tests for the pure seed helpers in scripts/seed-demo.mjs.
+// Run with: node --test scripts/seed-demo.test.mjs
+// (Importing seed-demo.mjs must NOT run the seed — the module guards
+// main() behind an invoked-as-script check.)
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { deterministicUuid, plan, salesPlan } from "./seed-demo.mjs";
+
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+describe("deterministicUuid", () => {
+  it("is stable for the same key and distinct per key", () => {
+    assert.equal(deterministicUuid("quote:T1:BG-001"), deterministicUuid("quote:T1:BG-001"));
+    assert.notEqual(deterministicUuid("quote:T1:BG-001"), deterministicUuid("quote:T1:BG-002"));
+    assert.notEqual(deterministicUuid("quote:T1:BG-001"), deterministicUuid("order:T1:BG-001"));
+  });
+
+  it("is v4-shaped", () => {
+    assert.match(deterministicUuid("stock:T1:FM-01:KHO-01"), UUID_V4);
+  });
+});
+
+describe("plan (M1 slice)", () => {
+  it("plans 102 items with FM-01 in three tenants", () => {
+    const planned = plan();
+    assert.equal(planned.items.length, 102);
+    const fm01 = planned.items.filter((i) => i.code === "FM-01");
+    assert.equal(fm01.length, 3);
+    assert.equal(planned.items.filter((i) => i.tenantId.endsWith("000000000001")).length, 100);
+  });
+});
+
+describe("salesPlan (M2 slice)", () => {
+  it("plans 5 quotes (3 T1, 1 T2, 1 T3) and 3 T1 orders", () => {
+    const sales = salesPlan();
+    assert.equal(sales.quotes.length, 5);
+    assert.equal(sales.orders.length, 3);
+    const t1 = "10000000-0000-4000-8000-000000000001";
+    assert.deepEqual(
+      sales.quotes.filter((q) => q.tenantId === t1).map((q) => q.code),
+      ["BG-001", "BG-002", "BG-003"],
+    );
+    assert.deepEqual(
+      sales.orders.map((o) => o.code),
+      ["DH-001", "DH-002", "DH-003"],
+    );
+    assert.deepEqual(
+      sales.orders.map((o) => o.status),
+      ["reserved", "partially_shipped", "draft"],
+    );
+  });
+
+  it("totals are qty * unit price per quote/order", () => {
+    const sales = salesPlan();
+    for (const quote of sales.quotes) {
+      const expected = quote.lines.reduce((s, l) => s + l.qty * l.unitPrice, 0);
+      assert.equal(quote.totalAmount, expected);
+    }
+    for (const order of sales.orders) {
+      const expected = order.lines.reduce((s, l) => s + l.ordered * l.unitPrice, 0);
+      assert.equal(order.totalAmount, expected);
+    }
+    assert.equal(sales.orders[0].totalAmount, 10 * 1500000);
+    assert.equal(sales.orders[1].totalAmount, 20 * 1500000);
+  });
+
+  it("order-line quantities satisfy the contract invariants", () => {
+    const sales = salesPlan();
+    for (const order of sales.orders) {
+      for (const line of order.lines) {
+        assert.ok(
+          line.shipped + line.returned + line.cancelled <= line.ordered,
+          `${order.code}: shipped+returned+cancelled <= ordered`,
+        );
+        assert.ok(
+          line.reserved <= line.ordered - line.shipped - line.cancelled,
+          `${order.code}: reserved <= ordered - shipped - cancelled`,
+        );
+      }
+    }
+  });
+
+  it("seeds FM-01 stock 120 on hand / 22 reserved and the FM-02 contention fixture", () => {
+    const sales = salesPlan();
+    assert.deepEqual(sales.stock, [
+      {
+        tenantId: "10000000-0000-4000-8000-000000000001",
+        itemCode: "FM-01",
+        warehouseCode: "KHO-01",
+        onHand: 120,
+        reserved: 22,
+      },
+      {
+        tenantId: "10000000-0000-4000-8000-000000000001",
+        itemCode: "FM-02",
+        warehouseCode: "KHO-01",
+        onHand: 10,
+        reserved: 0,
+      },
+    ]);
+    // Reserved stock equals the two live seeded reservations (10 + 12).
+    const reservedTotal = sales.orders.reduce(
+      (sum, o) => sum + o.lines.reduce((s, l) => s + l.reserved, 0),
+      0,
+    );
+    assert.equal(reservedTotal, 22);
+  });
+
+  it("DH-001 is the confirmed+reserved order and DH-002 is partially shipped", () => {
+    const sales = salesPlan();
+    const dh001 = sales.orders.find((o) => o.code === "DH-001");
+    assert.equal(dh001.lines[0].ordered, 10);
+    assert.equal(dh001.lines[0].reserved, 10);
+    assert.equal(dh001.lines[0].shipped, 0);
+    const dh002 = sales.orders.find((o) => o.code === "DH-002");
+    assert.equal(dh002.lines[0].ordered, 20);
+    assert.equal(dh002.lines[0].reserved, 12);
+    assert.equal(dh002.lines[0].shipped, 8);
+  });
+});
