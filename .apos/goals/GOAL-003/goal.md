@@ -1,6 +1,6 @@
 # GOAL-003 v1: Quotes become sales orders, orders reserve stock, ship partially and close — end to end, per role, with per-line quantities tracked, shortage turning into demand (never phantom stock), price/quantity changes kept as revisions, an offline PWA that syncs without double-shipping, and a durable saga (confirm → reserve → pay → ship) with compensation.
 
-Status: executing
+Status: verified
 
 ```json
 {
