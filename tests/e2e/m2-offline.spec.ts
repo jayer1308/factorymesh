@@ -169,6 +169,18 @@ function forwardQueueLogs(page: Page, label: string): void {
       console.log(`[browser:${label}] CONSOLE-ERROR`, msg.text());
     }
   });
+  // TEMP-DIAG (round 16): handleSubmit returns a promise the form
+  // never awaits — if it rejects (resolver throws, onValid throws),
+  // the rejection is unhandled and invisible to pageerror. Surface
+  // it so the CI log shows the exact failure.
+  void page.evaluate(() => {
+    window.addEventListener("unhandledrejection", (event) => {
+      console.log(
+        "[diag-queue] UNHANDLED-REJECTION",
+        event.reason instanceof Error ? event.reason.message : String(event.reason),
+      );
+    });
+  });
 }
 
 async function dumpOfflineShipState(page: Page, label: string): Promise<void> {
