@@ -79,9 +79,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
           // but crashed before stamping it: the event is already on
           // the queue, so stamp it and move on.
           if (err instanceof Error && /already exist/i.test(err.message)) {
-            await this.pool.query(`UPDATE outbox SET published_at = now() WHERE id = $1`, [
-              row.id,
-            ]);
+            await this.pool.query(`UPDATE outbox SET published_at = now() WHERE id = $1`, [row.id]);
             published += 1;
             continue;
           }

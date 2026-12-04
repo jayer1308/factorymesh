@@ -52,9 +52,7 @@ export class ExpirySweeperService implements OnModuleInit, OnModuleDestroy {
       }
       return expired.length;
     } catch (err: unknown) {
-      this.logger.warn(
-        `expiry sweep failed: ${err instanceof Error ? err.message : err}`,
-      );
+      this.logger.warn(`expiry sweep failed: ${err instanceof Error ? err.message : err}`);
       return 0;
     } finally {
       this.running = false;

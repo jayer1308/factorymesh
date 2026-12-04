@@ -110,8 +110,7 @@ export interface Shortfall {
 }
 
 export type ReserveForOrderResult =
-  | { ok: true; reservations: Reservation[] }
-  | { ok: false; reason: string; shortfall: Shortfall[] };
+  { ok: true; reservations: Reservation[] } | { ok: false; reason: string; shortfall: Shortfall[] };
 
 const RESERVATION_COLUMNS =
   "id, tenant_id, item_id, warehouse_id, order_id, order_line_id, qty, consumed_qty, status, expires_at, correlation_id, created_at";
@@ -230,6 +229,9 @@ export class InventoryService {
 
   /** Release the still-held remainder of an active reservation. */
   async releaseReservation(tenantId: string, reservationId: string): Promise<Reservation> {
+    if (await this.expireIfPastDue(tenantId, reservationId)) {
+      throw reservationExpired(`reservation ${reservationId} has expired`);
+    }
     return this.withTx(async (client) => {
       const row = await this.lockReservation(client, tenantId, reservationId);
       const released = await this.releaseLocked(client, row, "released");
@@ -254,6 +256,12 @@ export class InventoryService {
       throw validationFailed(parsed.error.issues[0]?.message ?? "invalid consume request");
     }
     const qty = parsed.data.qty;
+    // A past-due hold is expired in its own transaction first (committed),
+    // so the expiry survives the 409 below; expiring inside the consume
+    // transaction and then throwing would roll the expiry back.
+    if (await this.expireIfPastDue(tenantId, reservationId)) {
+      throw reservationExpired(`reservation ${reservationId} has expired`);
+    }
     return this.withTx(async (client) => {
       const row = await this.lockReservation(client, tenantId, reservationId);
       const reservation = mapReservation(row);
@@ -394,8 +402,7 @@ export class InventoryService {
       reservations = await this.withTx(async (client) => {
         const made: Reservation[] = [];
         for (const line of lines) {
-          const warehouseId =
-            line.warehouseId ?? (await this.defaultWarehouse(client, tenantId));
+          const warehouseId = line.warehouseId ?? (await this.defaultWarehouse(client, tenantId));
           if (!warehouseId) {
             shortfall.push({ itemId: line.itemId, requested: line.qty, available: 0 });
             failed = true;
@@ -673,10 +680,11 @@ export class InventoryService {
   }
 
   /**
-   * Lock a reservation row for a write path. 404 when missing; when the
-   * row is active but past expires_at it is expired inline first and
-   * the caller gets 409 RESERVATION_EXPIRED, so a stale hold can never
-   * be consumed or released after its TTL.
+   * Lock a reservation row for a write path. 404 when missing; 409 when
+   * not active. A row that turned past-due between the pre-check and
+   * this lock is refused as expired (the sweeper, or the pre-check on
+   * the next call, commits the expiry — expiring here and throwing
+   * would roll the expiry back with the transaction).
    */
   private async lockReservation(
     client: PoolClient,
@@ -705,10 +713,30 @@ export class InventoryService {
       );
     }
     if (new Date(reservation.expiresAt).getTime() <= Date.now()) {
-      await this.expireLocked(client, row, "expired");
       throw reservationExpired(`reservation ${reservationId} has expired`);
     }
     return row;
+  }
+
+  /**
+   * Expire one reservation when it is past due, in its own transaction
+   * (committed). Returns true when it expired the reservation.
+   */
+  private async expireIfPastDue(tenantId: string, reservationId: string): Promise<boolean> {
+    return this.withTx(async (client) => {
+      const found = await client.query<Row>(
+        `SELECT ${RESERVATION_COLUMNS} FROM reservations
+          WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [tenantId, reservationId],
+      );
+      const row = found.rows[0];
+      if (!row) return false;
+      const reservation = mapReservation(row);
+      if (reservation.status !== "active") return false;
+      if (new Date(reservation.expiresAt).getTime() > Date.now()) return false;
+      await this.expireLocked(client, row, "expired");
+      return true;
+    });
   }
 
   /**
@@ -716,11 +744,7 @@ export class InventoryService {
    * write the expire movement, mark expired, publish released. The
    * caller owns the transaction. Returns the expired reservation.
    */
-  private async expireLocked(
-    client: PoolClient,
-    row: Row,
-    reason: string,
-  ): Promise<Reservation> {
+  private async expireLocked(client: PoolClient, row: Row, reason: string): Promise<Reservation> {
     const reservation = mapReservation(row);
     const remaining = reservation.qty - reservation.consumedQty;
     await client.query(
@@ -764,11 +788,7 @@ export class InventoryService {
    * movement, mark released, publish released with the given reason.
    * The caller owns the transaction. Returns the released reservation.
    */
-  private async releaseLocked(
-    client: PoolClient,
-    row: Row,
-    reason: string,
-  ): Promise<Reservation> {
+  private async releaseLocked(client: PoolClient, row: Row, reason: string): Promise<Reservation> {
     const reservation = mapReservation(row);
     const remaining = reservation.qty - reservation.consumedQty;
     await client.query(
@@ -807,10 +827,7 @@ export class InventoryService {
   }
 
   /** Tenant default warehouse: first warehouse_id with a stock row. */
-  private async defaultWarehouse(
-    client: PoolClient,
-    tenantId: string,
-  ): Promise<string | null> {
+  private async defaultWarehouse(client: PoolClient, tenantId: string): Promise<string | null> {
     const result = await client.query<Row>(
       `SELECT warehouse_id FROM stock WHERE tenant_id = $1 ORDER BY warehouse_id ASC LIMIT 1`,
       [tenantId],

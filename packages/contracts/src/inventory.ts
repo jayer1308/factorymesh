@@ -17,21 +17,25 @@ export const ReservationStatusSchema = z.enum(["active", "expired", "released", 
 export type ReservationStatus = z.infer<typeof ReservationStatusSchema>;
 
 /** One reservation: a bounded-time hold on qty units of a stock row. */
-export const ReservationSchema = z.object({
-  id: z.string().uuid(),
-  tenantId: z.string().uuid(),
-  itemId: z.string().uuid(),
-  warehouseId: z.string().uuid(),
-  orderId: z.string().uuid(),
-  orderLineId: z.string().uuid(),
-  qty: z.number().int().positive(),
-  /** Units already moved reserved -> shipped by consume. */
-  consumedQty: z.number().int().nonnegative(),
-  status: ReservationStatusSchema,
-  expiresAt: z.string().datetime(),
-  correlationId: z.string().min(1),
-  createdAt: z.string().datetime(),
-});
+export const ReservationSchema = z
+  .object({
+    id: z.string().uuid(),
+    tenantId: z.string().uuid(),
+    itemId: z.string().uuid(),
+    warehouseId: z.string().uuid(),
+    orderId: z.string().uuid(),
+    orderLineId: z.string().uuid(),
+    qty: z.number().int().positive(),
+    /** Units already moved reserved -> shipped by consume. */
+    consumedQty: z.number().int().nonnegative(),
+    status: ReservationStatusSchema,
+    expiresAt: z.string().datetime(),
+    correlationId: z.string().min(1),
+    createdAt: z.string().datetime(),
+  })
+  .refine((value) => value.consumedQty <= value.qty, {
+    message: "consumedQty must not exceed qty",
+  });
 export type Reservation = z.infer<typeof ReservationSchema>;
 
 /**

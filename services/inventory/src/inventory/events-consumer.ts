@@ -213,9 +213,7 @@ export async function processInventoryEvent(
     );
     logger.info(
       `[events] orders.order.confirmed ${envelope.eventId} (order ${confirmed.data.orderId}): ` +
-        (result.ok
-          ? `reserved ${result.reservations.length} line(s)`
-          : `short: ${result.reason}`),
+        (result.ok ? `reserved ${result.reservations.length} line(s)` : `short: ${result.reason}`),
     );
   } else if (jobName === "orders.saga.compensate") {
     const compensate = SagaCompensatePayloadSchema.safeParse(payload);

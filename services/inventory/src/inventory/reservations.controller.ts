@@ -1,4 +1,14 @@
-import { Body, Controller, Get, HttpCode, Inject, Param, Post, Query, UseGuards } from "@nestjs/common";
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  Inject,
+  Param,
+  Post,
+  Query,
+  UseGuards,
+} from "@nestjs/common";
 import { ApiOperation, ApiResponse } from "@nestjs/swagger";
 import { RequireRoles, TenantAuthGuard } from "../auth/tenant-auth.guard";
 import { InventoryService } from "./inventory.service";
@@ -42,6 +52,7 @@ export class ReservationsController {
 
   @Post("reservations/:reservationId/release")
   @RequireRoles("company_admin", "sales", "warehouse")
+  @HttpCode(200)
   @ApiOperation({ summary: "Release an active reservation" })
   @ApiResponse({ status: 200, description: "Reservation released." })
   releaseReservation(
@@ -53,6 +64,7 @@ export class ReservationsController {
 
   @Post("reservations/:reservationId/consume")
   @RequireRoles("company_admin", "sales", "warehouse")
+  @HttpCode(200)
   @ApiOperation({ summary: "Consume (ship) part or all of a reservation" })
   @ApiResponse({ status: 200, description: "Reservation consumed." })
   @ApiResponse({ status: 409, description: "Reservation expired or over-consume." })
