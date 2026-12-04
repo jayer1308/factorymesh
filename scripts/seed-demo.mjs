@@ -253,14 +253,7 @@ const QUOTES = [
 ];
 const ORDERS = [
   [T1, "DH-001", "BG-003", "KH-01", "reserved", [["FM-01", 10, 10, 0, 0, 0, 1500000]]],
-  [
-    T1,
-    "DH-002",
-    null,
-    "KH-02",
-    "partially_shipped",
-    [["FM-01", 20, 12, 8, 0, 0, 1500000]],
-  ],
+  [T1, "DH-002", null, "KH-02", "partially_shipped", [["FM-01", 20, 12, 8, 0, 0, 1500000]]],
   [T1, "DH-003", null, "KH-01", "draft", [["FM-01", 5, 0, 0, 0, 0, 1500000]]],
 ];
 const STOCK = [
@@ -284,18 +277,19 @@ function salesPlan() {
     quoteCode,
     partnerCode,
     status,
-    lines: lines.map(
-      ([itemCode, ordered, reserved, shipped, returned, cancelled, unitPrice]) => ({
-        itemCode,
-        ordered,
-        reserved,
-        shipped,
-        returned,
-        cancelled,
-        unitPrice,
-      }),
+    lines: lines.map(([itemCode, ordered, reserved, shipped, returned, cancelled, unitPrice]) => ({
+      itemCode,
+      ordered,
+      reserved,
+      shipped,
+      returned,
+      cancelled,
+      unitPrice,
+    })),
+    totalAmount: lines.reduce(
+      (sum, [, ordered, , , , , unitPrice]) => sum + ordered * unitPrice,
+      0,
     ),
-    totalAmount: lines.reduce((sum, [, ordered, , , , , unitPrice]) => sum + ordered * unitPrice, 0),
   }));
   const stock = STOCK.map(([tenantId, itemCode, warehouseCode, onHand, reserved]) => ({
     tenantId,
@@ -592,10 +586,10 @@ async function assertSalesTables(client, tables) {
 }
 
 async function partnerId(client, tenantId, code) {
-  const res = await client.query(
-    "SELECT id FROM partners WHERE tenant_id = $1 AND code = $2",
-    [tenantId, code],
-  );
+  const res = await client.query("SELECT id FROM partners WHERE tenant_id = $1 AND code = $2", [
+    tenantId,
+    code,
+  ]);
   if (res.rows.length === 0) {
     throw new Error(`seed partner missing: ${code} in tenant ${tenantId}`);
   }
@@ -678,9 +672,7 @@ async function seedSalesOrders(client, Client) {
   }
   for (const order of planned.orders) {
     const partner = await partnerId(client, order.tenantId, order.partnerCode);
-    const quoteId = order.quoteCode
-      ? quoteIds.get(`${order.tenantId}:${order.quoteCode}`)
-      : null;
+    const quoteId = order.quoteCode ? quoteIds.get(`${order.tenantId}:${order.quoteCode}`) : null;
     const id = await upsertRow(client, {
       keySql: "SELECT id FROM sales_orders WHERE tenant_id = $1 AND code = $2",
       keyParams: [order.tenantId, order.code],
@@ -761,8 +753,7 @@ async function seedSalesInventory(client, Client) {
   ]);
   for (const row of planned.stock) {
     await upsertRow(client, {
-      keySql:
-        "SELECT id FROM stock WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3",
+      keySql: "SELECT id FROM stock WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3",
       keyParams: [row.tenantId, itemIds.get(row.itemCode), kho01Id],
       insertSql:
         "INSERT INTO stock (id, tenant_id, item_id, warehouse_id, on_hand, reserved) VALUES ($1, $2, $3, $4, $5, $6)",
@@ -794,16 +785,7 @@ async function seedSalesInventory(client, Client) {
       keyParams: [id],
       insertSql:
         "INSERT INTO reservations (id, tenant_id, item_id, warehouse_id, order_id, order_line_id, qty, status, expires_at, correlation_id) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', now() + interval '1 hour', $8)",
-      insertParams: [
-        id,
-        T1,
-        fm01Id,
-        kho01Id,
-        orderId,
-        lineId,
-        qty,
-        `seed-${orderCode}-FM-01`,
-      ],
+      insertParams: [id, T1, fm01Id, kho01Id, orderId, lineId, qty, `seed-${orderCode}-FM-01`],
       updateSql:
         "UPDATE reservations SET qty = $1, status = 'active', expires_at = now() + interval '1 hour', correlation_id = $2 WHERE id = $3",
       updateParams: [qty, `seed-${orderCode}-FM-01`],
@@ -811,11 +793,46 @@ async function seedSalesInventory(client, Client) {
   }
   // Append-only movements, keyed by deterministic id so re-runs do not duplicate.
   const movements = [
-    { key: "receive-FM-01", itemCode: "FM-01", kind: "receive", qty: 128, refType: "seed", refId: deterministicUuid("seed-receive:FM-01") },
-    { key: "reserve-DH-001", itemCode: "FM-01", kind: "reserve", qty: 10, refType: "order", refId: deterministicUuid(`order:${T1}:DH-001`) },
-    { key: "reserve-DH-002", itemCode: "FM-01", kind: "reserve", qty: 12, refType: "order", refId: deterministicUuid(`order:${T1}:DH-002`) },
-    { key: "ship-DH-002", itemCode: "FM-01", kind: "ship", qty: -8, refType: "order", refId: deterministicUuid(`order:${T1}:DH-002`) },
-    { key: "receive-FM-02", itemCode: "FM-02", kind: "receive", qty: 10, refType: "seed", refId: deterministicUuid("seed-receive:FM-02") },
+    {
+      key: "receive-FM-01",
+      itemCode: "FM-01",
+      kind: "receive",
+      qty: 128,
+      refType: "seed",
+      refId: deterministicUuid("seed-receive:FM-01"),
+    },
+    {
+      key: "reserve-DH-001",
+      itemCode: "FM-01",
+      kind: "reserve",
+      qty: 10,
+      refType: "order",
+      refId: deterministicUuid(`order:${T1}:DH-001`),
+    },
+    {
+      key: "reserve-DH-002",
+      itemCode: "FM-01",
+      kind: "reserve",
+      qty: 12,
+      refType: "order",
+      refId: deterministicUuid(`order:${T1}:DH-002`),
+    },
+    {
+      key: "ship-DH-002",
+      itemCode: "FM-01",
+      kind: "ship",
+      qty: -8,
+      refType: "order",
+      refId: deterministicUuid(`order:${T1}:DH-002`),
+    },
+    {
+      key: "receive-FM-02",
+      itemCode: "FM-02",
+      kind: "receive",
+      qty: 10,
+      refType: "seed",
+      refId: deterministicUuid("seed-receive:FM-02"),
+    },
   ];
   for (const m of movements) {
     await upsertRow(client, {
@@ -1070,8 +1087,7 @@ async function main() {
 export { deterministicUuid, plan, salesPlan };
 
 const invokedAsMain =
-  process.argv[1] !== undefined &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (invokedAsMain) {
   main().catch((err) => {
     console.error(`seed failed: ${err.message}`);

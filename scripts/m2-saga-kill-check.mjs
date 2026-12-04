@@ -95,7 +95,8 @@ async function getStock(itemId, warehouseId, auth) {
     `/api/v1/tenants/${T1}/stock?itemId=${itemId}&warehouseId=${warehouseId}`,
     auth,
   );
-  if (status !== 200) fail(`GET stock failed: HTTP ${status} ${JSON.stringify(body)?.slice(0, 200)}`);
+  if (status !== 200)
+    fail(`GET stock failed: HTTP ${status} ${JSON.stringify(body)?.slice(0, 200)}`);
   const row = Array.isArray(body) ? body[0] : body;
   return { onHand: Number(row.onHand ?? row.on_hand), reserved: Number(row.reserved) };
 }
@@ -209,7 +210,10 @@ async function main() {
       const sagaStatus = String(
         body.sagaStatus ?? body.saga?.status ?? body.saga_state ?? "",
       ).toLowerCase();
-      if (["failed", "waiting", "timeout", "timed_out"].includes(lastStatus) || ["failed", "waiting", "timeout", "timed_out"].includes(sagaStatus)) {
+      if (
+        ["failed", "waiting", "timeout", "timed_out"].includes(lastStatus) ||
+        ["failed", "waiting", "timeout", "timed_out"].includes(sagaStatus)
+      ) {
         sawFailure = true;
         break;
       }
@@ -273,7 +277,9 @@ async function main() {
     fail("order reached `reserved` after the failed saga — compensation did not hold");
   }
   log(`order ${orderId} final status: ${finalOrder.status}`);
-  console.log("PASS: m2-saga kill test passed (order waiting/failed, stock restored, never negative)");
+  console.log(
+    "PASS: m2-saga kill test passed (order waiting/failed, stock restored, never negative)",
+  );
 }
 
 main().catch((err) => {

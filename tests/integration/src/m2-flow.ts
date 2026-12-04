@@ -116,25 +116,15 @@ export function expectOkStatus(res: request.Response, allowed: number[]): void {
   }
 }
 
-export async function getItemId(
-  tenantId: string,
-  code: string,
-  auth: Auth,
-): Promise<string> {
-  const res = await request(INVENTORY_URL)
-    .get(`/api/v1/tenants/${tenantId}/items`)
-    .set(auth);
+export async function getItemId(tenantId: string, code: string, auth: Auth): Promise<string> {
+  const res = await request(INVENTORY_URL).get(`/api/v1/tenants/${tenantId}/items`).set(auth);
   expectStatus(res, 200);
   const item = asList(res.body).find((i) => i.code === code);
   if (!item) throw new Error(`item ${code} not found in tenant ${tenantId}`);
   return String(item.id);
 }
 
-export async function getWarehouseId(
-  tenantId: string,
-  code: string,
-  auth: Auth,
-): Promise<string> {
+export async function getWarehouseId(tenantId: string, code: string, auth: Auth): Promise<string> {
   const res = await request(PLATFORM_URL)
     .get(`/api/v1/tenants/${tenantId}/org-units?kind=warehouse`)
     .set(auth);
@@ -144,11 +134,7 @@ export async function getWarehouseId(
   return String(unit.id);
 }
 
-export async function getPartnerId(
-  tenantId: string,
-  code: string,
-  auth: Auth,
-): Promise<string> {
+export async function getPartnerId(tenantId: string, code: string, auth: Auth): Promise<string> {
   const res = await request(ORDERS_URL).get(`/api/v1/tenants/${tenantId}/partners`).set(auth);
   expectStatus(res, 200);
   const partner = asList(res.body).find((p) => p.code === code);

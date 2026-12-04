@@ -31,7 +31,6 @@ import {
 import {
   confirmOrder,
   createOrderFromQuote,
-  getOrder,
   getStock,
   lineQty,
   orderIdOf,
@@ -111,8 +110,7 @@ describe("m2-saga", () => {
       if (payments.status === 200) {
         const paid = asList(payments.body).find(
           (p) =>
-            String(p.orderId ?? p.order_id ?? "") === orderId &&
-            String(p.status ?? "") === "paid",
+            String(p.orderId ?? p.order_id ?? "") === orderId && String(p.status ?? "") === "paid",
         );
         expect(paid).toBeDefined();
       } else {

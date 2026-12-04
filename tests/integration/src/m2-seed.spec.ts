@@ -16,7 +16,6 @@ import {
   asObject,
   bearer,
   expectStatus,
-  INVENTORY_URL,
   ORDERS_URL,
   request,
   T1,
@@ -67,9 +66,7 @@ describe("m2-seed", () => {
     async () => {
       for (const tenantId of [T2, T3]) {
         const auth = await bearer(tenantId === T2 ? "ownerT2" : "ownerT3");
-        const res = await request(ORDERS_URL)
-          .get(`/api/v1/tenants/${tenantId}/quotes`)
-          .set(auth);
+        const res = await request(ORDERS_URL).get(`/api/v1/tenants/${tenantId}/quotes`).set(auth);
         expectStatus(res, 200);
         const quotes = asList(res.body);
         expect(quotes.filter((q) => String(q.code) === "BG-001").length).toBeGreaterThanOrEqual(1);

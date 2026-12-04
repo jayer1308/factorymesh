@@ -49,18 +49,15 @@ describe("m2-contention", () => {
 
       const results = await Promise.all(
         Array.from({ length: 100 }, () =>
-          request(INVENTORY_URL)
-            .post(`/api/v1/tenants/${T1}/reservations`)
-            .set(ownerAuth)
-            .send({
-              orderId: randomUUID(),
-              lineId: randomUUID(),
-              itemId: fm02Id,
-              warehouseId: kho01Id,
-              qty: 1,
-              expiresInSec: 10,
-              correlationId: randomUUID(),
-            }),
+          request(INVENTORY_URL).post(`/api/v1/tenants/${T1}/reservations`).set(ownerAuth).send({
+            orderId: randomUUID(),
+            lineId: randomUUID(),
+            itemId: fm02Id,
+            warehouseId: kho01Id,
+            qty: 1,
+            expiresInSec: 10,
+            correlationId: randomUUID(),
+          }),
         ),
       );
       const successes = results.filter((r) => r.status === 201 || r.status === 200);
@@ -84,7 +81,7 @@ describe("m2-contention", () => {
       const first = successes[0];
       expect(first).toBeDefined();
       const reservationId = String(
-        (asObject(first.body).id ?? asObject(first.body).reservationId ?? ""),
+        asObject(first.body).id ?? asObject(first.body).reservationId ?? "",
       );
       expect(reservationId).not.toBe("");
       const fetched = await request(INVENTORY_URL)

@@ -66,13 +66,9 @@ describe("m2-shortage", () => {
       await pollUntil(
         `demand for FM-01 (order ${orderId})`,
         async () => {
-          const res = await request(ORDERS_URL)
-            .get(`/api/v1/tenants/${T1}/demands`)
-            .set(ownerAuth);
+          const res = await request(ORDERS_URL).get(`/api/v1/tenants/${T1}/demands`).set(ownerAuth);
           expectStatus(res, 200);
-          demand = asList(res.body).find(
-            (d) => String(d.itemId ?? d.item_id ?? "") === fm01Id,
-          );
+          demand = asList(res.body).find((d) => String(d.itemId ?? d.item_id ?? "") === fm01Id);
           return demand !== undefined;
         },
         SAGA_TIMEOUT,
