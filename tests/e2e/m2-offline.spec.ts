@@ -113,6 +113,10 @@ async function createReservedOrder(
   expect(confirmRes.ok()).toBeTruthy();
 
   // The saga (reserve -> simulated pay) is async; poll for "reserved".
+  // The poll allows the same 120s the integration suite's SAGA_TIMEOUT
+  // gives the same saga — on a loaded 2-core CI runner the 7-service
+  // compose stack + Chromium can push the saga well past the 30s
+  // default Playwright test timeout. The assertion is unchanged.
   let current: ApiOrder = order;
   await expect
     .poll(
@@ -122,7 +126,7 @@ async function createReservedOrder(
         current = (await res.json()) as ApiOrder;
         return current.status;
       },
-      { timeout: 60000 },
+      { timeout: 120000 },
     )
     .toBe("reserved");
   return { orderId: order.id, lineId: current.lines[0].id };
@@ -147,6 +151,9 @@ test("offline ship conflicts with an online ship — unit shipped exactly once",
 }: {
   browser: Browser;
 }) => {
+  // The saga poll in createReservedOrder allows 120s (see the helper);
+  // the default 30s Playwright test timeout would kill the test first.
+  test.setTimeout(150_000);
   const contextA = await browser.newContext();
   const contextB = await browser.newContext();
   try {
@@ -195,6 +202,9 @@ test("offline ship syncs on reconnect and lands exactly once", async ({
 }: {
   browser: Browser;
 }) => {
+  // The saga poll in createReservedOrder allows 120s (see the helper);
+  // the default 30s Playwright test timeout would kill the test first.
+  test.setTimeout(150_000);
   const contextA = await browser.newContext();
   try {
     const pageA = await contextA.newPage();

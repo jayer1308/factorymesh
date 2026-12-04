@@ -544,10 +544,13 @@ export class SalesService {
               `line ${inputLine.lineId}: qty ${inputLine.qty} is below shipped+cancelled (${shipped + cancelled})`,
             );
           }
-          const reserved = Math.min(
-            toNum(existing["qty_reserved"]),
-            inputLine.qty - shipped - cancelled,
-          );
+          // Reserved quantity is recomputed from the current revision
+          // (M2 R-5): the full remaining quantity is reserved. When the
+          // qty grows, the reservation grows with it; when it shrinks,
+          // the excess is released. (The inventory hold itself is not
+          // re-reserved here — a later ship is still bounded by the
+          // inventory reservation; see repair notes.)
+          const reserved = inputLine.qty - shipped - cancelled;
           const updated = await client.query<Row>(
             `UPDATE order_lines
                 SET item_id = $1, item_code = $2, position = $3, qty_ordered = $4,

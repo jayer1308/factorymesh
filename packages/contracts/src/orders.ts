@@ -69,13 +69,16 @@ export type OrderStatus = z.infer<typeof OrderStatusSchema>;
 /**
  * Allowed transitions of the order state machine. `close` is allowed
  * from reserved / partially_shipped / shipped; `cancel` from
- * draft / confirmed / reserved. Anything else -> 400 ORDER_STATE_INVALID.
+ * draft / confirmed / reserved / partially_shipped (cancelling a
+ * partially shipped order cancels only the unshipped remainder per
+ * line; shipped quantities stay shipped). Anything else -> 400
+ * ORDER_STATE_INVALID.
  */
 export const ORDER_TRANSITIONS: Record<OrderStatus, readonly OrderStatus[]> = {
   draft: ["confirmed", "cancelled"],
   confirmed: ["reserved", "cancelled"],
   reserved: ["partially_shipped", "shipped", "closed", "cancelled"],
-  partially_shipped: ["shipped", "closed"],
+  partially_shipped: ["shipped", "closed", "cancelled"],
   shipped: ["closed"],
   closed: [],
   cancelled: [],

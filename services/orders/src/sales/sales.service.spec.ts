@@ -64,7 +64,7 @@ describe("SalesService — state machine", () => {
     expect(envelope.payload.lines).toHaveLength(2);
   });
 
-  it("rejects cancelling a partially shipped order", async () => {
+  it("cancelling a partially shipped order cancels only the unshipped remainder", async () => {
     const order = await makeOrder();
     await service.confirmOrder(T1, order.id);
     const saga = db.sagas[0];
@@ -103,11 +103,19 @@ describe("SalesService — state machine", () => {
     );
     expect(shipped.status).toBe("partially_shipped");
     expect(shipped.lines[0]?.qtyShipped).toBe(4);
-    await expect(service.cancelOrder(T1, order.id)).rejects.toMatchObject({
-      response: { code: "ORDER_STATE_INVALID" },
-    });
-    const closed = await service.closeOrder(T1, order.id);
-    expect(closed.status).toBe("closed");
+    const cancelled = await service.cancelOrder(T1, order.id);
+    expect(cancelled.status).toBe("cancelled");
+    // Line A: ordered 10, shipped 4, remaining 6 cancelled.
+    expect(cancelled.lines[0]?.qtyOrdered).toBe(10);
+    expect(cancelled.lines[0]?.qtyShipped).toBe(4);
+    expect(cancelled.lines[0]?.qtyCancelled).toBe(6);
+    expect(cancelled.lines[0]?.qtyReserved).toBe(0);
+    // Line B: ordered 5, shipped 0, all 5 cancelled.
+    expect(cancelled.lines[1]?.qtyOrdered).toBe(5);
+    expect(cancelled.lines[1]?.qtyShipped).toBe(0);
+    expect(cancelled.lines[1]?.qtyCancelled).toBe(5);
+    expect(cancelled.lines[1]?.qtyReserved).toBe(0);
+    // Cancelled is terminal: a further close is refused.
     await expect(service.closeOrder(T1, order.id)).rejects.toMatchObject({
       response: { code: "ORDER_STATE_INVALID" },
     });
@@ -179,6 +187,8 @@ describe("SalesService — revisions", () => {
     expect(revised.currentRevision).toBe(2);
     expect(revised.totalAmount).toBe(1440);
     expect(revised.lines[0]?.qtyOrdered).toBe(12);
+    // R-5: the reserved quantity is recomputed from the current revision.
+    expect(revised.lines[0]?.qtyReserved).toBe(12);
     const old = await service.getRevision(T1, order.id, 1);
     expect(old.revision).toBe(1);
     expect(old.totalAmount).toBe(1000);

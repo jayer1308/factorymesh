@@ -26,11 +26,13 @@ describe("order state machine", () => {
     }
   });
 
-  it("allows cancel only from draft / confirmed / reserved", () => {
+  it("allows cancel from draft / confirmed / reserved / partially_shipped", () => {
     expect(isLegalOrderTransition("draft", "cancelled")).toBe(true);
     expect(isLegalOrderTransition("confirmed", "cancelled")).toBe(true);
     expect(isLegalOrderTransition("reserved", "cancelled")).toBe(true);
-    expect(isLegalOrderTransition("partially_shipped", "cancelled")).toBe(false);
+    // Cancelling a partially shipped order cancels only the unshipped
+    // remainder per line; shipped quantities stay shipped (M2 R-3).
+    expect(isLegalOrderTransition("partially_shipped", "cancelled")).toBe(true);
     expect(isLegalOrderTransition("shipped", "cancelled")).toBe(false);
   });
 
