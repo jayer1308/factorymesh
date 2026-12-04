@@ -68,26 +68,14 @@ const STORE_NAME = "queued-mutations";
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    // TEMP-DIAG (round 11): trace where the offline enqueue hangs.
-    console.log("[diag-queue] openDb start");
     const request = indexedDB.open(DB_NAME, 1);
     request.onupgradeneeded = () => {
-      console.log("[diag-queue] openDb onupgradeneeded");
       if (!request.result.objectStoreNames.contains(STORE_NAME)) {
         request.result.createObjectStore(STORE_NAME, { keyPath: "id" });
       }
     };
-    request.onsuccess = () => {
-      console.log("[diag-queue] openDb onsuccess");
-      resolve(request.result);
-    };
-    request.onerror = () => {
-      console.log("[diag-queue] openDb onerror", request.error);
-      reject(request.error ?? new Error("Không mở được IndexedDB."));
-    };
-    request.onblocked = () => {
-      console.log("[diag-queue] openDb ONBLOCKED — another connection holds the DB");
-    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("Không mở được IndexedDB."));
   });
 }
 
@@ -141,11 +129,8 @@ export class IndexedDBMutationStore implements MutationStore {
       // mutation would stay pending (button disabled, nothing
       // queued). Attaching first guarantees the handler is in place.
       const done = awaitTransaction(tx);
-      console.log("[diag-queue] put request start", item.id);
       await promisify(tx.objectStore(STORE_NAME).put(item));
-      console.log("[diag-queue] put request ok, awaiting tx complete");
       await done;
-      console.log("[diag-queue] put tx complete");
     } finally {
       db.close();
     }

@@ -127,6 +127,12 @@ function QuoteSection({ tenantId, canCreate }: { tenantId: string; canCreate: bo
     retry: false,
   });
   const confirmMutation = useMutation({
+    // networkMode "always": TanStack Query pauses mutations while
+    // offline by default ("online"), so the mutationFn — which is
+    // where the offline enqueue lives — would never run and the
+    // confirm would silently never queue. "always" lets the
+    // mutationFn run offline so it can enqueue.
+    networkMode: "always",
     mutationFn: async (quoteId: string) => {
       if (!isOnline()) {
         // Offline: queue the confirm; it syncs on reconnect.
@@ -257,6 +263,10 @@ function OrderSection({ tenantId, canCreate }: { tenantId: string; canCreate: bo
   const { fields, append, remove } = useFieldArray({ control: form.control, name: "lines" });
 
   const createMutation = useMutation({
+    // networkMode "always": see confirmMutation above — without it
+    // the mutationFn is paused while offline and the create-order
+    // never queues.
+    networkMode: "always",
     mutationFn: async (values: CreateOrderForm) => {
       if (!isOnline()) {
         // Offline: queue the create-order mutation; it syncs on reconnect.

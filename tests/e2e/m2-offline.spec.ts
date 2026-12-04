@@ -146,93 +146,6 @@ async function shipInUi(page: Page, orderId: string, qty: number): Promise<void>
   await page.getByRole("button", { name: "Xuất kho" }).click();
 }
 
-function forwardQueueLogs(page: Page, label: string): void {
-  // TEMP-DIAG (round 14): forward the queue's browser console trace
-  // to the Playwright stdout so the CI log shows where enqueue hangs.
-  page.on("console", (msg) => {
-    const text = msg.text();
-    if (text.startsWith("[diag-queue]")) {
-      console.log(`[browser:${label}]`, text);
-    }
-  });
-  // TEMP-DIAG (round 14): also surface any uncaught page error and
-  // console error — a throw inside the form submit handler would
-  // silently kill the submit (neither onValid nor onInvalid runs).
-  page.on("pageerror", (error) => {
-    console.log(
-      `[browser:${label}] PAGEERROR`,
-      error instanceof Error ? error.message : String(error),
-    );
-  });
-  page.on("console", (msg) => {
-    if (msg.type() === "error" && !msg.text().startsWith("[diag-queue]")) {
-      console.log(`[browser:${label}] CONSOLE-ERROR`, msg.text());
-    }
-  });
-  // TEMP-DIAG (round 16): handleSubmit returns a promise the form
-  // never awaits — if it rejects (resolver throws, onValid throws),
-  // the rejection is unhandled and invisible to pageerror. Surface
-  // it so the CI log shows the exact failure.
-  void page.evaluate(() => {
-    window.addEventListener("unhandledrejection", (event) => {
-      console.log(
-        "[diag-queue] UNHANDLED-REJECTION",
-        event.reason instanceof Error ? event.reason.message : String(event.reason),
-      );
-    });
-  });
-}
-
-async function dumpOfflineShipState(page: Page, label: string): Promise<void> {
-  const state = await page.evaluate(async () => {
-    const onLine = navigator.onLine;
-    const lineSelect = document.querySelector(
-      '[data-testid="ship-line"]',
-    ) as HTMLSelectElement | null;
-    const qtyInput = document.querySelector('[data-testid="ship-qty"]') as HTMLInputElement | null;
-    const shipButton = [...document.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("Xuất kho"),
-    ) as HTMLButtonElement | undefined;
-    const formValues = {
-      lineId: lineSelect?.value ?? null,
-      lineOptions: lineSelect ? [...lineSelect.options].map((o) => o.value) : null,
-      qty: qtyInput?.value ?? null,
-      qtyValueAsNumber: qtyInput?.valueAsNumber ?? null,
-      buttonDisabled: shipButton?.disabled ?? null,
-    };
-    let queue: unknown = "indexedDB-unavailable";
-    try {
-      const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const req = indexedDB.open("factorymesh-pwa", 1);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-      const items = await new Promise<unknown[]>((resolve, reject) => {
-        const req = db
-          .transaction("queued-mutations", "readonly")
-          .objectStore("queued-mutations")
-          .getAll();
-        req.onsuccess = () => resolve(req.result as unknown[]);
-        req.onerror = () => reject(req.error);
-      });
-      db.close();
-      queue = items.map((i) => {
-        const x = i as { kind?: unknown; status?: unknown; url?: unknown };
-        return { kind: x.kind, status: x.status, url: x.url };
-      });
-    } catch (e) {
-      queue = `error: ${e instanceof Error ? e.message : String(e)}`;
-    }
-    const shipQueued = document.querySelector('[data-testid="ship-queued"]') !== null;
-    const shipError = document.body.textContent?.includes("Không xuất kho được.") ?? false;
-    const queuedPanel = document.querySelector('[data-testid="queued-mutations-panel"]') !== null;
-    return { onLine, formValues, queue, shipQueued, shipError, queuedPanel };
-  });
-  // Diagnostic (temporary): prints the browser-side offline state to
-  // the Playwright stdout so the CI log shows what actually happened.
-  console.log(`[diag:${label}]`, JSON.stringify(state));
-}
-
 test("offline ship conflicts with an online ship — unit shipped exactly once", async ({
   browser,
 }: {
@@ -248,7 +161,6 @@ test("offline ship conflicts with an online ship — unit shipped exactly once",
     const pageB = await contextB.newPage();
     await loginAs(pageA, OWNER_T1);
     await loginAs(pageB, OWNER_T1);
-    forwardQueueLogs(pageA, "conflict");
 
     const { orderId, lineId } = await createReservedOrder(pageA.request);
 
@@ -272,10 +184,7 @@ test("offline ship conflicts with an online ship — unit shipped exactly once",
     await contextA.setOffline(true);
     await expect(pageA.getByTestId("offline-banner")).toBeVisible();
     await pageA.getByTestId("ship-qty").fill("6");
-    await dumpOfflineShipState(pageA, "conflict-before-click");
     await pageA.getByRole("button", { name: "Xuất kho" }).click();
-    await pageA.waitForTimeout(1500);
-    await dumpOfflineShipState(pageA, "conflict");
     await expect(pageA.getByTestId("ship-queued")).toBeVisible();
     await expect(pageA.getByTestId("queued-mutations-panel")).toBeVisible();
     await expect(pageA.getByTestId("queued-mutation")).toHaveCount(1);
@@ -307,7 +216,6 @@ test("offline ship syncs on reconnect and lands exactly once", async ({
   try {
     const pageA = await contextA.newPage();
     await loginAs(pageA, OWNER_T1);
-    forwardQueueLogs(pageA, "sync");
 
     const { orderId, lineId } = await createReservedOrder(pageA.request);
 
@@ -317,10 +225,7 @@ test("offline ship syncs on reconnect and lands exactly once", async ({
     await contextA.setOffline(true);
     await expect(pageA.getByTestId("offline-banner")).toBeVisible();
     await pageA.getByTestId("ship-qty").fill("2");
-    await dumpOfflineShipState(pageA, "sync-before-click");
     await pageA.getByRole("button", { name: "Xuất kho" }).click();
-    await pageA.waitForTimeout(1500);
-    await dumpOfflineShipState(pageA, "sync");
     await expect(pageA.getByTestId("ship-queued")).toBeVisible();
     await expect(pageA.getByTestId("queued-mutation")).toHaveCount(1);
 

@@ -186,6 +186,12 @@ function OrderDetail({
   };
 
   const confirmMutation = useMutation({
+    // networkMode "always": TanStack Query pauses mutations while
+    // offline by default ("online"), so the mutationFn — which is
+    // where the offline enqueue lives — would never run and the
+    // confirm would silently never queue. "always" lets the
+    // mutationFn run offline so it can enqueue.
+    networkMode: "always",
     mutationFn: async () => {
       const url = `/api/v1/tenants/${tenantId}/orders/${orderId}/confirm`;
       if (!isOnline()) {
@@ -214,22 +220,17 @@ function OrderDetail({
   });
 
   const shipMutation = useMutation({
+    // networkMode "always": see confirmMutation — without it the
+    // mutationFn is paused while offline and the ship never queues.
+    networkMode: "always",
     mutationFn: async (values: ShipForm) => {
       const url = `/api/v1/tenants/${tenantId}/orders/${orderId}/ship`;
       const body = { lineId: values.lineId, qty: values.qty };
-      // TEMP-DIAG (round 12): trace which branch the ship takes.
-      console.log(
-        "[diag-queue] ship mutationFn start",
-        JSON.stringify({ onLine: navigator.onLine, isOnline: isOnline() }),
-      );
       if (!isOnline()) {
-        console.log("[diag-queue] ship offline branch: enqueue");
         const item = await offlineQueue.enqueue("ship", url, "POST", body);
-        console.log("[diag-queue] ship enqueue done", item.id);
         notifyQueueChanged();
         return { queuedId: item.id } as const;
       }
-      console.log("[diag-queue] ship ONLINE branch: shipOrder");
       try {
         return {
           order: await shipOrder(
@@ -244,10 +245,6 @@ function OrderDetail({
           ),
         } as const;
       } catch (error) {
-        console.log(
-          "[diag-queue] shipOrder threw",
-          error instanceof Error ? error.message : String(error),
-        );
         if (error instanceof ApiClientError && error.status === undefined) {
           // Network dropped: queue the ship instead of losing it. The
           // clientMutationId in the queue item dedups the replay.
@@ -495,12 +492,7 @@ function ShipForm({
   // remains the authority on ship validity (SHIP_CONFLICT,
   // over-ship rejection), so this does not weaken the checks.
   const submitShip = (): void => {
-    const values = form.getValues();
-    // TEMP-DIAG (round 18): log what RHF thinks the values are —
-    // the DOM shows a valid lineId/qty but getValues() may not.
-    console.log("[diag-queue] submitShip getValues", JSON.stringify(values));
-    const parsed = shipSchema.safeParse(values);
-    console.log("[diag-queue] submitShip safeParse success", parsed.success);
+    const parsed = shipSchema.safeParse(form.getValues());
     if (!parsed.success) {
       return;
     }
