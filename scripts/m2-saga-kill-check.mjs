@@ -156,7 +156,8 @@ async function main() {
       lines: [{ itemId: fm01.id, qty: 3, unitPrice: 1500000 }],
     }),
   });
-  if (quote.status !== 201) fail(`create quote failed: HTTP ${quote.status}`);
+  if (quote.status !== 201)
+    fail(`create quote failed: HTTP ${quote.status} ${JSON.stringify(quote.body)?.slice(0, 500)}`);
   const quoteConfirmed = await apiJson(
     ORDERS_URL,
     `/api/v1/tenants/${T1}/quotes/${quote.body.id}/confirm`,
@@ -164,16 +165,45 @@ async function main() {
     { method: "POST", body: "{}" },
   );
   if (![200, 201].includes(quoteConfirmed.status)) {
-    fail(`confirm quote failed: HTTP ${quoteConfirmed.status}`);
+    fail(
+      `confirm quote failed: HTTP ${quoteConfirmed.status} ${JSON.stringify(quoteConfirmed.body)?.slice(0, 500)}`,
+    );
   }
+  // A quote confirm returns the Quote, never an order, so orderId is
+  // always absent here and the order must be created explicitly. POST
+  // /orders with only { quoteId } is rejected (CreateOrderSchema
+  // requires `lines`), so on 400/404/422 fall back to a direct create
+  // with the quote's lines — the same pattern as m2-flow.ts createOrder,
+  // whose fallback is why the m2-saga suite passes while this script
+  // used to 400 here (gate attempt 1: VALIDATION_FAILED, "expected
+  // array, received undefined").
   let orderId = quoteConfirmed.body.orderId ?? quoteConfirmed.body.order?.id;
   if (!orderId) {
-    const order = await apiJson(ORDERS_URL, `/api/v1/tenants/${T1}/orders`, salesAuth, {
+    const fromQuote = await apiJson(ORDERS_URL, `/api/v1/tenants/${T1}/orders`, salesAuth, {
       method: "POST",
       body: JSON.stringify({ quoteId: quote.body.id }),
     });
-    if (order.status !== 201) fail(`create order failed: HTTP ${order.status}`);
-    orderId = order.body.id;
+    if (fromQuote.status === 201) {
+      orderId = fromQuote.body.id;
+    } else if ([400, 404, 422].includes(fromQuote.status)) {
+      const order = await apiJson(ORDERS_URL, `/api/v1/tenants/${T1}/orders`, salesAuth, {
+        method: "POST",
+        body: JSON.stringify({
+          partnerId: kh01.id,
+          lines: [{ itemId: fm01.id, qty: 3, unitPrice: 1500000 }],
+        }),
+      });
+      if (order.status !== 201) {
+        fail(
+          `create order failed: HTTP ${order.status} ${JSON.stringify(order.body)?.slice(0, 500)}`,
+        );
+      }
+      orderId = order.body.id;
+    } else {
+      fail(
+        `create order failed: HTTP ${fromQuote.status} ${JSON.stringify(fromQuote.body)?.slice(0, 500)}`,
+      );
+    }
   }
   const confirmed = await apiJson(
     ORDERS_URL,
@@ -182,7 +212,9 @@ async function main() {
     { method: "POST", body: "{}" },
   );
   if (![200, 201, 202].includes(confirmed.status)) {
-    fail(`confirm order failed: HTTP ${confirmed.status}`);
+    fail(
+      `confirm order failed: HTTP ${confirmed.status} ${JSON.stringify(confirmed.body)?.slice(0, 500)}`,
+    );
   }
   log(`order ${orderId} confirm started (saga in progress)`);
 
