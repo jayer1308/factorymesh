@@ -4,10 +4,12 @@ import type { BffSession } from "../auth/session.js";
 /**
  * BFF proxy for /api/v1/*.
  *
- * Routing (coordinator contract): /partners -> orders :3001,
+ * Routing (coordinator contract, M2): /partners -> orders :3001,
  * /items -> inventory :3002, /boms -> manufacturing :3003,
- * everything else under /tenants/* (and non-tenant /api/v1 paths)
- * -> platform :3008.
+ * /quotes, /orders, /demands -> orders :3001;
+ * /reservations, /stock, /stock-movements -> inventory :3002;
+ * /payments -> finance :3004; everything else under /tenants/*
+ * (and non-tenant /api/v1 paths) -> platform :3008.
  *
  * Enforcement, before any forward:
  *  - a logged-in session with an access token (401 otherwise);
@@ -16,15 +18,18 @@ import type { BffSession } from "../auth/session.js";
  *  - CSRF is enforced by the global CSRF middleware, not here.
  * The client's Authorization header is NEVER trusted: the BFF injects
  * its own `Authorization: Bearer <session access token>`.
+ * Upstream error bodies (including 409 SHIP_CONFLICT) are passed
+ * through unchanged: status, content-type and body are all forwarded.
  */
 
-export type ProxyServiceName = "platform" | "orders" | "inventory" | "manufacturing";
+export type ProxyServiceName = "platform" | "orders" | "inventory" | "manufacturing" | "finance";
 
 export const SERVICE_BASE_URLS: Record<ProxyServiceName, string> = {
   platform: "http://localhost:3008",
   orders: "http://localhost:3001",
   inventory: "http://localhost:3002",
   manufacturing: "http://localhost:3003",
+  finance: "http://localhost:3004",
 };
 
 export const SERVICE_ENV_VARS: Record<ProxyServiceName, string> = {
@@ -32,6 +37,7 @@ export const SERVICE_ENV_VARS: Record<ProxyServiceName, string> = {
   orders: "ORDERS_URL",
   inventory: "INVENTORY_URL",
   manufacturing: "MANUFACTURING_URL",
+  finance: "FINANCE_URL",
 };
 
 export function serviceBaseUrl(service: ProxyServiceName): string {
@@ -46,14 +52,27 @@ export function resolveProxyTarget(pathname: string): ProxyServiceName | null {
   const segments = pathname.split("/").filter((s) => s.length > 0);
   // segments: ["api", "v1", "tenants", "<tenantId>", "<resource>", ...]
   const resource = segments[1] === "v1" && segments[2] === "tenants" ? segments[4] : segments[2];
-  if (resource === "partners") {
+  if (
+    resource === "partners" ||
+    resource === "quotes" ||
+    resource === "orders" ||
+    resource === "demands"
+  ) {
     return "orders";
   }
-  if (resource === "items") {
+  if (
+    resource === "items" ||
+    resource === "reservations" ||
+    resource === "stock" ||
+    resource === "stock-movements"
+  ) {
     return "inventory";
   }
   if (resource === "boms") {
     return "manufacturing";
+  }
+  if (resource === "payments") {
+    return "finance";
   }
   return "platform";
 }

@@ -5,12 +5,13 @@
 // never boot compose themselves. Service URLs come from env with the
 // compose port-map defaults.
 import request from "supertest";
-import { authHeaders, loginAs, type DemoUserKey } from "@factorymesh/test-support";
+import { authHeaders, loginAs, waitFor, type DemoUserKey } from "@factorymesh/test-support";
 
 export const PLATFORM_URL = process.env.PLATFORM_URL ?? "http://localhost:3008";
 export const ORDERS_URL = process.env.ORDERS_URL ?? "http://localhost:3001";
 export const INVENTORY_URL = process.env.INVENTORY_URL ?? "http://localhost:3002";
 export const MANUFACTURING_URL = process.env.MANUFACTURING_URL ?? "http://localhost:3003";
+export const FINANCE_URL = process.env.FINANCE_URL ?? "http://localhost:3004";
 export const BFF_URL = process.env.BFF_URL ?? "http://localhost:3000";
 export const KEYCLOAK_URL = process.env.KEYCLOAK_URL ?? "http://localhost:8080";
 export const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:6379";
@@ -92,6 +93,13 @@ export function expectForbidden(res: request.Response): void {
     "INVITE_EXPIRED",
     "SESSION_REVOKED",
     "UNAUTHORIZED",
+    // M2 codes (coordinator contract).
+    "INSUFFICIENT_STOCK",
+    "RESERVATION_EXPIRED",
+    "ORDER_STATE_INVALID",
+    "SAGA_FAILED",
+    "SHIP_CONFLICT",
+    "DEMAND_EXISTS",
   ];
   if (typeof body.code !== "string" || !known.includes(body.code)) {
     throw new Error(
@@ -101,6 +109,28 @@ export function expectForbidden(res: request.Response): void {
   if (typeof body.message !== "string" || body.message.length === 0) {
     throw new Error(`expected an error message, got ${JSON.stringify(res.body)?.slice(0, 300)}`);
   }
+}
+
+/** Poll `fn` until it returns true (M2: saga completion, reservation expiry). */
+export async function pollUntil(
+  label: string,
+  fn: () => boolean | Promise<boolean>,
+  timeoutMs = 90_000,
+  intervalMs = 1_000,
+): Promise<void> {
+  try {
+    await waitFor(fn, { timeoutMs, intervalMs });
+  } catch {
+    throw new Error(`poll timed out after ${timeoutMs}ms: ${label}`);
+  }
+}
+
+/** First defined field among the given names (tolerates camelCase/snake_case). */
+export function pickField(obj: Record<string, unknown>, ...names: string[]): unknown {
+  for (const name of names) {
+    if (obj[name] !== undefined && obj[name] !== null) return obj[name];
+  }
+  return undefined;
 }
 
 export { request };

@@ -116,6 +116,8 @@ services:
     profiles: ["core"]
     environment:
       DATABASE_URL: postgres://orders_user:${ORDERS_DB_PASSWORD:-orders-demo}@localhost:5432/orders_db
+      REDIS_URL: redis://localhost:6379
+      INVENTORY_URL: http://localhost:3002
       PORT: "3001"
     depends_on:
       postgres:
@@ -177,6 +179,7 @@ services:
     profiles: ["core"]
     environment:
       DATABASE_URL: postgres://finance_user:${FINANCE_DB_PASSWORD:-finance-demo}@localhost:5432/finance_db
+      REDIS_URL: redis://localhost:6379
       PORT: "3004"
     depends_on:
       postgres:

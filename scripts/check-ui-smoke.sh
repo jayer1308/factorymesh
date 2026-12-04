@@ -71,12 +71,25 @@ DATABASE_URL="postgres://platform_user:${PLATFORM_DB_PASSWORD:-platform-demo}@lo
 DATABASE_URL="postgres://orders_user:${ORDERS_DB_PASSWORD:-orders-demo}@localhost:5432/orders_db" pnpm --filter @factorymesh/orders run migrate
 DATABASE_URL="postgres://inventory_user:${INVENTORY_DB_PASSWORD:-inventory-demo}@localhost:5432/inventory_db" pnpm --filter @factorymesh/inventory run migrate
 DATABASE_URL="postgres://manufacturing_user:${MANUFACTURING_DB_PASSWORD:-manufacturing-demo}@localhost:5432/manufacturing_db" pnpm --filter @factorymesh/manufacturing run migrate
+DATABASE_URL="postgres://finance_user:${FINANCE_DB_PASSWORD:-finance-demo}@localhost:5432/finance_db" pnpm --filter @factorymesh/finance run migrate
 
 echo "== seeding demo data =="
 node scripts/seed-demo.mjs
 
 echo "== running Playwright smoke suite =="
+set +e
 E2E_BASE_URL=http://localhost:3000 pnpm --filter @factorymesh/e2e exec playwright test
+PLAYWRIGHT_EXIT=$?
+set -e
+if [ "$PLAYWRIGHT_EXIT" -ne 0 ]; then
+  # The saga is async (outbox -> BullMQ -> consumers); when a Playwright
+  # test fails waiting on it, the service logs are the only evidence of
+  # where the event chain broke. Dump them BEFORE the EXIT trap tears
+  # the stack down (down -v destroys the containers and their logs).
+  echo "== Playwright failed (exit $PLAYWRIGHT_EXIT); dumping service logs for diagnosis =="
+  docker compose -f "$COMPOSE_FILE" --profile core logs --tail=200 orders inventory finance web || true
+  exit "$PLAYWRIGHT_EXIT"
+fi
 
 echo ""
 echo "PASS: UI smoke passed"

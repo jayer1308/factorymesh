@@ -1,0 +1,12 @@
+{
+  "background_color": "#ffffff",
+  "description": "Hệ thống vận hành sản xuất — bán hàng ngoại tuyến và đồng bộ khi có mạng.",
+  "display": "standalone",
+  "icons": [{ "purpose": "any", "sizes": "any", "src": "/icon.svg", "type": "image/svg+xml" }],
+  "lang": "vi",
+  "name": "FactoryMesh",
+  "scope": "/",
+  "short_name": "FactoryMesh",
+  "start_url": "/",
+  "theme_color": "#0f172a"
+}

@@ -23,7 +23,9 @@ import { validateKeycloakToken } from "@factorymesh/contracts";
  *    caching) -> 403 NOT_MEMBER when the caller is not a member.
  * 4. When the handler is marked with @RequireWrite(), only
  *    `company_admin` may proceed -> 403 ROLE_FORBIDDEN. All other roles
- *    are read-only in M1.
+ *    are read-only in M1. When the handler is marked with
+ *    @RequireRoles(...), only one of the listed roles may proceed
+ *    (M2 reservation writes: company_admin, sales, warehouse).
  * The tenantId in the URL path is authoritative; a membership for a
  * different tenant is refused with 403 TENANT_FORBIDDEN.
  *
@@ -42,6 +44,14 @@ export const DEFAULT_TOKEN_VALIDATOR: TokenValidator = validateKeycloakToken;
 
 export const RequireWrite = (): MethodDecorator & ClassDecorator =>
   SetMetadata("requireWrite", true) as MethodDecorator & ClassDecorator;
+
+/**
+ * Require one of the given roles (M2 writes: reservation create /
+ * release / consume accept company_admin, sales or warehouse).
+ * Checked after membership; a role outside the list -> 403 ROLE_FORBIDDEN.
+ */
+export const RequireRoles = (...roles: string[]): MethodDecorator & ClassDecorator =>
+  SetMetadata("requireRoles", roles) as MethodDecorator & ClassDecorator;
 
 @Injectable()
 export class TenantAuthGuard implements CanActivate {
@@ -112,6 +122,16 @@ export class TenantAuthGuard implements CanActivate {
     }
     request.membership = membership;
     request.userId = payload.sub;
+    const requireRoles = this.reflector.getAllAndOverride<string[]>("requireRoles", [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (requireRoles && !requireRoles.includes(membership.role)) {
+      throw new HttpException(
+        { code: "ROLE_FORBIDDEN", message: `one of roles ${requireRoles.join(", ")} required` },
+        HttpStatus.FORBIDDEN,
+      );
+    }
     const requireWrite = this.reflector.getAllAndOverride<boolean>("requireWrite", [
       context.getHandler(),
       context.getClass(),
