@@ -481,6 +481,14 @@ function ShipForm({
       ) : (
         <form
           className="mt-3 flex flex-wrap items-end gap-2"
+          // noValidate: the server is the authority on ship validity
+          // (and the offline queue must capture the attempt so a
+          // conflict can be detected on sync). The input's max is only
+          // a hint; the browser's native validation would otherwise
+          // block an offline ship whose qty exceeds the (possibly
+          // stale) remaining quantity, so the mutation would never be
+          // queued and no conflict screen could ever appear.
+          noValidate
           onSubmit={form.handleSubmit((values) => onShip(values))}
         >
           <label className="block text-sm">

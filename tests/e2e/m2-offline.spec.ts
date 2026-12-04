@@ -164,6 +164,15 @@ test("offline ship conflicts with an online ship — unit shipped exactly once",
 
     const { orderId, lineId } = await createReservedOrder(pageA.request);
 
+    // A opens the order page FIRST, while the order is still fully
+    // reserved (remaining 10) — A's UI is stale once B ships below,
+    // which is exactly the offline-conflict scenario: A attempts to
+    // ship 6 that B already shipped, and the server must refuse it
+    // on sync. (Loading the page after B ships would show remaining
+    // 4, and the browser would block shipping 6.)
+    await pageA.goto(`/sales/orders/${orderId}`);
+    await expect(pageA.getByRole("button", { name: "Xuất kho" })).toBeVisible();
+
     // B ships 6 online.
     await shipInUi(pageB, orderId, 6);
     await expect(pageB.getByTestId(`order-line-${lineId}`).locator("td").nth(3)).toHaveText("6", {
@@ -172,8 +181,6 @@ test("offline ship conflicts with an online ship — unit shipped exactly once",
 
     // A goes offline and ships the same 6 in the UI: the mutation is
     // queued, not lost and not sent.
-    await pageA.goto(`/sales/orders/${orderId}`);
-    await expect(pageA.getByRole("button", { name: "Xuất kho" })).toBeVisible();
     await contextA.setOffline(true);
     await expect(pageA.getByTestId("offline-banner")).toBeVisible();
     await pageA.getByTestId("ship-qty").fill("6");
