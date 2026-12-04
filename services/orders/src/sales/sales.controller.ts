@@ -11,7 +11,7 @@ import {
   Query,
   UseGuards,
 } from "@nestjs/common";
-import { ApiOperation, ApiResponse } from "@nestjs/swagger";
+import { ApiOperation } from "@nestjs/swagger";
 import { RequireRoles, TenantAuthGuard } from "../auth/tenant-auth.guard";
 import { SalesService } from "./sales.service";
 

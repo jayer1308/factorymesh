@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { SalesService, type InventoryConsumeResult } from "./sales.service";
 import { createFakeDb, fakePool, type FakeDb } from "../test/fake-db";
 import { SagaSweeperService } from "../saga/saga-sweeper.service";
@@ -289,6 +289,8 @@ describe("SalesService — ship idempotency", () => {
       "mutation-1",
     );
     expect(first.lines[0]?.qtyShipped).toBe(4);
+    // Shipping consumes the reservation: reserved drops with shipped.
+    expect(first.lines[0]?.qtyReserved).toBe(6);
     expect(consumeCalls).toBe(1);
     const second = await service.shipOrder(
       T1,
@@ -436,6 +438,29 @@ describe("SalesService — saga event handlers", () => {
       shortfall: [{ itemId: ITEM_A, requested: 10, available: 4 }],
     });
     expect(await service.listDemands(T1, order.id)).toHaveLength(1);
+  });
+
+  it("refuses a reservation event whose order disagrees with its saga correlation", async () => {
+    const { order, corr } = await confirmedOrder();
+    const otherOrder = await service.createOrder(T1, {
+      lines: [{ itemId: ITEM_A, qty: 1, unitPrice: 10 }],
+    });
+    await expect(
+      service.applyReservationCreated(T1, {
+        tenantId: T1,
+        orderId: otherOrder.id,
+        reservationId: "00000000-0000-4000-8000-000000000101",
+        itemId: ITEM_A,
+        qty: 1,
+        correlationId: corr,
+      }),
+    ).rejects.toThrow(/belongs to order/);
+    // Neither order was touched and no payment was requested.
+    expect((await service.getOrder(T1, order.id)).lines[0]?.qtyReserved).toBe(0);
+    expect((await service.getOrder(T1, otherOrder.id)).lines[0]?.qtyReserved).toBe(0);
+    expect(db.outbox.filter((r) => r["event_type"] === "finance.payment.requested")).toHaveLength(
+      0,
+    );
   });
 
   it("payment.failed fails the saga and leaves the order confirmed", async () => {

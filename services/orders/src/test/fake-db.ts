@@ -281,6 +281,9 @@ export function fakePool(db: FakeDb): Pool {
       const row = db.orderLines.find((r) => r["id"] === p1);
       if (!row) return { rows: [], rowCount: 0 };
       row["qty_shipped"] = Number(row["qty_shipped"]) + Number(p0);
+      // Shipping consumes the reservation (same invariant as the real
+      // SQL: reserved must stay <= ordered - shipped - cancelled).
+      row["qty_reserved"] = Math.max(Number(row["qty_reserved"]) - Number(p0), 0);
       return { rows: [row], rowCount: 1 };
     }
     if (normalized.startsWith("UPDATE order_lines SET qty_cancelled = qty_ordered")) {

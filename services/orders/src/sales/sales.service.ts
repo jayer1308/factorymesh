@@ -695,7 +695,8 @@ export class SalesService {
       }
       const updatedLine = await client.query<Row>(
         `UPDATE order_lines
-            SET qty_shipped = qty_shipped + $1
+            SET qty_shipped = qty_shipped + $1,
+                qty_reserved = GREATEST(qty_reserved - $1, 0)
           WHERE id = $2 RETURNING *`,
         [input.qty, input.lineId],
       );
@@ -978,7 +979,7 @@ export class SalesService {
           [event.orderId, short.itemId],
         );
         if ((existing.rowCount ?? 0) > 0) continue;
-        const { kind, reason } = await this.resolveDemandKind(tenantId, short.itemId);
+        const { kind, reason } = await this.resolveDemandKind();
         await client.query(
           `INSERT INTO demands (tenant_id, order_id, order_line_id, item_id, qty, kind, reason)
            VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -1011,10 +1012,7 @@ export class SalesService {
    * the demand defaults to purchase and the reason is recorded.
    * Subclasses/tests may override this with a token-aware lookup.
    */
-  protected async resolveDemandKind(
-    _tenantId: string,
-    _itemId: string,
-  ): Promise<{ kind: DemandKind; reason: string }> {
+  protected async resolveDemandKind(): Promise<{ kind: DemandKind; reason: string }> {
     return {
       kind: "purchase",
       reason: "item kind unavailable to the events consumer (no user token); defaulted to purchase",
@@ -1084,7 +1082,17 @@ export class SalesService {
       `SELECT * FROM saga_instances WHERE correlation_id = $1 FOR UPDATE`,
       [correlationId],
     );
-    if (rows[0]) return rows[0];
+    if (rows[0]) {
+      // The correlation id is the saga key, but the event's order must
+      // agree with it: a mismatch means a forged or mis-routed event,
+      // which must fail (failed set) instead of mutating the wrong order.
+      if (String(rows[0]["order_id"]) !== orderId) {
+        throw new Error(
+          `saga ${correlationId} belongs to order ${String(rows[0]["order_id"])}, not ${orderId}`,
+        );
+      }
+      return rows[0];
+    }
     // Fallback: the in-progress saga of the order (older events may
     // predate the correlation id on the saga row).
     const fallback = await client.query<Row>(
