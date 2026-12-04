@@ -137,6 +137,18 @@ export class SagaSweeperService implements OnModuleInit, OnModuleDestroy {
         }
       }
       return failed;
+    } catch (err) {
+      // A failed sweep must never kill the service: the DB may be
+      // temporarily down, or the migrations may not have run yet (the
+      // integration gate boots the stack without migrations, so the
+      // saga_instances table does not exist). Log and retry on the
+      // next tick — same rule as the outbox relay and the inventory
+      // expiry sweeper. Without this, the first tick (~10s after boot)
+      // throws an unhandled rejection and Node exits (M2 CI lesson).
+      this.logger.warn(
+        `Saga sweeper tick failed: ${err instanceof Error ? err.message : err}`,
+      );
+      return 0;
     } finally {
       this.running = false;
     }
