@@ -146,6 +146,17 @@ async function shipInUi(page: Page, orderId: string, qty: number): Promise<void>
   await page.getByRole("button", { name: "Xuất kho" }).click();
 }
 
+function forwardQueueLogs(page: Page, label: string): void {
+  // TEMP-DIAG (round 11): forward the queue's browser console trace
+  // to the Playwright stdout so the CI log shows where enqueue hangs.
+  page.on("console", (msg) => {
+    const text = msg.text();
+    if (text.startsWith("[diag-queue]")) {
+      console.log(`[browser:${label}]`, text);
+    }
+  });
+}
+
 async function dumpOfflineShipState(page: Page, label: string): Promise<void> {
   const state = await page.evaluate(async () => {
     const onLine = navigator.onLine;
@@ -211,6 +222,7 @@ test("offline ship conflicts with an online ship — unit shipped exactly once",
     const pageB = await contextB.newPage();
     await loginAs(pageA, OWNER_T1);
     await loginAs(pageB, OWNER_T1);
+    forwardQueueLogs(pageA, "conflict");
 
     const { orderId, lineId } = await createReservedOrder(pageA.request);
 
@@ -269,6 +281,7 @@ test("offline ship syncs on reconnect and lands exactly once", async ({
   try {
     const pageA = await contextA.newPage();
     await loginAs(pageA, OWNER_T1);
+    forwardQueueLogs(pageA, "sync");
 
     const { orderId, lineId } = await createReservedOrder(pageA.request);
 
