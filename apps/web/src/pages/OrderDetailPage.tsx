@@ -495,7 +495,12 @@ function ShipForm({
   // remains the authority on ship validity (SHIP_CONFLICT,
   // over-ship rejection), so this does not weaken the checks.
   const submitShip = (): void => {
-    const parsed = shipSchema.safeParse(form.getValues());
+    const values = form.getValues();
+    // TEMP-DIAG (round 18): log what RHF thinks the values are —
+    // the DOM shows a valid lineId/qty but getValues() may not.
+    console.log("[diag-queue] submitShip getValues", JSON.stringify(values));
+    const parsed = shipSchema.safeParse(values);
+    console.log("[diag-queue] submitShip safeParse success", parsed.success);
     if (!parsed.success) {
       return;
     }
