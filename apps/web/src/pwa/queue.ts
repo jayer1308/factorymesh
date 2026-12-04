@@ -86,6 +86,24 @@ function promisify<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
+/**
+ * Wait for an IndexedDB transaction to COMMIT. A request's `onsuccess`
+ * fires before the transaction commits, so resolving on the request
+ * alone leaves a race: a reader that starts right after (e.g. the
+ * QUEUE_CHANGED_EVENT handler re-reading the queue) opens a new
+ * transaction that snapshots the pre-write state and never sees the
+ * just-written item — it then clears the `ship-queued` notice that
+ * the mutation's onSuccess had just set. Waiting for `oncomplete`
+ * makes every write visible to the next read.
+ */
+function awaitTransaction(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("Lỗi IndexedDB."));
+    tx.onabort = () => reject(tx.error ?? new Error("Lỗi IndexedDB."));
+  });
+}
+
 /** IndexedDB-backed store (the production store). */
 export class IndexedDBMutationStore implements MutationStore {
   async list(): Promise<QueuedMutation[]> {
@@ -103,7 +121,9 @@ export class IndexedDBMutationStore implements MutationStore {
   async put(item: QueuedMutation): Promise<void> {
     const db = await openDb();
     try {
-      await promisify(db.transaction(STORE_NAME, "readwrite").objectStore(STORE_NAME).put(item));
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      await promisify(tx.objectStore(STORE_NAME).put(item));
+      await awaitTransaction(tx);
     } finally {
       db.close();
     }
@@ -112,7 +132,9 @@ export class IndexedDBMutationStore implements MutationStore {
   async remove(id: string): Promise<void> {
     const db = await openDb();
     try {
-      await promisify(db.transaction(STORE_NAME, "readwrite").objectStore(STORE_NAME).delete(id));
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      await promisify(tx.objectStore(STORE_NAME).delete(id));
+      await awaitTransaction(tx);
     } finally {
       db.close();
     }
@@ -121,7 +143,9 @@ export class IndexedDBMutationStore implements MutationStore {
   async clear(): Promise<void> {
     const db = await openDb();
     try {
-      await promisify(db.transaction(STORE_NAME, "readwrite").objectStore(STORE_NAME).clear());
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      await promisify(tx.objectStore(STORE_NAME).clear());
+      await awaitTransaction(tx);
     } finally {
       db.close();
     }
