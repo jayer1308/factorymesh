@@ -87,7 +87,13 @@ describe("m2-saga", () => {
       expect(stockAfter.reserved - stockBefore.reserved).toBe(3);
       expect(stockAfter.onHand - stockAfter.reserved).toBeGreaterThanOrEqual(0);
 
-      // A reserve stock movement references this order.
+      // A reserve stock movement references this order. The movement's
+      // ref is the RESERVATION id (refType "reservation"), not the order
+      // id, so resolve the reservation from the order line first.
+      const reservationId = String(
+        pickField(orderLines(reserved)[0] ?? {}, "reservationId", "reservation_id") ?? "",
+      );
+      expect(reservationId.length).toBeGreaterThan(0);
       const movements = await request(INVENTORY_URL)
         .get(`/api/v1/tenants/${T1}/stock-movements`)
         .set(ownerAuth);
@@ -97,9 +103,7 @@ describe("m2-saga", () => {
         if (String(m.kind ?? "") !== "reserve") return false;
         if (Number(m.qty ?? 0) !== 3) return false;
         const ref = pickField(m, "refId", "ref_id", "orderId", "order_id");
-        // If the movement carries no order reference at all, accept any
-        // reserve of 3 as (weak) evidence; otherwise it must match.
-        return ref === undefined || String(ref) === orderId;
+        return String(ref ?? "") === reservationId;
       });
       expect(reserve).toBeDefined();
 
