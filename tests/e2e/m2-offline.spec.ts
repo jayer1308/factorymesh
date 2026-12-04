@@ -149,6 +149,20 @@ async function shipInUi(page: Page, orderId: string, qty: number): Promise<void>
 async function dumpOfflineShipState(page: Page, label: string): Promise<void> {
   const state = await page.evaluate(async () => {
     const onLine = navigator.onLine;
+    const lineSelect = document.querySelector(
+      '[data-testid="ship-line"]',
+    ) as HTMLSelectElement | null;
+    const qtyInput = document.querySelector('[data-testid="ship-qty"]') as HTMLInputElement | null;
+    const shipButton = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Xuất kho"),
+    ) as HTMLButtonElement | undefined;
+    const formValues = {
+      lineId: lineSelect?.value ?? null,
+      lineOptions: lineSelect ? [...lineSelect.options].map((o) => o.value) : null,
+      qty: qtyInput?.value ?? null,
+      qtyValueAsNumber: qtyInput?.valueAsNumber ?? null,
+      buttonDisabled: shipButton?.disabled ?? null,
+    };
     let queue: unknown = "indexedDB-unavailable";
     try {
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
@@ -175,7 +189,7 @@ async function dumpOfflineShipState(page: Page, label: string): Promise<void> {
     const shipQueued = document.querySelector('[data-testid="ship-queued"]') !== null;
     const shipError = document.body.textContent?.includes("Không xuất kho được.") ?? false;
     const queuedPanel = document.querySelector('[data-testid="queued-mutations-panel"]') !== null;
-    return { onLine, queue, shipQueued, shipError, queuedPanel };
+    return { onLine, formValues, queue, shipQueued, shipError, queuedPanel };
   });
   // Diagnostic (temporary): prints the browser-side offline state to
   // the Playwright stdout so the CI log shows what actually happened.
@@ -220,6 +234,7 @@ test("offline ship conflicts with an online ship — unit shipped exactly once",
     await contextA.setOffline(true);
     await expect(pageA.getByTestId("offline-banner")).toBeVisible();
     await pageA.getByTestId("ship-qty").fill("6");
+    await dumpOfflineShipState(pageA, "conflict-before-click");
     await pageA.getByRole("button", { name: "Xuất kho" }).click();
     await pageA.waitForTimeout(1500);
     await dumpOfflineShipState(pageA, "conflict");
@@ -263,6 +278,7 @@ test("offline ship syncs on reconnect and lands exactly once", async ({
     await contextA.setOffline(true);
     await expect(pageA.getByTestId("offline-banner")).toBeVisible();
     await pageA.getByTestId("ship-qty").fill("2");
+    await dumpOfflineShipState(pageA, "sync-before-click");
     await pageA.getByRole("button", { name: "Xuất kho" }).click();
     await pageA.waitForTimeout(1500);
     await dumpOfflineShipState(pageA, "sync");
