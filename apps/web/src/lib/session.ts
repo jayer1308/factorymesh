@@ -46,6 +46,9 @@ export function useSelectTenant() {
       void queryClient.invalidateQueries({ queryKey: ["partners"] });
       void queryClient.invalidateQueries({ queryKey: ["items"] });
       void queryClient.invalidateQueries({ queryKey: ["boms"] });
+      void queryClient.invalidateQueries({ queryKey: ["quotes"] });
+      void queryClient.invalidateQueries({ queryKey: ["orders"] });
+      void queryClient.invalidateQueries({ queryKey: ["demands"] });
     },
   });
 }
@@ -76,6 +79,36 @@ export function canManage(me: AuthMeResponse | undefined): boolean {
   }
   const role = selectedRole(me);
   return role === "company_admin" || role === "platform_admin";
+}
+
+/**
+ * M2 sales roles (coordinator contract, M2): sales + company_admin
+ * create quotes/orders and confirm; warehouse + company_admin ship;
+ * company_admin only revises / cancels / closes; executive and every
+ * other role are read-only. platform_admin keeps full access (M1 model).
+ */
+export function canCreateSales(me: AuthMeResponse | undefined): boolean {
+  if (me?.isPlatformAdmin) {
+    return true;
+  }
+  const role = selectedRole(me);
+  return role === "sales" || role === "company_admin";
+}
+
+export function canShipSales(me: AuthMeResponse | undefined): boolean {
+  if (me?.isPlatformAdmin) {
+    return true;
+  }
+  const role = selectedRole(me);
+  return role === "warehouse" || role === "company_admin";
+}
+
+export function canAdminSales(me: AuthMeResponse | undefined): boolean {
+  if (me?.isPlatformAdmin) {
+    return true;
+  }
+  const role = selectedRole(me);
+  return role === "company_admin";
 }
 
 export function selectedTenantName(me: AuthMeResponse | undefined): string | undefined {

@@ -97,11 +97,14 @@ export interface BomUpdate {
 /** Error thrown by the typed client on transport or HTTP failures. */
 export class ApiClientError extends Error {
   readonly status?: number;
+  /** Upstream error code (e.g. SHIP_CONFLICT) when the body carried one. */
+  readonly code?: string;
 
-  constructor(message: string, status?: number) {
+  constructor(message: string, status?: number, code?: string) {
     super(message);
     this.name = "ApiClientError";
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -173,10 +176,22 @@ async function requestJson<T>(
     headers,
   });
   if (!response.ok) {
-    throw new ApiClientError(
-      `${requestInit.method ?? "GET"} ${path} failed with status ${response.status}`,
-      response.status,
-    );
+    // Surface the upstream { code, message } body when present so callers
+    // can distinguish e.g. 409 SHIP_CONFLICT from other failures.
+    let code: string | undefined;
+    let message = `${requestInit.method ?? "GET"} ${path} failed with status ${response.status}`;
+    try {
+      const body = (await response.clone().json()) as { code?: unknown; message?: unknown };
+      if (typeof body.code === "string") {
+        code = body.code;
+      }
+      if (typeof body.message === "string" && body.message.length > 0) {
+        message = body.message;
+      }
+    } catch {
+      // Non-JSON error body: keep the generic message.
+    }
+    throw new ApiClientError(message, response.status, code);
   }
   if (response.status === 204) {
     return undefined as T;
@@ -435,4 +450,457 @@ export async function updateBom(
     body: JSON.stringify(input),
     csrfToken,
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* M2 sales + inventory + finance (GOAL-003)                           */
+/*                                                                     */
+/* Shapes follow the M2 coordinator contract (docs/goals/GOAL-003.json */
+/* + factorymesh-coord-notes-m2.md). The orders/inventory/finance      */
+/* services (W1/W2) own the server side; if a field name differs       */
+/* there, this client is the reconciliation point — the field names    */
+/* below are the ones the SPA relies on.                               */
+/* ------------------------------------------------------------------ */
+
+/** One line of a quote (price/quantity as entered by sales). */
+export interface QuoteLineInput {
+  itemId: string;
+  qty: number;
+  unitPrice: number;
+}
+
+export interface QuoteLine extends QuoteLineInput {
+  id?: string;
+}
+
+export type QuoteStatus = "draft" | "confirmed" | "converted" | "cancelled";
+
+/** Quote, orders service. */
+export interface Quote {
+  id: string;
+  tenantId: string;
+  partnerId: string | null;
+  status: QuoteStatus;
+  lines: QuoteLine[];
+  totalAmount: number;
+  createdAt: string;
+}
+
+export interface QuoteInput {
+  partnerId: string;
+  lines: QuoteLineInput[];
+}
+
+export type OrderStatus =
+  "draft" | "confirmed" | "reserved" | "partially_shipped" | "shipped" | "closed" | "cancelled";
+
+/** One order line with the reconciled quantities (R-3). */
+export interface OrderLine {
+  id: string;
+  itemId: string;
+  qtyOrdered: number;
+  qtyReserved: number;
+  qtyShipped: number;
+  qtyReturned: number;
+  qtyCancelled: number;
+  unitPrice: number;
+}
+
+export interface OrderLineInput {
+  itemId: string;
+  qty: number;
+  unitPrice: number;
+}
+
+/** Sales order, orders service. */
+export interface Order {
+  id: string;
+  tenantId: string;
+  quoteId: string | null;
+  partnerId: string | null;
+  status: OrderStatus;
+  lines: OrderLine[];
+  totalAmount: number;
+  revision: number;
+  createdAt: string;
+}
+
+export interface OrderInput {
+  partnerId: string;
+  lines: OrderLineInput[];
+  quoteId?: string;
+}
+
+/** One immutable revision of an order (R-5). */
+export interface OrderRevision {
+  revision: number;
+  lines: OrderLineInput[];
+  totalAmount: number;
+  createdAt: string;
+}
+
+/** Demand created by a shortage (R-4): never phantom stock. */
+export interface Demand {
+  id: string;
+  tenantId: string;
+  orderId: string | null;
+  itemId: string;
+  qty: number;
+  kind: "purchase" | "production";
+  status: string;
+  createdAt: string;
+}
+
+/** Stock reservation, inventory service. */
+export interface Reservation {
+  id: string;
+  tenantId: string;
+  itemId: string;
+  warehouseId: string;
+  orderId: string | null;
+  orderLineId: string | null;
+  qty: number;
+  status: "active" | "expired" | "released" | "consumed";
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface ReservationInput {
+  orderId: string;
+  lineId: string;
+  itemId: string;
+  warehouseId: string;
+  qty: number;
+  expiresInSec?: number;
+  correlationId?: string;
+}
+
+/** One stock row, inventory service. */
+export interface StockRow {
+  tenantId: string;
+  itemId: string;
+  warehouseId: string;
+  onHand: number;
+  reserved: number;
+}
+
+/** Append-only stock movement, inventory service. */
+export interface StockMovement {
+  id: string;
+  tenantId: string;
+  itemId: string;
+  warehouseId: string;
+  kind: "receive" | "reserve" | "release" | "ship" | "adjust" | "expire";
+  qty: number;
+  refType: string;
+  refId: string;
+  occurredAt: string;
+}
+
+/** Payment, finance service (simulated adapter in M2). */
+export interface Payment {
+  id: string;
+  tenantId: string;
+  orderId: string;
+  amount: number;
+  currency: string;
+  status: "pending" | "paid" | "failed" | "refunded";
+  reference: string;
+  createdAt: string;
+}
+
+export interface PaymentInput {
+  orderId: string;
+  amount: number;
+  currency: string;
+}
+
+/** Idempotency key for ship (and other) mutations (R-6). */
+export function newClientMutationId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `cm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/* Quotes ------------------------------------------------------------ */
+
+/** GET /api/v1/tenants/:tenantId/quotes */
+export async function listQuotes(baseUrl: string, tenantId: string): Promise<Quote[]> {
+  return requestJson<Quote[]>(baseUrl, `/api/v1/tenants/${tenantId}/quotes`);
+}
+
+/** GET /api/v1/tenants/:tenantId/quotes/:quoteId */
+export async function getQuote(baseUrl: string, tenantId: string, quoteId: string): Promise<Quote> {
+  return requestJson<Quote>(baseUrl, `/api/v1/tenants/${tenantId}/quotes/${quoteId}`);
+}
+
+/** POST /api/v1/tenants/:tenantId/quotes */
+export async function createQuote(
+  baseUrl: string,
+  tenantId: string,
+  input: QuoteInput,
+  csrfToken: string,
+): Promise<Quote> {
+  return requestJson<Quote>(baseUrl, `/api/v1/tenants/${tenantId}/quotes`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/** POST /api/v1/tenants/:tenantId/quotes/:quoteId/confirm */
+export async function confirmQuote(
+  baseUrl: string,
+  tenantId: string,
+  quoteId: string,
+  csrfToken: string,
+): Promise<Quote> {
+  return requestJson<Quote>(baseUrl, `/api/v1/tenants/${tenantId}/quotes/${quoteId}/confirm`, {
+    method: "POST",
+    csrfToken,
+  });
+}
+
+/* Orders ------------------------------------------------------------ */
+
+/** GET /api/v1/tenants/:tenantId/orders */
+export async function listOrders(baseUrl: string, tenantId: string): Promise<Order[]> {
+  return requestJson<Order[]>(baseUrl, `/api/v1/tenants/${tenantId}/orders`);
+}
+
+/** GET /api/v1/tenants/:tenantId/orders/:orderId */
+export async function getOrder(baseUrl: string, tenantId: string, orderId: string): Promise<Order> {
+  return requestJson<Order>(baseUrl, `/api/v1/tenants/${tenantId}/orders/${orderId}`);
+}
+
+/** POST /api/v1/tenants/:tenantId/orders */
+export async function createOrder(
+  baseUrl: string,
+  tenantId: string,
+  input: OrderInput,
+  csrfToken: string,
+): Promise<Order> {
+  return requestJson<Order>(baseUrl, `/api/v1/tenants/${tenantId}/orders`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/** POST /api/v1/tenants/:tenantId/orders/:orderId/confirm (starts the saga) */
+export async function confirmOrder(
+  baseUrl: string,
+  tenantId: string,
+  orderId: string,
+  csrfToken: string,
+): Promise<Order> {
+  return requestJson<Order>(baseUrl, `/api/v1/tenants/${tenantId}/orders/${orderId}/confirm`, {
+    method: "POST",
+    csrfToken,
+  });
+}
+
+/**
+ * PATCH /api/v1/tenants/:tenantId/orders/:orderId — price/quantity change.
+ * Creates a new revision; the old revision stays retrievable.
+ */
+export async function reviseOrder(
+  baseUrl: string,
+  tenantId: string,
+  orderId: string,
+  input: { lines: OrderLineInput[] },
+  csrfToken: string,
+): Promise<Order> {
+  return requestJson<Order>(baseUrl, `/api/v1/tenants/${tenantId}/orders/${orderId}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/**
+ * POST /api/v1/tenants/:tenantId/orders/:orderId/ship.
+ * `clientMutationId` is the idempotency key: a retried/replayed ship with
+ * the same key returns the original result instead of shipping twice.
+ * A ship that would exceed the remaining quantity fails with
+ * 409 SHIP_CONFLICT (ApiClientError.code === "SHIP_CONFLICT").
+ */
+export async function shipOrder(
+  baseUrl: string,
+  tenantId: string,
+  orderId: string,
+  input: { lineId: string; qty: number; clientMutationId: string },
+  csrfToken: string,
+): Promise<Order> {
+  return requestJson<Order>(baseUrl, `/api/v1/tenants/${tenantId}/orders/${orderId}/ship`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/** POST /api/v1/tenants/:tenantId/orders/:orderId/close */
+export async function closeOrder(
+  baseUrl: string,
+  tenantId: string,
+  orderId: string,
+  csrfToken: string,
+): Promise<Order> {
+  return requestJson<Order>(baseUrl, `/api/v1/tenants/${tenantId}/orders/${orderId}/close`, {
+    method: "POST",
+    csrfToken,
+  });
+}
+
+/** POST /api/v1/tenants/:tenantId/orders/:orderId/cancel */
+export async function cancelOrder(
+  baseUrl: string,
+  tenantId: string,
+  orderId: string,
+  csrfToken: string,
+): Promise<Order> {
+  return requestJson<Order>(baseUrl, `/api/v1/tenants/${tenantId}/orders/${orderId}/cancel`, {
+    method: "POST",
+    csrfToken,
+  });
+}
+
+/** GET /api/v1/tenants/:tenantId/orders/:orderId/revisions */
+export async function listOrderRevisions(
+  baseUrl: string,
+  tenantId: string,
+  orderId: string,
+): Promise<OrderRevision[]> {
+  return requestJson<OrderRevision[]>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/orders/${orderId}/revisions`,
+  );
+}
+
+/** GET /api/v1/tenants/:tenantId/orders/:orderId/revisions/:rev */
+export async function getOrderRevision(
+  baseUrl: string,
+  tenantId: string,
+  orderId: string,
+  revision: number,
+): Promise<OrderRevision> {
+  return requestJson<OrderRevision>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/orders/${orderId}/revisions/${revision}`,
+  );
+}
+
+/* Demands ----------------------------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/demands */
+export async function listDemands(baseUrl: string, tenantId: string): Promise<Demand[]> {
+  return requestJson<Demand[]>(baseUrl, `/api/v1/tenants/${tenantId}/demands`);
+}
+
+/* Reservations + stock (inventory) ---------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/reservations/:reservationId */
+export async function getReservation(
+  baseUrl: string,
+  tenantId: string,
+  reservationId: string,
+): Promise<Reservation> {
+  return requestJson<Reservation>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/reservations/${reservationId}`,
+  );
+}
+
+/** POST /api/v1/tenants/:tenantId/reservations */
+export async function createReservation(
+  baseUrl: string,
+  tenantId: string,
+  input: ReservationInput,
+  csrfToken: string,
+): Promise<Reservation> {
+  return requestJson<Reservation>(baseUrl, `/api/v1/tenants/${tenantId}/reservations`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/** POST /api/v1/tenants/:tenantId/reservations/:reservationId/release */
+export async function releaseReservation(
+  baseUrl: string,
+  tenantId: string,
+  reservationId: string,
+  csrfToken: string,
+): Promise<Reservation> {
+  return requestJson<Reservation>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/reservations/${reservationId}/release`,
+    { method: "POST", csrfToken },
+  );
+}
+
+/** POST /api/v1/tenants/:tenantId/reservations/:reservationId/consume { qty } */
+export async function consumeReservation(
+  baseUrl: string,
+  tenantId: string,
+  reservationId: string,
+  qty: number,
+  csrfToken: string,
+): Promise<Reservation> {
+  return requestJson<Reservation>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/reservations/${reservationId}/consume`,
+    { method: "POST", body: JSON.stringify({ qty }), csrfToken },
+  );
+}
+
+/** GET /api/v1/tenants/:tenantId/stock?itemId=&warehouseId= */
+export async function getStock(
+  baseUrl: string,
+  tenantId: string,
+  filter?: { itemId?: string; warehouseId?: string },
+): Promise<StockRow[]> {
+  const query = new URLSearchParams();
+  if (filter?.itemId) {
+    query.set("itemId", filter.itemId);
+  }
+  if (filter?.warehouseId) {
+    query.set("warehouseId", filter.warehouseId);
+  }
+  const suffix = query.size > 0 ? `?${query.toString()}` : "";
+  return requestJson<StockRow[]>(baseUrl, `/api/v1/tenants/${tenantId}/stock${suffix}`);
+}
+
+/** GET /api/v1/tenants/:tenantId/stock-movements */
+export async function listStockMovements(
+  baseUrl: string,
+  tenantId: string,
+): Promise<StockMovement[]> {
+  return requestJson<StockMovement[]>(baseUrl, `/api/v1/tenants/${tenantId}/stock-movements`);
+}
+
+/* Payments (finance) ------------------------------------------------- */
+
+/** POST /api/v1/tenants/:tenantId/payments (simulated adapter in M2) */
+export async function createPayment(
+  baseUrl: string,
+  tenantId: string,
+  input: PaymentInput,
+  csrfToken: string,
+): Promise<Payment> {
+  return requestJson<Payment>(baseUrl, `/api/v1/tenants/${tenantId}/payments`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/** GET /api/v1/tenants/:tenantId/payments/:paymentId */
+export async function getPayment(
+  baseUrl: string,
+  tenantId: string,
+  paymentId: string,
+): Promise<Payment> {
+  return requestJson<Payment>(baseUrl, `/api/v1/tenants/${tenantId}/payments/${paymentId}`);
 }

@@ -4,6 +4,10 @@ import HealthPage from "./pages/HealthPage.js";
 import LoginPage from "./pages/LoginPage.js";
 import OrgPage from "./pages/OrgPage.js";
 import CatalogPage from "./pages/CatalogPage.js";
+import SalesPage from "./pages/SalesPage.js";
+import NewQuotePage from "./pages/NewQuotePage.js";
+import OrderDetailPage from "./pages/OrderDetailPage.js";
+import OfflinePanel from "./pwa/OfflinePanel.js";
 
 const queryClient = new QueryClient();
 
@@ -28,13 +32,20 @@ export default function App() {
             <Link to="/catalog" className="text-slate-700 hover:text-slate-900">
               Danh mục
             </Link>
+            <Link to="/sales" className="text-slate-700 hover:text-slate-900">
+              Bán hàng
+            </Link>
           </nav>
         </header>
+        <OfflinePanel />
         <Routes>
           <Route path="/" element={<HealthPage />} />
           <Route path="/login" element={<LoginPage />} />
           <Route path="/org" element={<OrgPage />} />
           <Route path="/catalog" element={<CatalogPage />} />
+          <Route path="/sales" element={<SalesPage />} />
+          <Route path="/sales/quotes/new" element={<NewQuotePage />} />
+          <Route path="/sales/orders/:orderId" element={<OrderDetailPage />} />
         </Routes>
       </BrowserRouter>
     </QueryClientProvider>
