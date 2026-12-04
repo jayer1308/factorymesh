@@ -157,7 +157,10 @@ async function dumpOfflineShipState(page: Page, label: string): Promise<void> {
         req.onerror = () => reject(req.error);
       });
       const items = await new Promise<unknown[]>((resolve, reject) => {
-        const req = db.transaction("queued-mutations", "readonly").objectStore("queued-mutations").getAll();
+        const req = db
+          .transaction("queued-mutations", "readonly")
+          .objectStore("queued-mutations")
+          .getAll();
         req.onsuccess = () => resolve(req.result as unknown[]);
         req.onerror = () => reject(req.error);
       });
