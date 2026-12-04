@@ -76,6 +76,21 @@ describe("resolveProxyTarget", () => {
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/boms/b1/versions/1`)).toBe("manufacturing");
   });
 
+  it("routes M2 sales resources to orders, inventory and finance", () => {
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/quotes`)).toBe("orders");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/quotes/q1/confirm`)).toBe("orders");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/orders`)).toBe("orders");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/orders/o1/ship`)).toBe("orders");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/orders/o1/revisions`)).toBe("orders");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/demands`)).toBe("orders");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/reservations`)).toBe("inventory");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/reservations/r1/consume`)).toBe("inventory");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/stock`)).toBe("inventory");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/stock-movements`)).toBe("inventory");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/payments`)).toBe("finance");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/payments/p1`)).toBe("finance");
+  });
+
   it("routes all other tenant paths and non-tenant paths to platform", () => {
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/org-units`)).toBe("platform");
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/members/me`)).toBe("platform");
@@ -247,6 +262,38 @@ describe("createProxyMiddleware", () => {
     const [, init] = fetchFn.mock.calls[0] as [string, Record<string, unknown>];
     expect(Buffer.from(init.body as Uint8Array).toString("utf8")).toContain("FM-01");
     expect(res.statusCode).toBe(201);
+  });
+
+  it("passes a 409 SHIP_CONFLICT body through unchanged", async () => {
+    const conflictBody = {
+      code: "SHIP_CONFLICT",
+      message: "Đã xuất kho đơn vị này rồi.",
+      shippedQty: 6,
+    };
+    const fetchFn = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(conflictBody), {
+        status: 409,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const middleware = createProxyMiddleware({ fetchFn });
+    const req = mockReq(
+      {
+        method: "POST",
+        path: `/api/v1/tenants/${T1}/orders/o1/ship`,
+        originalUrl: `/api/v1/tenants/${T1}/orders/o1/ship`,
+        headers: { "content-type": "application/json" },
+        session,
+      },
+      JSON.stringify({ lineId: "l1", qty: 6, clientMutationId: "m-1" }),
+    );
+    const res = mockRes();
+    await middleware(req as never, res as never, vi.fn());
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    const [url] = fetchFn.mock.calls[0] as [string, Record<string, unknown>];
+    expect(url).toBe(`http://localhost:3001/api/v1/tenants/${T1}/orders/o1/ship`);
+    expect(res.statusCode).toBe(409);
+    expect(JSON.parse(String(res.body))).toEqual(conflictBody);
   });
 
   it("returns 502 when the upstream is unreachable", async () => {
