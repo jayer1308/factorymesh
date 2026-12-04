@@ -501,7 +501,13 @@ function ShipForm({
           // stale) remaining quantity, so the mutation would never be
           // queued and no conflict screen could ever appear.
           noValidate
-          onSubmit={form.handleSubmit((values) => onShip(values))}
+          onSubmit={form.handleSubmit(
+            (values) => onShip(values),
+            // TEMP-DIAG (round 13): log validation errors — the form
+            // may be failing zod silently (e.g. lineId "" in RHF
+            // state while the DOM select shows the first option).
+            (errors) => console.log("[diag-queue] ship form INVALID", JSON.stringify(errors)),
+          )}
         >
           <label className="block text-sm">
             <span className="text-slate-700">Dòng</span>
