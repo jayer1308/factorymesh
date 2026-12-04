@@ -299,7 +299,14 @@ export class SalesService {
         const inserted = await client.query<Row>(
           `INSERT INTO quote_lines (quote_id, item_id, item_code, qty, unit_price, line_total)
            VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-          [row["id"], line.itemId, line.itemCode ?? null, line.qty, line.unitPrice, line.qty * line.unitPrice],
+          [
+            row["id"],
+            line.itemId,
+            line.itemCode ?? null,
+            line.qty,
+            line.unitPrice,
+            line.qty * line.unitPrice,
+          ],
         );
         if (inserted.rows[0]) lineRows.push(inserted.rows[0]);
       }
@@ -484,23 +491,18 @@ export class SalesService {
         [tenantId, orderId, correlationId],
       );
       const total = toNum(updatedRow["total_amount"]);
-      const event = buildEnvelope(
-        "orders.order.confirmed",
+      const event = buildEnvelope("orders.order.confirmed", tenantId, orderId, {
         tenantId,
         orderId,
-        {
-          tenantId,
-          orderId,
-          correlationId,
-          lines: lines.map((l) => ({
-            lineId: l["id"] as string,
-            itemId: l["item_id"] as string,
-            qty: toNum(l["qty_ordered"]),
-            unitPrice: toNum(l["unit_price"]),
-          })),
-          totalAmount: total,
-        },
-      );
+        correlationId,
+        lines: lines.map((l) => ({
+          lineId: l["id"] as string,
+          itemId: l["item_id"] as string,
+          qty: toNum(l["qty_ordered"]),
+          unitPrice: toNum(l["unit_price"]),
+        })),
+        totalAmount: total,
+      });
       await insertOutbox(client, event);
       return mapOrder(updatedRow, lines, "in_progress");
     });
@@ -808,10 +810,10 @@ export class SalesService {
   // -- revisions ---------------------------------------------------------
 
   async listRevisions(tenantId: string, orderId: string): Promise<OrderRevision[]> {
-    const order = await this.pool.query(`SELECT id FROM sales_orders WHERE tenant_id = $1 AND id = $2`, [
-      tenantId,
-      orderId,
-    ]);
+    const order = await this.pool.query(
+      `SELECT id FROM sales_orders WHERE tenant_id = $1 AND id = $2`,
+      [tenantId, orderId],
+    );
     if ((order.rowCount ?? 0) === 0) throw notFound("order");
     const { rows } = await this.pool.query<Row>(
       `SELECT * FROM order_revisions WHERE order_id = $1 ORDER BY revision ASC`,
@@ -821,10 +823,10 @@ export class SalesService {
   }
 
   async getRevision(tenantId: string, orderId: string, revision: number): Promise<OrderRevision> {
-    const order = await this.pool.query(`SELECT id FROM sales_orders WHERE tenant_id = $1 AND id = $2`, [
-      tenantId,
-      orderId,
-    ]);
+    const order = await this.pool.query(
+      `SELECT id FROM sales_orders WHERE tenant_id = $1 AND id = $2`,
+      [tenantId, orderId],
+    );
     if ((order.rowCount ?? 0) === 0) throw notFound("order");
     const { rows } = await this.pool.query<Row>(
       `SELECT * FROM order_revisions WHERE order_id = $1 AND revision = $2`,
@@ -889,20 +891,19 @@ export class SalesService {
           WHERE id = $3`,
         [event.qty, event.reservationId, line["id"]],
       );
-      await client.query(
-        `UPDATE saga_instances SET reservation_id = $1 WHERE id = $2`,
-        [event.reservationId, saga["id"]],
-      );
+      await client.query(`UPDATE saga_instances SET reservation_id = $1 WHERE id = $2`, [
+        event.reservationId,
+        saga["id"],
+      ]);
       const fresh = await client.query<Row>(
         `SELECT reservation_id FROM order_lines WHERE order_id = $1`,
         [event.orderId],
       );
       const allReserved = fresh.rows.every((l) => optUuid(l["reservation_id"]));
       if (!allReserved) return;
-      const order = await client.query<Row>(
-        `SELECT * FROM sales_orders WHERE id = $1`,
-        [event.orderId],
-      );
+      const order = await client.query<Row>(`SELECT * FROM sales_orders WHERE id = $1`, [
+        event.orderId,
+      ]);
       const orderRow = order.rows[0];
       if (!orderRow) throw notFound("order");
       const total = toNum(orderRow["total_amount"]);

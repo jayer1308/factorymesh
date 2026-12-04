@@ -82,7 +82,12 @@ function payloadRecord(payload: unknown): Record<string, unknown> | null {
 function parsePayload(
   jobName: string,
   payload: unknown,
-): InventoryReservationCreatedPayload | InventoryReservationFailedPayload | InventoryReservationReleasedPayload | FinancePaymentPaidPayload | FinancePaymentFailedPayload {
+):
+  | InventoryReservationCreatedPayload
+  | InventoryReservationFailedPayload
+  | InventoryReservationReleasedPayload
+  | FinancePaymentPaidPayload
+  | FinancePaymentFailedPayload {
   switch (jobName) {
     case "inventory.reservation.created":
       return InventoryReservationCreatedPayloadSchema.parse(payload);
@@ -175,10 +180,7 @@ export async function processOrdersEvent(
       await deps.sales.applyPaymentPaid(envelope.tenantId, typed as FinancePaymentPaidPayload);
       break;
     case "finance.payment.failed":
-      await deps.sales.applyPaymentFailed(
-        envelope.tenantId,
-        typed as FinancePaymentFailedPayload,
-      );
+      await deps.sales.applyPaymentFailed(envelope.tenantId, typed as FinancePaymentFailedPayload);
       break;
     default:
       throw new Error(`Unknown event type ${jobName}`);

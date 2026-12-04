@@ -56,10 +56,10 @@ export function fakePool(db: FakeDb): Pool {
   // them, while staying deterministic per table.
   const nextId = (table: string): string => {
     seq[table] = (seq[table] ?? 0) + 1;
-    const tableNo = Math.abs(
-      [...table].reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 0),
-    );
-    const suffix = String(tableNo * 100000 + seq[table]).padStart(12, "0").slice(-12);
+    const tableNo = Math.abs([...table].reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 0));
+    const suffix = String(tableNo * 100000 + seq[table])
+      .padStart(12, "0")
+      .slice(-12);
     return `00000000-0000-4000-8000-${suffix}`;
   };
 
@@ -295,15 +295,14 @@ export function fakePool(db: FakeDb): Pool {
     if (normalized.startsWith("UPDATE order_lines SET qty_reserved = LEAST")) {
       const row = db.orderLines.find((r) => r["id"] === p2);
       if (!row) return { rows: [], rowCount: 0 };
-      const max = Number(row["qty_ordered"]) - Number(row["qty_shipped"]) - Number(row["qty_cancelled"]);
+      const max =
+        Number(row["qty_ordered"]) - Number(row["qty_shipped"]) - Number(row["qty_cancelled"]);
       row["qty_reserved"] = Math.min(Number(row["qty_reserved"]) + Number(p0), max);
       row["reservation_id"] = p1;
       return { rows: [row], rowCount: 1 };
     }
     if (normalized.startsWith("UPDATE order_lines SET qty_reserved = 0, reservation_id = NULL")) {
-      const rows = db.orderLines.filter(
-        (r) => r["order_id"] === p0 && r["reservation_id"] === p1,
-      );
+      const rows = db.orderLines.filter((r) => r["order_id"] === p0 && r["reservation_id"] === p1);
       for (const row of rows) {
         row["qty_reserved"] = 0;
         row["reservation_id"] = null;
@@ -466,7 +465,11 @@ export function fakePool(db: FakeDb): Pool {
       row["current_step"] = "done";
       return { rows: [row], rowCount: 1 };
     }
-    if (normalized.startsWith("UPDATE saga_instances SET status = 'failed', failure_reason = $1, updated_at")) {
+    if (
+      normalized.startsWith(
+        "UPDATE saga_instances SET status = 'failed', failure_reason = $1, updated_at",
+      )
+    ) {
       const row = db.sagas.find((r) => r["id"] === p1);
       if (!row) return { rows: [], rowCount: 0 };
       row["status"] = "failed";
@@ -481,7 +484,11 @@ export function fakePool(db: FakeDb): Pool {
       row["failure_reason"] = p0;
       return { rows: [row], rowCount: 1 };
     }
-    if (normalized.startsWith("UPDATE saga_instances SET status = 'failed', failure_reason = 'order cancelled'")) {
+    if (
+      normalized.startsWith(
+        "UPDATE saga_instances SET status = 'failed', failure_reason = 'order cancelled'",
+      )
+    ) {
       const row = db.sagas.find((r) => r["id"] === p0);
       if (!row) return { rows: [], rowCount: 0 };
       row["status"] = "failed";
@@ -509,7 +516,8 @@ export function fakePool(db: FakeDb): Pool {
         .filter((r) => r["published_at"] === null)
         .sort(
           (a, b) =>
-            new Date(a["created_at"] as Date).getTime() - new Date(b["created_at"] as Date).getTime(),
+            new Date(a["created_at"] as Date).getTime() -
+            new Date(b["created_at"] as Date).getTime(),
         )
         .slice(0, 100);
       return { rows, rowCount: rows.length };

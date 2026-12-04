@@ -13,7 +13,14 @@ import { FinancePaymentRequestedPayloadSchema, simulatedReference } from "./fina
 
 describe("order state machine", () => {
   it("allows the happy path draft -> confirmed -> reserved -> partially_shipped -> shipped -> closed", () => {
-    const path = ["draft", "confirmed", "reserved", "partially_shipped", "shipped", "closed"] as const;
+    const path = [
+      "draft",
+      "confirmed",
+      "reserved",
+      "partially_shipped",
+      "shipped",
+      "closed",
+    ] as const;
     for (let i = 0; i < path.length - 1; i += 1) {
       expect(isLegalOrderTransition(path[i], path[i + 1])).toBe(true);
     }
@@ -88,8 +95,7 @@ describe("order schemas", () => {
 
   it("ship requires a positive quantity", () => {
     expect(
-      ShipOrderSchema.safeParse({ lineId: "00000000-0000-4000-8000-000000000001", qty: 0 })
-        .success,
+      ShipOrderSchema.safeParse({ lineId: "00000000-0000-4000-8000-000000000001", qty: 0 }).success,
     ).toBe(false);
   });
 });

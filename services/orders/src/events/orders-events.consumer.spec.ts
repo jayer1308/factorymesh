@@ -41,7 +41,11 @@ describe("processOrdersEvent", () => {
     db = createFakeDb();
     sales = new SalesService(fakePool(db), async () => ({ ok: true }));
     redis = fakeRedis();
-    deps = { redis, sales, logger: { info: () => undefined, warn: () => undefined, error: () => undefined } };
+    deps = {
+      redis,
+      sales,
+      logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
+    };
   });
 
   async function confirmedOrder() {
@@ -99,9 +103,9 @@ describe("processOrdersEvent", () => {
       },
       T1,
     );
-    await expect(
-      processOrdersEvent("inventory.reservation.failed", forged, deps),
-    ).rejects.toThrow(/tenant does not match/);
+    await expect(processOrdersEvent("inventory.reservation.failed", forged, deps)).rejects.toThrow(
+      /tenant does not match/,
+    );
     expect(redis.seen.has("evt-forged-1")).toBe(false);
     expect((await sales.listDemands(T1, order.id)).length).toBe(0);
   });
@@ -138,9 +142,9 @@ describe("processOrdersEvent", () => {
       shortfall: [],
     });
     job.eventVersion = 99;
-    await expect(
-      processOrdersEvent("inventory.reservation.failed", job, deps),
-    ).rejects.toThrow(/Unsupported eventVersion/);
+    await expect(processOrdersEvent("inventory.reservation.failed", job, deps)).rejects.toThrow(
+      /Unsupported eventVersion/,
+    );
     expect(redis.seen.has("evt-v2-1")).toBe(false);
   });
 });

@@ -49,9 +49,7 @@ export const RequireWrite = (): MethodDecorator & ClassDecorator =>
  * ROLE_FORBIDDEN. Combines with @RequireWrite() (write-only routes stay
  * company_admin-only); when both are present the role list wins.
  */
-export const RequireRoles = (
-  ...roles: string[]
-): MethodDecorator & ClassDecorator =>
+export const RequireRoles = (...roles: string[]): MethodDecorator & ClassDecorator =>
   SetMetadata("requireRoles", roles) as MethodDecorator & ClassDecorator;
 
 @Injectable()

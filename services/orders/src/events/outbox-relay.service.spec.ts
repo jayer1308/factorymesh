@@ -62,7 +62,12 @@ describe("OutboxRelayService.relayOnce (orders)", () => {
   it("publishes a finance.payment.requested row under its own type", async () => {
     mockAdd.mockClear();
     const { pool } = makePool([
-      { id: "row-2", event_id: "evt-2", event_type: "finance.payment.requested", payload: ENVELOPE },
+      {
+        id: "row-2",
+        event_id: "evt-2",
+        event_type: "finance.payment.requested",
+        payload: ENVELOPE,
+      },
     ]);
     const relay = new OutboxRelayService(pool as never);
     expect(await relay.relayOnce()).toBe(1);

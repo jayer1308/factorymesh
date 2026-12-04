@@ -35,10 +35,10 @@ export function fakeFinancePool(db: FakeFinanceDb): Pool {
   const seq: Record<string, number> = {};
   const nextId = (table: string): string => {
     seq[table] = (seq[table] ?? 0) + 1;
-    const tableNo = Math.abs(
-      [...table].reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 0),
-    );
-    const suffix = String(tableNo * 100000 + seq[table]).padStart(12, "0").slice(-12);
+    const tableNo = Math.abs([...table].reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 0));
+    const suffix = String(tableNo * 100000 + seq[table])
+      .padStart(12, "0")
+      .slice(-12);
     return `00000000-0000-4000-8000-${suffix}`;
   };
 
@@ -94,7 +94,8 @@ export function fakeFinancePool(db: FakeFinanceDb): Pool {
         .filter((r) => r["published_at"] === null)
         .sort(
           (a, b) =>
-            new Date(a["created_at"] as Date).getTime() - new Date(b["created_at"] as Date).getTime(),
+            new Date(a["created_at"] as Date).getTime() -
+            new Date(b["created_at"] as Date).getTime(),
         )
         .slice(0, 100);
       return { rows, rowCount: rows.length };

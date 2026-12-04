@@ -1,9 +1,6 @@
 import { createClient } from "redis";
 import { RedisConnection, Worker, createNodeRedisClient } from "bullmq";
-import {
-  EventEnvelopeSchema,
-  type FinancePaymentRequestedPayload,
-} from "@factorymesh/contracts";
+import { EventEnvelopeSchema, type FinancePaymentRequestedPayload } from "@factorymesh/contracts";
 import type { Pool } from "pg";
 import type { PaymentsService } from "../payments/payments.service";
 

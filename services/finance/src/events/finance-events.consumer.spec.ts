@@ -112,9 +112,9 @@ describe("processFinanceEvent", () => {
       },
       T1,
     );
-    await expect(
-      processFinanceEvent("finance.payment.requested", forged, deps),
-    ).rejects.toThrow(/tenant does not match/);
+    await expect(processFinanceEvent("finance.payment.requested", forged, deps)).rejects.toThrow(
+      /tenant does not match/,
+    );
     expect(redis.seen.has("evt-pay-forged")).toBe(false);
     expect(db.payments).toHaveLength(0);
   });

@@ -373,7 +373,9 @@ describe("SalesService — saga event handlers", () => {
       correlationId: corr,
     });
     // Only one line reserved: no payment request yet.
-    expect(db.outbox.filter((r) => r["event_type"] === "finance.payment.requested")).toHaveLength(0);
+    expect(db.outbox.filter((r) => r["event_type"] === "finance.payment.requested")).toHaveLength(
+      0,
+    );
     await service.applyReservationCreated(T1, {
       tenantId: T1,
       orderId: order.id,
@@ -382,9 +384,7 @@ describe("SalesService — saga event handlers", () => {
       qty: 5,
       correlationId: corr,
     });
-    const requested = db.outbox.filter(
-      (r) => r["event_type"] === "finance.payment.requested",
-    );
+    const requested = db.outbox.filter((r) => r["event_type"] === "finance.payment.requested");
     expect(requested).toHaveLength(1);
     const payload = requested[0]?.["payload"] as { payload: Record<string, unknown> };
     expect(payload.payload["amount"]).toBe(1250);
@@ -401,7 +401,9 @@ describe("SalesService — saga event handlers", () => {
       qty: 10,
       correlationId: corr,
     });
-    expect(db.outbox.filter((r) => r["event_type"] === "finance.payment.requested")).toHaveLength(1);
+    expect(db.outbox.filter((r) => r["event_type"] === "finance.payment.requested")).toHaveLength(
+      1,
+    );
   });
 
   it("reservation.failed creates purchase demands, flags shortage, saga -> shortage", async () => {
@@ -497,9 +499,7 @@ describe("SagaSweeperService — timeout + compensation", () => {
     expect(failed).toBe(1);
     expect(db.sagas[0]?.["status"]).toBe("failed");
     expect(String(db.sagas[0]?.["failure_reason"])).toMatch(/timed out/);
-    const releases = db.outbox.filter(
-      (r) => r["event_type"] === "inventory.reservation.released",
-    );
+    const releases = db.outbox.filter((r) => r["event_type"] === "inventory.reservation.released");
     expect(releases).toHaveLength(1);
     const payload = releases[0]?.["payload"] as { payload: Record<string, unknown> };
     expect(payload.payload["reason"]).toBe("saga timeout compensation");
