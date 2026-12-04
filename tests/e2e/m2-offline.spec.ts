@@ -147,12 +147,26 @@ async function shipInUi(page: Page, orderId: string, qty: number): Promise<void>
 }
 
 function forwardQueueLogs(page: Page, label: string): void {
-  // TEMP-DIAG (round 11): forward the queue's browser console trace
+  // TEMP-DIAG (round 14): forward the queue's browser console trace
   // to the Playwright stdout so the CI log shows where enqueue hangs.
   page.on("console", (msg) => {
     const text = msg.text();
     if (text.startsWith("[diag-queue]")) {
       console.log(`[browser:${label}]`, text);
+    }
+  });
+  // TEMP-DIAG (round 14): also surface any uncaught page error and
+  // console error — a throw inside the form submit handler would
+  // silently kill the submit (neither onValid nor onInvalid runs).
+  page.on("pageerror", (error) => {
+    console.log(
+      `[browser:${label}] PAGEERROR`,
+      error instanceof Error ? error.message : String(error),
+    );
+  });
+  page.on("console", (msg) => {
+    if (msg.type() === "error" && !msg.text().startsWith("[diag-queue]")) {
+      console.log(`[browser:${label}] CONSOLE-ERROR`, msg.text());
     }
   });
 }
