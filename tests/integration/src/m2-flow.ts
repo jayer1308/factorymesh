@@ -155,6 +155,33 @@ export async function getStock(
   return parseStock(res.body);
 }
 
+/**
+ * Poll stock until it reaches the expected onHand/reserved. The inventory
+ * hold is released by the async `orders.saga.compensate` event (outbox ->
+ * relay -> BullMQ -> inventory consumer), so a stock read immediately
+ * after a cancel still shows the unreleased hold; wait for the
+ * compensation to land instead of asserting a stale snapshot.
+ */
+export async function waitForStock(
+  tenantId: string,
+  itemId: string,
+  warehouseId: string,
+  auth: Auth,
+  expected: { onHand: number; reserved: number },
+  timeoutMs = 90_000,
+): Promise<{ onHand: number; reserved: number }> {
+  let last: { onHand: number; reserved: number } = { onHand: -1, reserved: -1 };
+  await pollUntil(
+    `stock ${itemId} in ${warehouseId} to reach onHand=${expected.onHand} reserved=${expected.reserved} (last: onHand=${last.onHand} reserved=${last.reserved})`,
+    async () => {
+      last = await getStock(tenantId, itemId, warehouseId, auth);
+      return last.onHand === expected.onHand && last.reserved === expected.reserved;
+    },
+    timeoutMs,
+  );
+  return last;
+}
+
 export async function createQuote(
   tenantId: string,
   auth: Auth,

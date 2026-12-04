@@ -47,6 +47,7 @@ import {
   resolveT1Catalog,
   shipLine,
   waitForOrderStatus,
+  waitForStock,
   type Auth,
 } from "./m2-flow.js";
 
@@ -179,10 +180,19 @@ describe("m2-sales", () => {
       expect(lineQty(line2, "cancelled")).toBe(2);
       expect(lineQty(line2, "reserved")).toBe(0);
       // Stock reconciles: shipped units left on_hand, reservations released.
-      const stockAfter = await getStock(T1, fm01Id, kho01Id, ownerAuth);
+      // The release is async (orders.saga.compensate -> inventory), so
+      // poll until the compensation lands instead of reading a stale
+      // snapshot right after the cancel.
+      const stockAfter = await waitForStock(T1, fm01Id, kho01Id, ownerAuth, {
+        onHand: stockBefore.onHand - 2,
+        reserved: stockBefore.reserved,
+      });
       expect(stockAfter.onHand).toBe(stockBefore.onHand - 2);
       expect(stockAfter.reserved).toBe(stockBefore.reserved);
-      const stockFm02After = await getStock(T1, fm02Id, kho01Id, ownerAuth);
+      const stockFm02After = await waitForStock(T1, fm02Id, kho01Id, ownerAuth, {
+        onHand: stockFm02Before.onHand,
+        reserved: stockFm02Before.reserved,
+      });
       expect(stockFm02After.onHand).toBe(stockFm02Before.onHand);
       expect(stockFm02After.reserved).toBe(stockFm02Before.reserved);
     },
