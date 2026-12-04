@@ -556,6 +556,7 @@ export class SalesService {
               reserved,
               inputLine.unitPrice,
               inputLine.qty * inputLine.unitPrice,
+              inputLine.lineId,
             ],
           );
           if (updated.rows[0]) newLines.push(updated.rows[0]);
@@ -748,7 +749,8 @@ export class SalesService {
         // Cancelling releases the open quantity of every line and fails
         // any saga still in progress, so no late event can resurrect
         // the order. Held reservations are released via outbox events
-        // (inventory releases them when it returns).
+        // (inventory releases them when it returns) — whether the saga
+        // is still in progress or already completed.
         await client.query(
           `UPDATE order_lines
               SET qty_cancelled = qty_ordered - qty_shipped - qty_returned,
@@ -758,31 +760,31 @@ export class SalesService {
         );
         const saga = await client.query<Row>(
           `SELECT * FROM saga_instances
-            WHERE order_id = $1 AND status = 'in_progress' ORDER BY step_started_at ASC LIMIT 1`,
+            WHERE order_id = $1 ORDER BY step_started_at ASC LIMIT 1`,
           [orderId],
         );
         const sagaRow = saga.rows[0];
-        if (sagaRow) {
-          const correlationId = String(sagaRow["correlation_id"]);
+        const correlationId = sagaRow ? String(sagaRow["correlation_id"]) : randomUUID();
+        if (sagaRow && sagaRow["status"] === "in_progress") {
           await client.query(
             `UPDATE saga_instances SET status = 'failed', failure_reason = 'order cancelled'
               WHERE id = $1`,
             [sagaRow["id"]],
           );
-          for (const line of lines) {
-            const reservationId = optUuid(line["reservation_id"]);
-            if (!reservationId) continue;
-            await insertOutbox(
-              client,
-              buildEnvelope("inventory.reservation.released", tenantId, orderId, {
-                tenantId,
-                orderId,
-                reservationId,
-                correlationId,
-                reason: "order cancelled",
-              }),
-            );
-          }
+        }
+        for (const line of lines) {
+          const reservationId = optUuid(line["reservation_id"]);
+          if (!reservationId) continue;
+          await insertOutbox(
+            client,
+            buildEnvelope("inventory.reservation.released", tenantId, orderId, {
+              tenantId,
+              orderId,
+              reservationId,
+              correlationId,
+              reason: "order cancelled",
+            }),
+          );
         }
       }
       const updated = await client.query<Row>(
@@ -873,10 +875,9 @@ export class SalesService {
         [event.orderId],
       );
       const line =
+        lines.find((l) => optUuid(l["reservation_id"]) === event.reservationId) ??
         (event.lineId ? lines.find((l) => l["id"] === event.lineId) : undefined) ??
-        lines.find(
-          (l) => l["item_id"] === event.itemId && !optUuid(l["reservation_id"]),
-        );
+        lines.find((l) => l["item_id"] === event.itemId && !optUuid(l["reservation_id"]));
       if (!line) {
         throw new Error(`no open line for item ${event.itemId} on order ${event.orderId}`);
       }
