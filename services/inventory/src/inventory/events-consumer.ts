@@ -2,24 +2,27 @@ import { randomUUID } from "node:crypto";
 import { Queue, Worker } from "bullmq";
 import { createClient } from "redis";
 import { RedisConnection, createNodeRedisClient } from "bullmq";
-import { EventEnvelopeSchema } from "@factorymesh/contracts";
 import {
-  OrderConfirmedPayloadSchema,
-  ReservationReleasedPayloadSchema,
-  SagaCompensatePayloadSchema,
+  EventEnvelopeSchema,
+  FORWARD_DELAY_MS,
+  KNOWN_EVENT_TYPES,
+  MAX_FORWARD_HOPS,
 } from "@factorymesh/contracts";
+import { OrderConfirmedPayloadSchema, SagaCompensatePayloadSchema } from "@factorymesh/contracts";
 import type { InventoryService, ReserveForOrderResult } from "./inventory.service";
 import { EVENTS_QUEUE } from "./outbox-relay.service";
 
 /**
  * BullMQ consumer for the `factorymesh-events` queue (inventory side).
  *
- * Handles: orders.order.confirmed (reserve every line, all-or-nothing),
- * orders.saga.compensate (release named reservations) and
- * inventory.reservation.released when it arrives as an inbound job —
- * that is the orders service's compensation trigger per the coordinator
- * notes (the release is announced by that very event, so it is applied
- * silently and NOT re-published).
+ * Handles: orders.order.confirmed (reserve every line, all-or-nothing)
+ * and orders.saga.compensate (release named reservations).
+ * inventory.reservation.released is NOT handled here: the hold is
+ * already applied by the publisher (the sweeper expires first, then
+ * publishes), and the announcement belongs to the orders service,
+ * which reconciles its lines. Exactly one service handles each event
+ * type — a shared queue delivers each job once, so a second handler
+ * would starve the first.
  *
  * Safety rules (CHK-4 pattern, M1 BFF consumer):
  *  - dedup via Redis SET `processed-events` (eventId, 24h TTL);
@@ -36,38 +39,17 @@ import { EVENTS_QUEUE } from "./outbox-relay.service";
  * handle is FORWARDED, not failed: it is re-queued as a fresh job
  * (new jobId, same envelope/eventId, hop counter bumped, 2s delay)
  * until it lands on the worker that handles it. Truly unknown types
- * still go to the failed set. Every other M2 consumer MUST adopt the
- * same forward rule — a worker that throws foreign events breaks the
- * saga for everyone. (Coordinator reconciliation point.)
+ * still go to the failed set. Every M2 consumer adopts the same
+ * forward rule — a worker that throws foreign events breaks the saga
+ * for everyone. (Coordinator reconciliation point.)
  */
 
 export const PROCESSED_EVENTS_KEY = "processed-events";
 export const PROCESSED_EVENTS_TTL_SECONDS = 24 * 60 * 60;
 
-export const SUPPORTED_EVENT_TYPES = [
-  "orders.order.confirmed",
-  "orders.saga.compensate",
-  "inventory.reservation.released",
-] as const;
-
-/** Every event type any M2 service may publish (forward, never fail). */
-export const KNOWN_EVENT_TYPES = [
-  "orders.order.confirmed",
-  "orders.saga.compensate",
-  "inventory.reservation.created",
-  "inventory.reservation.failed",
-  "inventory.reservation.released",
-  "inventory.stock.shipped",
-  "finance.payment.requested",
-  "finance.payment.paid",
-  "finance.payment.failed",
-  "platform.member.revoked",
-  "platform.member.role_changed",
-] as const;
+export const SUPPORTED_EVENT_TYPES = ["orders.order.confirmed", "orders.saga.compensate"] as const;
 
 export const SUPPORTED_EVENT_VERSIONS = [1];
-export const MAX_FORWARD_HOPS = 50;
-export const FORWARD_DELAY_MS = 2000;
 
 export interface ConsumerRedis {
   sIsMember(key: string, member: string): Promise<boolean>;
@@ -96,11 +78,6 @@ export interface InventoryEventHandler {
     correlationId: string,
     reason: string,
   ): Promise<string[]>;
-  releaseReservationSilent(
-    tenantId: string,
-    reservationId: string,
-    expectedOrderId?: string,
-  ): Promise<boolean>;
   recordInboxEvent(eventId: string, eventType: string, aggregateId: string): Promise<void>;
 }
 
@@ -233,23 +210,9 @@ export async function processInventoryEvent(
       `[events] orders.saga.compensate ${envelope.eventId} (order ${compensate.data.orderId}): released ${released.length} reservation(s)`,
     );
   } else {
-    // inventory.reservation.released as an inbound job: the orders
-    // service's compensation trigger. Apply the release silently —
-    // the event itself IS the announcement, so publishing another
-    // released event would echo it back through the relay.
-    const released = ReservationReleasedPayloadSchema.safeParse(payload);
-    if (!released.success) {
-      logger.error(`[events] malformed inventory.reservation.released ${envelope.eventId}`);
-      throw new Error("Malformed inventory.reservation.released payload");
-    }
-    const done = await deps.inventory.releaseReservationSilent(
-      released.data.tenantId,
-      released.data.reservationId,
-      released.data.orderId,
-    );
-    logger.info(
-      `[events] inventory.reservation.released ${envelope.eventId} (reservation ${released.data.reservationId}): ${done ? "released" : "already settled, no-op"}`,
-    );
+    // Unreachable: every SUPPORTED type is handled above, and every
+    // other KNOWN type is forwarded before this point.
+    throw new Error(`Unhandled supported event type ${jobName}`);
   }
 
   await deps.redis.sAdd(PROCESSED_EVENTS_KEY, envelope.eventId);

@@ -1,6 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { createClient } from "redis";
-import { RedisConnection, Worker, createNodeRedisClient } from "bullmq";
-import { EventEnvelopeSchema, type FinancePaymentRequestedPayload } from "@factorymesh/contracts";
+import { Queue, RedisConnection, Worker, createNodeRedisClient } from "bullmq";
+import {
+  EventEnvelopeSchema,
+  FORWARD_DELAY_MS,
+  KNOWN_EVENT_TYPES,
+  MAX_FORWARD_HOPS,
+  type FinancePaymentRequestedPayload,
+} from "@factorymesh/contracts";
 import type { Pool } from "pg";
 import type { PaymentsService } from "../payments/payments.service";
 
@@ -19,6 +26,11 @@ import type { PaymentsService } from "../payments/payments.service";
  *    whose eventVersion is unsupported, or whose type is unknown is
  *    logged and THROWN (BullMQ moves it to the failed set) with NO
  *    state change and WITHOUT being marked processed.
+ *  - a KNOWN event type this service does not handle is FORWARDED
+ *    (re-queued with a fresh jobId, hop counter bumped, 2s delay),
+ *    never failed: BullMQ delivers each job to exactly one worker on
+ *    the shared queue, so a foreign event landing here must reach its
+ *    handler. Truly unknown types still go to the failed set.
  */
 
 export const EVENTS_QUEUE = "factorymesh-events";
@@ -45,10 +57,12 @@ export interface FinanceEventProcessorDeps {
   payments: PaymentsService;
   /** Optional pool: processed events are also recorded in the inbox table. */
   pool?: Pool;
+  /** Re-queue a foreign known event for another worker. */
+  requeue: (jobName: string, jobData: unknown, hops: number) => Promise<void>;
   logger?: ConsumerLogger;
 }
 
-export type EventProcessResult = "processed" | "duplicate";
+export type EventProcessResult = "processed" | "duplicate" | "forwarded";
 
 function payloadRecord(payload: unknown): Record<string, unknown> | null {
   return typeof payload === "object" && payload !== null
@@ -69,6 +83,11 @@ export async function processFinanceEvent(
   deps: FinanceEventProcessorDeps,
 ): Promise<EventProcessResult> {
   const logger = deps.logger ?? console;
+  const hops =
+    typeof jobData === "object" && jobData !== null
+      ? ((jobData as { _forwardHops?: unknown })._forwardHops ?? 0)
+      : 0;
+  const forwardHops = typeof hops === "number" && Number.isFinite(hops) ? hops : 0;
   const parsed = EventEnvelopeSchema.safeParse(jobData);
   if (!parsed.success) {
     logger.error("[finance-events] invalid envelope, moving to failed set:", parsed.error.message);
@@ -99,15 +118,34 @@ export async function processFinanceEvent(
     );
     throw new Error(`Unsupported eventVersion ${envelope.eventVersion}`);
   }
-  if (!(SUPPORTED_EVENT_TYPES as readonly string[]).includes(jobName)) {
-    logger.error(`[finance-events] unknown event type ${jobName} for ${envelope.eventId}`);
-    throw new Error(`Unknown event type ${jobName}`);
-  }
   if (typeof payload.type === "string" && payload.type !== jobName) {
     logger.error(
       `[finance-events] forged ${envelope.eventId}: payload type ${payload.type} != job ${jobName}`,
     );
     throw new Error("Event payload type does not match job name");
+  }
+  if (
+    !(SUPPORTED_EVENT_TYPES as readonly string[]).includes(jobName) &&
+    !(KNOWN_EVENT_TYPES as readonly string[]).includes(jobName)
+  ) {
+    logger.error(`[finance-events] unknown event type ${jobName} for ${envelope.eventId}`);
+    throw new Error(`Unknown event type ${jobName}`);
+  }
+
+  // A known event for another service: forward it, do not fail it and
+  // do not mark it processed (the handling worker marks it).
+  if (!(SUPPORTED_EVENT_TYPES as readonly string[]).includes(jobName)) {
+    if (forwardHops >= MAX_FORWARD_HOPS) {
+      logger.error(
+        `[finance-events] ${envelope.eventId} (${jobName}) forwarded ${forwardHops} times, giving up`,
+      );
+      throw new Error(`Event ${jobName} found no handling worker after ${forwardHops} forwards`);
+    }
+    logger.info(
+      `[finance-events] forwarding ${jobName} ${envelope.eventId} (hop ${forwardHops + 1}) to another worker`,
+    );
+    await deps.requeue(jobName, jobData, forwardHops + 1);
+    return "forwarded";
   }
 
   await deps.payments.processPaymentRequested(
@@ -177,6 +215,7 @@ export async function startFinanceEventsConsumer(
     };
     clientFactoryInstalled = true;
   }
+  const queue = new Queue(EVENTS_QUEUE, { connection: createNodeRedisClient(client) });
   const worker = new Worker(
     EVENTS_QUEUE,
     async (job) => {
@@ -184,6 +223,13 @@ export async function startFinanceEventsConsumer(
         redis: client as unknown as ConsumerRedis,
         payments: options.payments,
         pool: options.pool,
+        requeue: async (jobName, jobData, hops) => {
+          const data =
+            typeof jobData === "object" && jobData !== null
+              ? { ...(jobData as Record<string, unknown>), _forwardHops: hops }
+              : jobData;
+          await queue.add(jobName, data, { jobId: randomUUID(), delay: FORWARD_DELAY_MS });
+        },
         logger,
       });
     },

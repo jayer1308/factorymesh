@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { processOrdersEvent, type OrdersEventProcessorDeps } from "./orders-events.consumer";
 import { SalesService } from "../sales/sales.service";
 import { createFakeDb, fakePool, type FakeDb } from "../test/fake-db";
@@ -41,9 +41,11 @@ describe("processOrdersEvent", () => {
     db = createFakeDb();
     sales = new SalesService(fakePool(db), async () => ({ ok: true }));
     redis = fakeRedis();
+    const requeue = vi.fn(async () => undefined);
     deps = {
       redis,
       sales,
+      requeue,
       logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
     };
   });
@@ -124,6 +126,58 @@ describe("processOrdersEvent", () => {
       ),
     ).rejects.toThrow(/Unknown event type/);
     expect(redis.seen.has("evt-unknown-1")).toBe(false);
+  });
+
+  it("forwards a known event for another service instead of failing it", async () => {
+    const requeue = vi.fn() as Mock<OrdersEventProcessorDeps["requeue"]>;
+    const fwdDeps = { ...deps, requeue };
+    const result = await processOrdersEvent(
+      "orders.order.confirmed",
+      envelope("evt-fwd-1", {
+        tenantId: T1,
+        orderId: "00000000-0000-4000-8000-000000000001",
+        correlationId: "corr-fwd",
+        lines: [],
+        totalAmount: 0,
+      }),
+      fwdDeps,
+    );
+    expect(result).toBe("forwarded");
+    expect(requeue).toHaveBeenCalledTimes(1);
+    expect(requeue.mock.calls[0][0]).toBe("orders.order.confirmed");
+    expect(requeue.mock.calls[0][2]).toBe(1);
+    expect(redis.seen.has("evt-fwd-1")).toBe(false);
+  });
+
+  it("gives up forwarding after the hop cap", async () => {
+    const requeue = vi.fn() as Mock<OrdersEventProcessorDeps["requeue"]>;
+    const fwdDeps = { ...deps, requeue };
+    const job = {
+      ...envelope("evt-fwd-cap", { tenantId: T1 }),
+      _forwardHops: 50,
+    };
+    await expect(processOrdersEvent("finance.payment.requested", job, fwdDeps)).rejects.toThrow(
+      "no handling worker",
+    );
+    expect(requeue).not.toHaveBeenCalled();
+  });
+
+  it("marks inventory.stock.shipped as processed with no state change", async () => {
+    const { order, corr } = await confirmedOrder();
+    const result = await processOrdersEvent(
+      "inventory.stock.shipped",
+      envelope("evt-ship-1", {
+        tenantId: T1,
+        orderId: order.id,
+        lineId: "00000000-0000-4000-8000-000000000001",
+        itemId: ITEM_A,
+        qty: 1,
+        correlationId: corr,
+      }),
+      deps,
+    );
+    expect(result).toBe("processed");
+    expect(redis.seen.has("evt-ship-1")).toBe(true);
   });
 
   it("rejects an invalid envelope", async () => {

@@ -146,9 +146,15 @@ describe("SalesService — state machine", () => {
     expect(cancelled.status).toBe("cancelled");
     expect(cancelled.lines[0]?.qtyCancelled).toBe(10);
     expect(cancelled.lines[0]?.qtyReserved).toBe(0);
-    // Cancel publishes reservation releases for the held reservations.
-    const releases = db.outbox.filter((r) => r["event_type"] === "inventory.reservation.released");
-    expect(releases).toHaveLength(2);
+    // Cancel publishes ONE orders.saga.compensate listing both held
+    // reservations (Inventory is its only handler).
+    const releases = db.outbox.filter((r) => r["event_type"] === "orders.saga.compensate");
+    expect(releases).toHaveLength(1);
+    const payload = releases[0]?.["payload"] as { payload: Record<string, unknown> };
+    expect(payload.payload["reservationIds"]).toEqual([
+      "00000000-0000-4000-8000-000000000101",
+      "00000000-0000-4000-8000-000000000102",
+    ]);
   });
 });
 
@@ -408,6 +414,78 @@ describe("SalesService — saga event handlers", () => {
     );
   });
 
+  it("canonical reservation.created (one event, lines[]) reserves every line at once", async () => {
+    const { order, corr } = await confirmedOrder();
+    const lineA = order.lines[0]?.id ?? "";
+    const lineB = order.lines[1]?.id ?? "";
+    // This is the shape the real Inventory service publishes: one event
+    // per order, lines[] carrying every reservation. Before the fix the
+    // handler only attached the first line and the saga stalled.
+    await service.applyReservationCreated(T1, {
+      tenantId: T1,
+      orderId: order.id,
+      reservationId: "00000000-0000-4000-8000-000000000101",
+      reservationIds: [
+        "00000000-0000-4000-8000-000000000101",
+        "00000000-0000-4000-8000-000000000102",
+      ],
+      itemId: ITEM_A,
+      qty: 10,
+      lines: [
+        {
+          reservationId: "00000000-0000-4000-8000-000000000101",
+          lineId: lineA,
+          itemId: ITEM_A,
+          qty: 10,
+        },
+        {
+          reservationId: "00000000-0000-4000-8000-000000000102",
+          lineId: lineB,
+          itemId: ITEM_B,
+          qty: 5,
+        },
+      ],
+      correlationId: corr,
+    });
+    const requested = db.outbox.filter((r) => r["event_type"] === "finance.payment.requested");
+    expect(requested).toHaveLength(1);
+    const after = await service.getOrder(T1, order.id);
+    expect(after.lines[0]?.qtyReserved).toBe(10);
+    expect(after.lines[0]?.reservationId).toBe("00000000-0000-4000-8000-000000000101");
+    expect(after.lines[1]?.qtyReserved).toBe(5);
+    expect(after.lines[1]?.reservationId).toBe("00000000-0000-4000-8000-000000000102");
+    // Replaying the same canonical event is a no-op (idempotent).
+    await service.applyReservationCreated(T1, {
+      tenantId: T1,
+      orderId: order.id,
+      reservationId: "00000000-0000-4000-8000-000000000101",
+      reservationIds: [
+        "00000000-0000-4000-8000-000000000101",
+        "00000000-0000-4000-8000-000000000102",
+      ],
+      itemId: ITEM_A,
+      qty: 10,
+      lines: [
+        {
+          reservationId: "00000000-0000-4000-8000-000000000101",
+          lineId: lineA,
+          itemId: ITEM_A,
+          qty: 10,
+        },
+        {
+          reservationId: "00000000-0000-4000-8000-000000000102",
+          lineId: lineB,
+          itemId: ITEM_B,
+          qty: 5,
+        },
+      ],
+      correlationId: corr,
+    });
+    expect(db.outbox.filter((r) => r["event_type"] === "finance.payment.requested")).toHaveLength(
+      1,
+    );
+  });
+
   it("reservation.failed creates purchase demands, flags shortage, saga -> shortage", async () => {
     const { order, corr } = await confirmedOrder();
     await service.applyReservationFailed(T1, {
@@ -500,7 +578,7 @@ describe("SalesService — saga event handlers", () => {
 });
 
 describe("SagaSweeperService — timeout + compensation", () => {
-  it("fails a stale saga and publishes a release per reservation", async () => {
+  it("fails a stale saga, reconciles the lines and publishes one compensate event", async () => {
     const db = createFakeDb();
     const service = new SalesService(fakePool(db), async () => ({ ok: true }));
     const order = await service.createOrder(T1, {
@@ -524,16 +602,19 @@ describe("SagaSweeperService — timeout + compensation", () => {
     expect(failed).toBe(1);
     expect(db.sagas[0]?.["status"]).toBe("failed");
     expect(String(db.sagas[0]?.["failure_reason"])).toMatch(/timed out/);
-    const releases = db.outbox.filter((r) => r["event_type"] === "inventory.reservation.released");
+    const releases = db.outbox.filter((r) => r["event_type"] === "orders.saga.compensate");
     expect(releases).toHaveLength(1);
     const payload = releases[0]?.["payload"] as { payload: Record<string, unknown> };
     expect(payload.payload["reason"]).toBe("saga timeout compensation");
-    expect(payload.payload["reservationId"]).toBe("00000000-0000-4000-8000-000000000101");
+    expect(payload.payload["reservationIds"]).toEqual(["00000000-0000-4000-8000-000000000101"]);
     // A second sweep finds nothing to fail.
     expect(await sweeper.checkTimeouts()).toBe(0);
     const after = await service.getOrder(T1, order.id);
     expect(after.sagaStatus).toBe("failed");
     expect(after.status).toBe("confirmed");
+    // The timed-out saga's line no longer counts the released hold.
+    expect(after.lines[0]?.qtyReserved).toBe(0);
+    expect(after.lines[0]?.reservationId).toBeNull();
   });
 
   it("does not fail a fresh saga", async () => {

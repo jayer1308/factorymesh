@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { processFinanceEvent, type FinanceEventProcessorDeps } from "./finance-events.consumer";
 import { PaymentsService } from "../payments/payments.service";
 import { createFakeFinanceDb, fakeFinancePool, type FakeFinanceDb } from "../test/fake-db";
@@ -41,9 +41,11 @@ describe("processFinanceEvent", () => {
     db = createFakeFinanceDb();
     payments = new PaymentsService(fakeFinancePool(db));
     redis = fakeRedis();
+    const requeue = vi.fn(async () => undefined);
     deps = {
       redis,
       payments,
+      requeue,
       logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
     };
   });
@@ -134,5 +136,48 @@ describe("processFinanceEvent", () => {
       ),
     ).rejects.toThrow(/Unknown event type/);
     expect(db.payments).toHaveLength(0);
+  });
+
+  it("forwards a known event for another service instead of failing it", async () => {
+    const requeue = vi.fn() as Mock<FinanceEventProcessorDeps["requeue"]>;
+    const fwdDeps = { ...deps, requeue };
+    const result = await processFinanceEvent(
+      "inventory.reservation.created",
+      envelope("evt-pay-fwd", {
+        tenantId: T1,
+        orderId: ORDER_ID,
+        reservationId: "00000000-0000-4000-8000-000000000101",
+        reservationIds: ["00000000-0000-4000-8000-000000000101"],
+        itemId: "00000000-0000-4000-8000-000000000001",
+        qty: 2,
+        lines: [
+          {
+            reservationId: "00000000-0000-4000-8000-000000000101",
+            lineId: "00000000-0000-4000-8000-000000000002",
+            itemId: "00000000-0000-4000-8000-000000000001",
+            qty: 2,
+          },
+        ],
+        correlationId: "corr-fwd",
+      }),
+      fwdDeps,
+    );
+    expect(result).toBe("forwarded");
+    expect(requeue).toHaveBeenCalledTimes(1);
+    expect(requeue.mock.calls[0][0]).toBe("inventory.reservation.created");
+    expect(db.payments).toHaveLength(0);
+  });
+
+  it("gives up forwarding after the hop cap", async () => {
+    const requeue = vi.fn() as Mock<FinanceEventProcessorDeps["requeue"]>;
+    const fwdDeps = { ...deps, requeue };
+    const job = {
+      ...envelope("evt-pay-fwd-cap", { tenantId: T1 }),
+      _forwardHops: 50,
+    };
+    await expect(processFinanceEvent("orders.order.confirmed", job, fwdDeps)).rejects.toThrow(
+      "no handling worker",
+    );
+    expect(requeue).not.toHaveBeenCalled();
   });
 });

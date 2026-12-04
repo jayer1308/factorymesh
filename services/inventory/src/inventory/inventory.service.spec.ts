@@ -430,6 +430,38 @@ describe("InventoryService reserveForOrder (saga)", () => {
     const update = calls.find((c) => c.sql.includes("UPDATE stock SET reserved"));
     expect(update?.params?.[2]).toBe(WH);
   });
+
+  it("default warehouse is per-item: a warehouse stocking only another item is not chosen", async () => {
+    const ITEM2 = "00000000-0000-4000-8000-000000000102";
+    // WH stocks ITEM only; WH2 stocks ITEM2 only. The lookup must be
+    // scoped to the requested item, otherwise reserving ITEM2 resolves
+    // WH (which has no ITEM2 stock) and reads as a false shortage.
+    const { pool, calls } = stubPool(
+      baseHandler({
+        "SELECT warehouse_id FROM stock": (_sql, params) => ({
+          rows: [{ warehouse_id: params?.[1] === ITEM2 ? WH2 : WH }],
+          rowCount: 1,
+        }),
+        "UPDATE stock SET reserved": () => ({ rows: [stockRow()], rowCount: 1 }),
+        "INSERT INTO reservations": (_sql, params) => ({
+          rows: [reservationRow({ warehouse_id: params?.[2] })],
+          rowCount: 1,
+        }),
+      }),
+    );
+    const service = new InventoryService(pool);
+    const result = await service.reserveForOrder(
+      T1,
+      ORDER,
+      [{ lineId: LINE2, itemId: ITEM2, qty: 2, unitPrice: 1000 }],
+      "corr-1",
+    );
+    expect(result.ok).toBe(true);
+    const lookup = calls.find((c) => c.sql.includes("SELECT warehouse_id FROM stock"));
+    expect(lookup?.params?.[1]).toBe(ITEM2);
+    const update = calls.find((c) => c.sql.includes("UPDATE stock SET reserved"));
+    expect(update?.params?.[2]).toBe(WH2);
+  });
 });
 
 describe("InventoryService expireDue (sweeper)", () => {

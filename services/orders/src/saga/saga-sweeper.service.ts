@@ -1,5 +1,5 @@
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
-import { sagaStepTimeoutMs } from "@factorymesh/contracts";
+import { SagaCompensatePayloadSchema, sagaStepTimeoutMs } from "@factorymesh/contracts";
 import type { Pool, QueryResultRow } from "pg";
 import { PG_POOL } from "../partners/partners.service";
 import { buildEnvelope, insertOutbox } from "../events/outbox";
@@ -11,10 +11,15 @@ const SAGA_SWEEP_INTERVAL_MS = Number(process.env.SAGA_SWEEP_INTERVAL_MS ?? 1000
  * Saga timeout sweeper (orders service): a saga step that produces no
  * result within SAGA_STEP_TIMEOUT_MS (default 30000, env-overridable)
  * fails the saga — the order shows waiting/failed (its sagaStatus) —
- * and compensation publishes inventory.reservation.released for every
- * reservation the saga created, so Inventory releases the hold when it
- * returns. Stock never goes negative: nothing is reserved twice and
- * the release is idempotent in Inventory (W2).
+ * and compensation publishes ONE orders.saga.compensate event listing
+ * every reservation the saga created, so Inventory releases the hold
+ * when it returns (Inventory is the only handler of that event; the
+ * released announcement flows the other way, Inventory -> orders).
+ * The orders lines are reconciled locally in the same transaction
+ * (qty_reserved zeroed, reservation cleared), so the order never keeps
+ * phantom reserved stock waiting on event delivery. Stock never goes
+ * negative: nothing is reserved twice and the release is idempotent
+ * in Inventory (W2).
  */
 @Injectable()
 export class SagaSweeperService implements OnModuleInit, OnModuleDestroy {
@@ -86,27 +91,41 @@ export class SagaSweeperService implements OnModuleInit, OnModuleDestroy {
               WHERE order_id = $1 AND reservation_id IS NOT NULL`,
             [row["order_id"]],
           );
-          for (const line of lines) {
+          const reservationIds = lines
+            .map((l) => String(l["reservation_id"]))
+            .filter((id) => id.length > 0);
+          // Reconcile the order locally first: the hold is being
+          // released, so the lines must not keep counting it.
+          await client.query(
+            `UPDATE order_lines SET qty_reserved = 0, reservation_id = NULL WHERE order_id = $1`,
+            [row["order_id"]],
+          );
+          if (reservationIds.length > 0) {
+            const compensate = {
+              tenantId: String(row["tenant_id"]),
+              orderId: String(row["order_id"]),
+              correlationId: String(row["correlation_id"]),
+              reservationIds,
+              reason: "saga timeout compensation",
+            };
+            const checked = SagaCompensatePayloadSchema.safeParse(compensate);
+            if (!checked.success) {
+              throw new Error(`cannot build compensate event: ${checked.error.message}`);
+            }
             await insertOutbox(
               client,
               buildEnvelope(
-                "inventory.reservation.released",
+                "orders.saga.compensate",
                 String(row["tenant_id"]),
                 String(row["order_id"]),
-                {
-                  tenantId: String(row["tenant_id"]),
-                  orderId: String(row["order_id"]),
-                  reservationId: String(line["reservation_id"]),
-                  correlationId: String(row["correlation_id"]),
-                  reason: "saga timeout compensation",
-                },
+                checked.data,
               ),
             );
           }
           await client.query("COMMIT");
           failed += 1;
           this.logger.warn(
-            `Saga ${String(row["correlation_id"])} (order ${String(row["order_id"])}) timed out at step ${step}; compensation released ${lines.length} reservation(s)`,
+            `Saga ${String(row["correlation_id"])} (order ${String(row["order_id"])}) timed out at step ${step}; compensation released ${reservationIds.length} reservation(s)`,
           );
         } catch (err) {
           await client.query("ROLLBACK").catch(() => undefined);

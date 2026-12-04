@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi, type Mock } from "vitest";
 import {
   PROCESSED_EVENTS_KEY,
   PROCESSED_EVENTS_TTL_SECONDS,
   processFactoryMeshEvent,
   type ConsumerRedis,
+  type EventProcessorDeps,
 } from "./consumer.js";
 
 const T1 = "10000000-0000-4000-8000-000000000001";
@@ -147,5 +148,32 @@ describe("processFactoryMeshEvent", () => {
     expect(result).toBe("processed");
     expect(revokeUserSessions).not.toHaveBeenCalled();
     expect(redis.processed.has("evt-1")).toBe(true);
+  });
+
+  it("forwards an M2 saga event for another service instead of failing it", async () => {
+    const redis = fakeRedis();
+    const revokeUserSessions = vi.fn().mockResolvedValue([]);
+    const requeue = vi.fn() as Mock<NonNullable<EventProcessorDeps["requeue"]>>;
+    const result = await processFactoryMeshEvent(
+      "inventory.reservation.created",
+      envelope({
+        payload: {
+          tenantId: T1,
+          orderId: "00000000-0000-4000-8000-000000000001",
+          reservationId: "00000000-0000-4000-8000-000000000101",
+          reservationIds: ["00000000-0000-4000-8000-000000000101"],
+          itemId: "00000000-0000-4000-8000-000000000002",
+          qty: 2,
+          lines: [],
+          correlationId: "corr-1",
+        },
+      }),
+      { redis, revokeUserSessions, requeue },
+    );
+    expect(result).toBe("forwarded");
+    expect(requeue).toHaveBeenCalledTimes(1);
+    expect(requeue.mock.calls[0][0]).toBe("inventory.reservation.created");
+    expect(revokeUserSessions).not.toHaveBeenCalled();
+    expect(redis.processed.has("evt-1")).toBe(false);
   });
 });

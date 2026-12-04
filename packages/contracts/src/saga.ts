@@ -35,6 +35,49 @@ export type SagaState = z.infer<typeof SagaStateSchema>;
 /** Step timeout in ms; overridable via SAGA_STEP_TIMEOUT_MS. */
 export const DEFAULT_SAGA_STEP_TIMEOUT_MS = 30000;
 
+/**
+ * Every event type any FactoryMesh service may publish. Consumers
+ * FORWARD a known type they do not handle (never fail it): BullMQ
+ * delivers each job to exactly one worker on the shared
+ * `factorymesh-events` queue, so an event for another service can land
+ * on this worker — throwing it would silently lose the event and stall
+ * the saga. Truly unknown types still go to the failed set.
+ * Exactly one service handles each type (see the per-service
+ * SUPPORTED_EVENT_TYPES): orders.order.confirmed -> inventory,
+ * inventory.reservation.* -> orders (stock.shipped is a no-op there),
+ * finance.payment.requested -> finance, finance.payment.* -> orders,
+ * orders.saga.compensate -> inventory, platform.* -> BFF.
+ */
+export const KNOWN_EVENT_TYPES = [
+  "orders.order.confirmed",
+  "orders.saga.compensate",
+  "inventory.reservation.created",
+  "inventory.reservation.failed",
+  "inventory.reservation.released",
+  "inventory.stock.shipped",
+  "finance.payment.requested",
+  "finance.payment.paid",
+  "finance.payment.failed",
+  "platform.member.revoked",
+  "platform.member.role_changed",
+] as const;
+
+/** Give up forwarding after this many hops (no handling worker found). */
+export const MAX_FORWARD_HOPS = 50;
+
+/**
+ * Delay before a forwarded job is re-delivered (another worker may take it).
+ *
+ * Kept SHORT (200ms) on purpose: the queue is shared by every service, so
+ * a foreign event bounces between workers until the handling worker gets
+ * it. At 2000ms a 28-hop bounce cost ~60s and outran the 30s saga step
+ * timeout (observed live 04/12: the reservation landed after the sweeper
+ * had already failed the saga). At 200ms even a 50-hop worst case costs
+ * ~10s, well inside the timeout, and the delay is still long enough to
+ * avoid a hot loop (BullMQ's own processing overhead dominates).
+ */
+export const FORWARD_DELAY_MS = 200;
+
 /** Resolve the saga step timeout from the environment. */
 export function sagaStepTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.SAGA_STEP_TIMEOUT_MS;

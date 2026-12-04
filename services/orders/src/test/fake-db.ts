@@ -305,7 +305,13 @@ export function fakePool(db: FakeDb): Pool {
       return { rows: [row], rowCount: 1 };
     }
     if (normalized.startsWith("UPDATE order_lines SET qty_reserved = 0, reservation_id = NULL")) {
-      const rows = db.orderLines.filter((r) => r["order_id"] === p0 && r["reservation_id"] === p1);
+      // Two shapes share this prefix: applyReservationReleased filters
+      // by order AND reservation ($1, $2); the saga sweeper clears every
+      // line of the order ($1 only). Real Postgres applies each WHERE
+      // clause as written; mirror that here.
+      const rows = normalized.includes("AND reservation_id")
+        ? db.orderLines.filter((r) => r["order_id"] === p0 && r["reservation_id"] === p1)
+        : db.orderLines.filter((r) => r["order_id"] === p0);
       for (const row of rows) {
         row["qty_reserved"] = 0;
         row["reservation_id"] = null;

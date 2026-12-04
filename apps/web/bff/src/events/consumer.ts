@@ -1,8 +1,14 @@
-import { Worker } from "bullmq";
+import { randomUUID } from "node:crypto";
+import { Queue, Worker } from "bullmq";
 import { createClient } from "redis";
 import type { RedisClient } from "../session-store.js";
 import { RedisConnection, createNodeRedisClient } from "bullmq";
-import { EventEnvelopeSchema } from "@factorymesh/contracts";
+import {
+  EventEnvelopeSchema,
+  FORWARD_DELAY_MS,
+  KNOWN_EVENT_TYPES,
+  MAX_FORWARD_HOPS,
+} from "@factorymesh/contracts";
 
 /**
  * BullMQ consumer for the `factorymesh-events` queue.
@@ -19,6 +25,11 @@ import { EventEnvelopeSchema } from "@factorymesh/contracts";
  *    whose eventVersion is unsupported, or whose type is unknown is
  *    logged and THROWN (BullMQ moves it to the failed set) with NO
  *    state change and WITHOUT being marked processed.
+ *  - a KNOWN event type this service does not handle is FORWARDED
+ *    (re-queued with a fresh jobId, hop counter bumped, 2s delay),
+ *    never failed: BullMQ delivers each job to exactly one worker on
+ *    the shared queue, so an M2 saga event landing here must reach its
+ *    handler. Truly unknown types still go to the failed set.
  */
 
 export const EVENTS_QUEUE = "factorymesh-events";
@@ -44,10 +55,18 @@ export interface EventProcessorDeps {
   redis: ConsumerRedis;
   /** Destroy all sessions of the user; returns the destroyed ids. */
   revokeUserSessions: (userId: string) => Promise<string[]>;
+  /**
+   * Re-queue a foreign known event for another worker. Optional so
+   * existing callers/tests that only handle platform events need not
+   * pass one; forwarding without it throws (the job fails and is
+   * retried) instead of silently dropping the event. The running
+   * consumer always passes a real requeue.
+   */
+  requeue?: (jobName: string, jobData: unknown, hops: number) => Promise<void>;
   logger?: ConsumerLogger;
 }
 
-export type EventProcessResult = "processed" | "duplicate";
+export type EventProcessResult = "processed" | "duplicate" | "forwarded";
 
 function payloadRecord(payload: unknown): Record<string, unknown> | null {
   return typeof payload === "object" && payload !== null
@@ -66,6 +85,11 @@ export async function processFactoryMeshEvent(
   deps: EventProcessorDeps,
 ): Promise<EventProcessResult> {
   const logger = deps.logger ?? console;
+  const hops =
+    typeof jobData === "object" && jobData !== null
+      ? ((jobData as { _forwardHops?: unknown })._forwardHops ?? 0)
+      : 0;
+  const forwardHops = typeof hops === "number" && Number.isFinite(hops) ? hops : 0;
   const parsed = EventEnvelopeSchema.safeParse(jobData);
   if (!parsed.success) {
     logger.error("[events] invalid envelope, moving to failed set:", parsed.error.message);
@@ -98,15 +122,37 @@ export async function processFactoryMeshEvent(
     );
     throw new Error(`Unsupported eventVersion ${envelope.eventVersion}`);
   }
-  if (!SUPPORTED_EVENT_TYPES.includes(jobName)) {
-    logger.error(`[events] unknown event type ${jobName} for ${envelope.eventId}`);
-    throw new Error(`Unknown event type ${jobName}`);
-  }
   if (typeof payload.type === "string" && payload.type !== jobName) {
     logger.error(
       `[events] forged ${envelope.eventId}: payload type ${payload.type} != job ${jobName}`,
     );
     throw new Error("Event payload type does not match job name");
+  }
+  if (
+    !SUPPORTED_EVENT_TYPES.includes(jobName) &&
+    !(KNOWN_EVENT_TYPES as readonly string[]).includes(jobName)
+  ) {
+    logger.error(`[events] unknown event type ${jobName} for ${envelope.eventId}`);
+    throw new Error(`Unknown event type ${jobName}`);
+  }
+
+  // A known event for another service: forward it, do not fail it and
+  // do not mark it processed (the handling worker marks it).
+  if (!SUPPORTED_EVENT_TYPES.includes(jobName)) {
+    if (forwardHops >= MAX_FORWARD_HOPS) {
+      logger.error(
+        `[events] ${envelope.eventId} (${jobName}) forwarded ${forwardHops} times, giving up`,
+      );
+      throw new Error(`Event ${jobName} found no handling worker after ${forwardHops} forwards`);
+    }
+    if (!deps.requeue) {
+      throw new Error(`No requeue configured to forward ${jobName}`);
+    }
+    logger.info(
+      `[events] forwarding ${jobName} ${envelope.eventId} (hop ${forwardHops + 1}) to another worker`,
+    );
+    await deps.requeue(jobName, jobData, forwardHops + 1);
+    return "forwarded";
   }
 
   if (jobName === "platform.member.revoked") {
@@ -172,12 +218,20 @@ export async function startEventsConsumer(options: StartConsumerOptions): Promis
     };
     clientFactoryInstalled = true;
   }
+  const queue = new Queue(EVENTS_QUEUE, { connection: createNodeRedisClient(client) });
   const worker = new Worker(
     EVENTS_QUEUE,
     async (job) => {
       await processFactoryMeshEvent(job.name, job.data, {
         redis: client as unknown as ConsumerRedis,
         revokeUserSessions: options.revokeUserSessions,
+        requeue: async (jobName, jobData, hops) => {
+          const data =
+            typeof jobData === "object" && jobData !== null
+              ? { ...(jobData as Record<string, unknown>), _forwardHops: hops }
+              : jobData;
+          await queue.add(jobName, data, { jobId: randomUUID(), delay: FORWARD_DELAY_MS });
+        },
         logger,
       });
     },

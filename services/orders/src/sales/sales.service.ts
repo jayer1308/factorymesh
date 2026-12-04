@@ -9,6 +9,8 @@ import {
   InventoryReservationReleasedPayloadSchema,
   isLegalOrderTransition,
   remainingToShip,
+  ReservationCreatedPayloadSchema,
+  SagaCompensatePayloadSchema,
   ShipOrderSchema,
   UpdateOrderSchema,
   type Demand,
@@ -20,6 +22,7 @@ import {
   type InventoryReservationReleasedPayload,
   type OrderRevision,
   type Quote,
+  type ReservationCreatedPayload,
   type SalesOrder,
 } from "@factorymesh/contracts";
 import type { Pool, PoolClient, QueryResultRow } from "pg";
@@ -751,9 +754,12 @@ export class SalesService {
       if (target === "cancelled") {
         // Cancelling releases the open quantity of every line and fails
         // any saga still in progress, so no late event can resurrect
-        // the order. Held reservations are released via outbox events
-        // (inventory releases them when it returns) — whether the saga
-        // is still in progress or already completed.
+        // the order. Held reservations are released via one
+        // orders.saga.compensate outbox event (Inventory is its only
+        // handler; it releases the hold when it returns) — whether the
+        // saga is still in progress or already completed. The lines are
+        // reconciled locally here (qty_reserved zeroed), so the order
+        // never keeps phantom reserved stock.
         await client.query(
           `UPDATE order_lines
               SET qty_cancelled = qty_ordered - qty_shipped - qty_returned,
@@ -775,18 +781,27 @@ export class SalesService {
             [sagaRow["id"]],
           );
         }
+        const reservationIds: string[] = [];
         for (const line of lines) {
           const reservationId = optUuid(line["reservation_id"]);
           if (!reservationId) continue;
+          reservationIds.push(reservationId);
+        }
+        if (reservationIds.length > 0) {
+          const compensate = {
+            tenantId,
+            orderId,
+            correlationId,
+            reservationIds,
+            reason: "order cancelled",
+          };
+          const checked = SagaCompensatePayloadSchema.safeParse(compensate);
+          if (!checked.success) {
+            throw new Error(`cannot build compensate event: ${checked.error.message}`);
+          }
           await insertOutbox(
             client,
-            buildEnvelope("inventory.reservation.released", tenantId, orderId, {
-              tenantId,
-              orderId,
-              reservationId,
-              correlationId,
-              reason: "order cancelled",
-            }),
+            buildEnvelope("orders.saga.compensate", tenantId, orderId, checked.data),
           );
         }
       }
@@ -855,47 +870,85 @@ export class SalesService {
   // -- saga event handlers (called by the BullMQ consumer) --------------
 
   /**
-   * inventory.reservation.created: attach the reservation to its line,
-   * bump qty_reserved; when every line is reserved, publish
+   * inventory.reservation.created: attach the reservation(s) to their
+   * lines, bump qty_reserved; when every line is reserved, publish
    * finance.payment.requested and move the saga to step `pay`.
-   * Idempotent: a reservation already attached to a line is a no-op.
+   * Two payload shapes are accepted: the canonical one (inventory.ts)
+   * carries ALL of the order's reservations in `lines[]` — one event
+   * per order — and each entry is attached to its line; the singular
+   * shape (saga.ts) carries one reservation and is attached the same
+   * way, so a per-line publisher still works. Idempotent: a
+   * reservation already attached to a line is a no-op.
    */
   async applyReservationCreated(
     tenantId: string,
-    payload: InventoryReservationCreatedPayload,
+    payload: ReservationCreatedPayload | InventoryReservationCreatedPayload,
   ): Promise<void> {
-    const parsed = InventoryReservationCreatedPayloadSchema.safeParse(payload);
-    if (!parsed.success) {
-      throw new Error(`invalid reservation.created payload: ${parsed.error.message}`);
+    const canonical = ReservationCreatedPayloadSchema.safeParse(payload);
+    let event: ReservationCreatedPayload | InventoryReservationCreatedPayload;
+    let entries: { reservationId: string; lineId?: string; itemId: string; qty: number }[];
+    if (canonical.success) {
+      event = canonical.data;
+      entries = canonical.data.lines.map((l) => ({
+        reservationId: l.reservationId,
+        lineId: l.lineId,
+        itemId: l.itemId,
+        qty: l.qty,
+      }));
+    } else {
+      const singular = InventoryReservationCreatedPayloadSchema.safeParse(payload);
+      if (!singular.success) {
+        throw new Error(
+          `invalid reservation.created payload: ${canonical.error.message} / ${singular.error.message}`,
+        );
+      }
+      event = singular.data;
+      entries = [
+        {
+          reservationId: singular.data.reservationId,
+          lineId: singular.data.lineId,
+          itemId: singular.data.itemId,
+          qty: singular.data.qty,
+        },
+      ];
     }
-    const event = parsed.data;
+    const correlationId = event.correlationId;
+    const orderId = event.orderId;
     await withTx(this.pool, async (client) => {
-      const saga = await this.findSagaForUpdate(client, event.correlationId, event.orderId);
-      if (!saga) throw new Error(`no saga for correlation ${event.correlationId}`);
+      const saga = await this.findSagaForUpdate(client, correlationId, orderId);
+      if (!saga) throw new Error(`no saga for correlation ${correlationId}`);
       if (saga["status"] !== "in_progress") return;
       const { rows: lines } = await client.query<Row>(
         `SELECT * FROM order_lines WHERE order_id = $1 ORDER BY position ASC, id ASC`,
-        [event.orderId],
+        [orderId],
       );
-      const line =
-        lines.find((l) => optUuid(l["reservation_id"]) === event.reservationId) ??
-        (event.lineId ? lines.find((l) => l["id"] === event.lineId) : undefined) ??
-        lines.find((l) => l["item_id"] === event.itemId && !optUuid(l["reservation_id"]));
-      if (!line) {
-        throw new Error(`no open line for item ${event.itemId} on order ${event.orderId}`);
-      }
-      if (optUuid(line["reservation_id"]) === event.reservationId) return;
-      await client.query(
-        `UPDATE order_lines
+      // Attach every entry; remember whether anything actually changed:
+      // a full replay (every reservation already attached) must NOT
+      // re-publish the payment request below.
+      let attached = false;
+      for (const entry of entries) {
+        const line =
+          lines.find((l) => optUuid(l["reservation_id"]) === entry.reservationId) ??
+          (entry.lineId ? lines.find((l) => l["id"] === entry.lineId) : undefined) ??
+          lines.find((l) => l["item_id"] === entry.itemId && !optUuid(l["reservation_id"]));
+        if (!line) {
+          throw new Error(`no open line for item ${entry.itemId} on order ${orderId}`);
+        }
+        if (optUuid(line["reservation_id"]) === entry.reservationId) continue;
+        await client.query(
+          `UPDATE order_lines
             SET qty_reserved = LEAST(qty_reserved + $1, qty_ordered - qty_shipped - qty_cancelled),
                 reservation_id = $2
           WHERE id = $3`,
-        [event.qty, event.reservationId, line["id"]],
-      );
-      await client.query(`UPDATE saga_instances SET reservation_id = $1 WHERE id = $2`, [
-        event.reservationId,
-        saga["id"],
-      ]);
+          [entry.qty, entry.reservationId, line["id"]],
+        );
+        await client.query(`UPDATE saga_instances SET reservation_id = $1 WHERE id = $2`, [
+          entry.reservationId,
+          saga["id"],
+        ]);
+        attached = true;
+      }
+      if (!attached) return;
       const fresh = await client.query<Row>(
         `SELECT reservation_id FROM order_lines WHERE order_id = $1`,
         [event.orderId],

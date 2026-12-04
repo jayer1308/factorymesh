@@ -40,9 +40,6 @@ function makeDeps(overrides: Partial<EventProcessorDeps> = {}) {
     releaseReservationsForOrder: vi.fn() as Mock<
       InventoryEventHandler["releaseReservationsForOrder"]
     >,
-    releaseReservationSilent: vi.fn() as Mock<
-      InventoryEventHandler["releaseReservationSilent"]
-    >,
     recordInboxEvent: vi.fn() as Mock<InventoryEventHandler["recordInboxEvent"]>,
   };
   inventory.reserveForOrder.mockResolvedValue({
@@ -50,7 +47,6 @@ function makeDeps(overrides: Partial<EventProcessorDeps> = {}) {
     reservations: [],
   } as ReserveForOrderResult);
   inventory.releaseReservationsForOrder.mockResolvedValue([RES]);
-  inventory.releaseReservationSilent.mockResolvedValue(true);
   inventory.recordInboxEvent.mockResolvedValue(undefined);
   const requeue = vi.fn() as Mock<EventProcessorDeps["requeue"]>;
   requeue.mockResolvedValue(undefined);
@@ -195,8 +191,8 @@ describe("processInventoryEvent", () => {
     );
   });
 
-  it("applies an inbound inventory.reservation.released silently (no echo)", async () => {
-    const { deps, inventory } = makeDeps();
+  it("forwards inventory.reservation.released to the orders service (its only handler)", async () => {
+    const { deps, inventory, processed, requeue } = makeDeps();
     const result = await processInventoryEvent(
       "inventory.reservation.released",
       envelope("inventory.reservation.released", {
@@ -204,31 +200,14 @@ describe("processInventoryEvent", () => {
         orderId: ORDER,
         reservationId: RES,
         correlationId: "corr-1",
-        reason: "saga_compensate",
+        reason: "expired",
       }),
       deps,
     );
-    expect(result).toBe("processed");
-    expect(inventory.releaseReservationSilent).toHaveBeenCalledWith(T1, RES, ORDER);
-  });
-
-  it("throws when the released event names a reservation of another order", async () => {
-    const { deps, inventory } = makeDeps();
-    inventory.releaseReservationSilent = vi.fn(async () => {
-      throw new Error("belongs to another order");
-    });
-    await expect(
-      processInventoryEvent(
-        "inventory.reservation.released",
-        envelope("inventory.reservation.released", {
-          tenantId: T1,
-          orderId: ORDER,
-          reservationId: RES,
-          correlationId: "corr-1",
-          reason: "saga_compensate",
-        }),
-        deps,
-      ),
-    ).rejects.toThrow("another order");
+    expect(result).toBe("forwarded");
+    expect(requeue).toHaveBeenCalledTimes(1);
+    expect(requeue.mock.calls[0][0]).toBe("inventory.reservation.released");
+    expect(inventory.releaseReservationsForOrder).not.toHaveBeenCalled();
+    expect(processed.has("evt-1")).toBe(false);
   });
 });

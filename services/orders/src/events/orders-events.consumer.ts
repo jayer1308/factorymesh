@@ -1,17 +1,25 @@
+import { randomUUID } from "node:crypto";
 import { createClient } from "redis";
-import { RedisConnection, Worker, createNodeRedisClient } from "bullmq";
+import { Queue, RedisConnection, Worker, createNodeRedisClient } from "bullmq";
 import {
   EventEnvelopeSchema,
+  FORWARD_DELAY_MS,
   FinancePaymentFailedPayloadSchema,
   FinancePaymentPaidPayloadSchema,
   InventoryReservationCreatedPayloadSchema,
   InventoryReservationFailedPayloadSchema,
   InventoryReservationReleasedPayloadSchema,
+  InventoryStockShippedPayloadSchema,
+  KNOWN_EVENT_TYPES,
+  MAX_FORWARD_HOPS,
+  ReservationCreatedPayloadSchema,
   type FinancePaymentFailedPayload,
   type FinancePaymentPaidPayload,
   type InventoryReservationCreatedPayload,
   type InventoryReservationFailedPayload,
   type InventoryReservationReleasedPayload,
+  type InventoryStockShippedPayload,
+  type ReservationCreatedPayload,
 } from "@factorymesh/contracts";
 import type { Pool } from "pg";
 import type { SalesService } from "../sales/sales.service";
@@ -24,6 +32,8 @@ import type { SalesService } from "../sales/sales.service";
  *    finance.payment.requested when every line is reserved;
  *  - inventory.reservation.failed -> create demand(s), saga -> shortage;
  *  - inventory.reservation.released -> reconcile the line (hold is gone);
+ *  - inventory.stock.shipped -> no-op (the ship is synchronous REST;
+ *    the event is only marked processed so it does not bounce forever);
  *  - finance.payment.paid -> saga completed, order confirmed -> reserved;
  *  - finance.payment.failed -> saga failed.
  *
@@ -34,6 +44,11 @@ import type { SalesService } from "../sales/sales.service";
  *    whose eventVersion is unsupported, or whose type is unknown is
  *    logged and THROWN (BullMQ moves it to the failed set) with NO
  *    state change and WITHOUT being marked processed.
+ *  - a KNOWN event type this service does not handle is FORWARDED
+ *    (re-queued with a fresh jobId, hop counter bumped, 2s delay),
+ *    never failed: BullMQ delivers each job to exactly one worker on
+ *    the shared queue, so a foreign event landing here must reach its
+ *    handler. Truly unknown types still go to the failed set.
  */
 
 export const EVENTS_QUEUE = "factorymesh-events";
@@ -44,6 +59,7 @@ export const SUPPORTED_EVENT_TYPES = [
   "inventory.reservation.created",
   "inventory.reservation.failed",
   "inventory.reservation.released",
+  "inventory.stock.shipped",
   "finance.payment.paid",
   "finance.payment.failed",
 ] as const;
@@ -67,10 +83,12 @@ export interface OrdersEventProcessorDeps {
   sales: SalesService;
   /** Optional pool: processed events are also recorded in the inbox table. */
   pool?: Pool;
+  /** Re-queue a foreign known event for another worker. */
+  requeue: (jobName: string, jobData: unknown, hops: number) => Promise<void>;
   logger?: ConsumerLogger;
 }
 
-export type EventProcessResult = "processed" | "duplicate";
+export type EventProcessResult = "processed" | "duplicate" | "forwarded";
 
 function payloadRecord(payload: unknown): Record<string, unknown> | null {
   return typeof payload === "object" && payload !== null
@@ -83,18 +101,28 @@ function parsePayload(
   jobName: string,
   payload: unknown,
 ):
+  | ReservationCreatedPayload
   | InventoryReservationCreatedPayload
   | InventoryReservationFailedPayload
   | InventoryReservationReleasedPayload
+  | InventoryStockShippedPayload
   | FinancePaymentPaidPayload
   | FinancePaymentFailedPayload {
   switch (jobName) {
-    case "inventory.reservation.created":
+    case "inventory.reservation.created": {
+      // Canonical shape (inventory.ts): one event per order with
+      // lines[] + reservationIds[]. Older/test publishers send the
+      // singular shape (saga.ts): one reservation per event.
+      const canonical = ReservationCreatedPayloadSchema.safeParse(payload);
+      if (canonical.success) return canonical.data;
       return InventoryReservationCreatedPayloadSchema.parse(payload);
+    }
     case "inventory.reservation.failed":
       return InventoryReservationFailedPayloadSchema.parse(payload);
     case "inventory.reservation.released":
       return InventoryReservationReleasedPayloadSchema.parse(payload);
+    case "inventory.stock.shipped":
+      return InventoryStockShippedPayloadSchema.parse(payload);
     case "finance.payment.paid":
       return FinancePaymentPaidPayloadSchema.parse(payload);
     case "finance.payment.failed":
@@ -115,6 +143,11 @@ export async function processOrdersEvent(
   deps: OrdersEventProcessorDeps,
 ): Promise<EventProcessResult> {
   const logger = deps.logger ?? console;
+  const hops =
+    typeof jobData === "object" && jobData !== null
+      ? ((jobData as { _forwardHops?: unknown })._forwardHops ?? 0)
+      : 0;
+  const forwardHops = typeof hops === "number" && Number.isFinite(hops) ? hops : 0;
   const parsed = EventEnvelopeSchema.safeParse(jobData);
   if (!parsed.success) {
     logger.error("[orders-events] invalid envelope, moving to failed set:", parsed.error.message);
@@ -145,15 +178,34 @@ export async function processOrdersEvent(
     );
     throw new Error(`Unsupported eventVersion ${envelope.eventVersion}`);
   }
-  if (!(SUPPORTED_EVENT_TYPES as readonly string[]).includes(jobName)) {
-    logger.error(`[orders-events] unknown event type ${jobName} for ${envelope.eventId}`);
-    throw new Error(`Unknown event type ${jobName}`);
-  }
   if (typeof payload.type === "string" && payload.type !== jobName) {
     logger.error(
       `[orders-events] forged ${envelope.eventId}: payload type ${payload.type} != job ${jobName}`,
     );
     throw new Error("Event payload type does not match job name");
+  }
+  if (
+    !(SUPPORTED_EVENT_TYPES as readonly string[]).includes(jobName) &&
+    !(KNOWN_EVENT_TYPES as readonly string[]).includes(jobName)
+  ) {
+    logger.error(`[orders-events] unknown event type ${jobName} for ${envelope.eventId}`);
+    throw new Error(`Unknown event type ${jobName}`);
+  }
+
+  // A known event for another service: forward it, do not fail it and
+  // do not mark it processed (the handling worker marks it).
+  if (!(SUPPORTED_EVENT_TYPES as readonly string[]).includes(jobName)) {
+    if (forwardHops >= MAX_FORWARD_HOPS) {
+      logger.error(
+        `[orders-events] ${envelope.eventId} (${jobName}) forwarded ${forwardHops} times, giving up`,
+      );
+      throw new Error(`Event ${jobName} found no handling worker after ${forwardHops} forwards`);
+    }
+    logger.info(
+      `[orders-events] forwarding ${jobName} ${envelope.eventId} (hop ${forwardHops + 1}) to another worker`,
+    );
+    await deps.requeue(jobName, jobData, forwardHops + 1);
+    return "forwarded";
   }
 
   const typed = parsePayload(jobName, envelope.payload);
@@ -161,7 +213,7 @@ export async function processOrdersEvent(
     case "inventory.reservation.created":
       await deps.sales.applyReservationCreated(
         envelope.tenantId,
-        typed as InventoryReservationCreatedPayload,
+        typed as ReservationCreatedPayload | InventoryReservationCreatedPayload,
       );
       break;
     case "inventory.reservation.failed":
@@ -174,6 +226,14 @@ export async function processOrdersEvent(
       await deps.sales.applyReservationReleased(
         envelope.tenantId,
         typed as InventoryReservationReleasedPayload,
+      );
+      break;
+    case "inventory.stock.shipped":
+      // No-op: the ship itself is synchronous REST (the orders service
+      // already recorded it). Marking the event processed here stops it
+      // bouncing between workers until the hop cap.
+      logger.info(
+        `[orders-events] stock.shipped ${envelope.eventId} (order ${(typed as InventoryStockShippedPayload).orderId}): no-op`,
       );
       break;
     case "finance.payment.paid":
@@ -249,6 +309,7 @@ export async function startOrdersEventsConsumer(
     };
     clientFactoryInstalled = true;
   }
+  const queue = new Queue(EVENTS_QUEUE, { connection: createNodeRedisClient(client) });
   const worker = new Worker(
     EVENTS_QUEUE,
     async (job) => {
@@ -256,6 +317,13 @@ export async function startOrdersEventsConsumer(
         redis: client as unknown as ConsumerRedis,
         sales: options.sales,
         pool: options.pool,
+        requeue: async (jobName, jobData, hops) => {
+          const data =
+            typeof jobData === "object" && jobData !== null
+              ? { ...(jobData as Record<string, unknown>), _forwardHops: hops }
+              : jobData;
+          await queue.add(jobName, data, { jobId: randomUUID(), delay: FORWARD_DELAY_MS });
+        },
         logger,
       });
     },

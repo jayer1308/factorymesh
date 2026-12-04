@@ -407,7 +407,8 @@ export class InventoryService {
       reservations = await this.withTx(async (client) => {
         const made: Reservation[] = [];
         for (const line of lines) {
-          const warehouseId = line.warehouseId ?? (await this.defaultWarehouse(client, tenantId));
+          const warehouseId =
+            line.warehouseId ?? (await this.defaultWarehouse(client, tenantId, line.itemId));
           if (!warehouseId) {
             shortfall.push({ itemId: line.itemId, requested: line.qty, available: 0 });
             failed = true;
@@ -561,62 +562,6 @@ export class InventoryService {
       if (done) released.push(id);
     }
     return released;
-  }
-
-  /**
-   * Release one reservation by id WITHOUT publishing a released event.
-   * Used when the incoming job IS an inventory.reservation.released
-   * event (the orders service's compensation trigger per the
-   * coordinator notes): the release is already announced by that very
-   * event, so echoing it would loop the event back through the relay.
-   * The reservation must belong to expectedOrderId when given; a
-   * mismatch is a forged event and throws with no state change.
-   */
-  async releaseReservationSilent(
-    tenantId: string,
-    reservationId: string,
-    expectedOrderId?: string,
-  ): Promise<boolean> {
-    return this.withTx(async (client) => {
-      const found = await client.query<Row>(
-        `SELECT ${RESERVATION_COLUMNS} FROM reservations
-          WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
-        [tenantId, reservationId],
-      );
-      const row = found.rows[0];
-      if (!row) return false;
-      const reservation = mapReservation(row);
-      if (expectedOrderId !== undefined && reservation.orderId !== expectedOrderId) {
-        throw new Error(
-          `reservation ${reservationId} belongs to order ${reservation.orderId}, not ${expectedOrderId}`,
-        );
-      }
-      if (reservation.status !== "active") return false;
-      if (new Date(reservation.expiresAt).getTime() <= Date.now()) {
-        await this.expireLocked(client, row, "expired");
-        return false;
-      }
-      const remaining = reservation.qty - reservation.consumedQty;
-      await client.query(
-        `UPDATE stock SET reserved = reserved - $4, updated_at = now()
-          WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3 AND reserved >= $4`,
-        [tenantId, reservation.itemId, reservation.warehouseId, remaining],
-      );
-      await this.insertMovement(client, {
-        tenantId,
-        itemId: reservation.itemId,
-        warehouseId: reservation.warehouseId,
-        kind: "release",
-        qty: -remaining,
-        refType: "reservation",
-        refId: reservationId,
-        correlationId: reservation.correlationId,
-      });
-      await client.query(`UPDATE reservations SET status = 'released' WHERE id = $1`, [
-        reservationId,
-      ]);
-      return true;
-    });
   }
 
   // ------------------------------------------------------------- sweeper
@@ -831,11 +776,21 @@ export class InventoryService {
     return mapReservation(saved.rows[0] as Row);
   }
 
-  /** Tenant default warehouse: first warehouse_id with a stock row. */
-  private async defaultWarehouse(client: PoolClient, tenantId: string): Promise<string | null> {
+  /**
+   * Tenant default warehouse for an item: the first warehouse_id that has
+   * a stock row FOR THAT ITEM. (Per-item, not per-tenant: a tenant-wide
+   * "first warehouse with any stock" can point at a warehouse that does
+   * not stock this item, which reads as a false shortage — caught live
+   * 04/12 when a second run's order resolved to the first run's warehouse.)
+   */
+  private async defaultWarehouse(
+    client: PoolClient,
+    tenantId: string,
+    itemId: string,
+  ): Promise<string | null> {
     const result = await client.query<Row>(
-      `SELECT warehouse_id FROM stock WHERE tenant_id = $1 ORDER BY warehouse_id ASC LIMIT 1`,
-      [tenantId],
+      `SELECT warehouse_id FROM stock WHERE tenant_id = $1 AND item_id = $2 ORDER BY warehouse_id ASC LIMIT 1`,
+      [tenantId, itemId],
     );
     const row = result.rows[0];
     return row ? (row["warehouse_id"] as string) : null;
