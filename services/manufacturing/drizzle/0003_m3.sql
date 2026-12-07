@@ -65,6 +65,10 @@ CREATE INDEX IF NOT EXISTS qc_audit_log_tenant_idx
 
 -- Outbox: same columns as the other services' outbox (orders 0001),
 -- plus published_at for the relay to stamp (orders/inventory 0003).
+-- 0001 already created outbox without published_at, so add the column
+-- here (the CREATE below is a no-op on an existing table).
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS published_at timestamptz;
+
 CREATE TABLE IF NOT EXISTS outbox (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   event_id text NOT NULL UNIQUE,

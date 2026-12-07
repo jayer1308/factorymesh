@@ -377,12 +377,14 @@ describe("QcService", () => {
         { receiptLineId: LINE2, result: "fail", reason: "sensor out of tolerance" },
       ],
     });
-    // Audit: one qc.decided row per line, with the real actor + reason.
-    expect(audit).toHaveLength(2);
-    expect(audit.every((a) => a.action === "qc.decided")).toBe(true);
-    expect(audit.every((a) => a.actor_user_id === "user-qc-1")).toBe(true);
-    expect(audit.every((a) => a.actor_role === "quality")).toBe(true);
-    expect(audit.find((a) => a.reason === "sensor out of tolerance")).toBeDefined();
+    // Audit: one qc.created row for opening the inspection, then one
+    // qc.decided row per line, with the real actor + reason.
+    const decidedAudit = audit.filter((a) => a.action === "qc.decided");
+    expect(decidedAudit).toHaveLength(2);
+    expect(audit.filter((a) => a.action === "qc.created")).toHaveLength(1);
+    expect(decidedAudit.every((a) => a.actor_user_id === "user-qc-1")).toBe(true);
+    expect(decidedAudit.every((a) => a.actor_role === "quality")).toBe(true);
+    expect(decidedAudit.find((a) => a.reason === "sensor out of tolerance")).toBeDefined();
     // Outbox: one manufacturing.qc.decided event carrying who/what/why.
     expect(outbox).toHaveLength(1);
     expect(outbox[0]?.event_type).toBe("manufacturing.qc.decided");
@@ -436,13 +438,16 @@ describe("QcService", () => {
       );
       expect.unreachable();
     } catch (err: unknown) {
+      expect(errorBody(err).code).toBe("PURCHASING_UNAVAILABLE");
       expect((err as HttpException).getStatus()).toBe(502);
     }
     const stillDraft = await service.get(T1, created.id);
     expect(stillDraft.status).toBe("draft");
     expect(stillDraft.lines).toEqual([]);
     expect(lines).toEqual([]);
-    expect(audit).toEqual([]);
+    // Only the qc.created row from opening the inspection exists; no
+    // decision was recorded and no outbox event was emitted.
+    expect(audit.filter((a) => a.action === "qc.decided")).toEqual([]);
     expect(outbox).toEqual([]);
   });
 
@@ -602,12 +607,13 @@ describe("QcService", () => {
       ACTOR,
     );
     const entries = await service.listAudit(T1);
-    expect(entries).toHaveLength(1);
-    expect(entries[0]?.action).toBe("qc.decided");
-    expect(entries[0]?.resourceType).toBe("qc_inspection");
-    expect(entries[0]?.resourceId).toBe(created.id);
-    expect(entries[0]?.reason).toBe("cracked housing");
-    expect(entries[0]?.actorRole).toBe("quality");
+    expect(entries).toHaveLength(2);
+    const decidedEntry = entries.find((e) => e.action === "qc.decided");
+    expect(decidedEntry?.resourceType).toBe("qc_inspection");
+    expect(decidedEntry?.resourceId).toBe(created.id);
+    expect(decidedEntry?.reason).toBe("cracked housing");
+    expect(decidedEntry?.actorRole).toBe("quality");
+    expect(entries.find((e) => e.action === "qc.created")).toBeDefined();
     expect(await service.listAudit(T2)).toEqual([]);
   });
 });

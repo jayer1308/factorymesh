@@ -14,7 +14,12 @@ import {
 } from "@factorymesh/contracts";
 import type { EventEnvelope } from "@factorymesh/contracts";
 import type { Pool, PoolClient } from "pg";
-import { DEFAULT_PURCHASING_CLIENT, PURCHASING_CLIENT, type PurchasingClient } from "./purchasing-client";
+import {
+  DEFAULT_PURCHASING_CLIENT,
+  PURCHASING_CLIENT,
+  PurchasingClientError,
+  type PurchasingClient,
+} from "./purchasing-client";
 
 /** Injection token for the QC module's pg Pool (created from DATABASE_URL). */
 export const QC_PG_POOL = "QC_PG_POOL";
@@ -45,6 +50,19 @@ function notFound(): HttpException {
 
 function conflict(code: string, message: string): HttpException {
   return new HttpException({ code, message }, HttpStatus.CONFLICT);
+}
+
+function purchasingFailed(err: unknown): HttpException {
+  if (err instanceof PurchasingClientError) {
+    return new HttpException(
+      { code: err.code, message: err.message },
+      HttpStatus.BAD_GATEWAY,
+    );
+  }
+  return new HttpException(
+    { code: "PURCHASING_SYNC_FAILED", message: "purchasing notification failed" },
+    HttpStatus.BAD_GATEWAY,
+  );
 }
 
 function isUniqueViolation(err: unknown): boolean {
@@ -227,7 +245,7 @@ export class QcService {
     return detail;
   }
 
-  async create(tenantId: string, body: unknown, _actor: QcActor): Promise<Inspection> {
+  async create(tenantId: string, body: unknown, actor: QcActor): Promise<Inspection> {
     const parsed = CreateInspectionSchema.safeParse(body);
     if (!parsed.success) {
       throw validationFailed(parsed.error.issues[0]?.message ?? "invalid inspection");
@@ -244,7 +262,16 @@ export class QcService {
         );
         const row = result.rows[0];
         if (!row) throw notFound();
-        return row["id"] as string;
+        const id = row["id"] as string;
+        await this.insertAudit(client, {
+          tenantId,
+          actorUserId: actor.userId,
+          actorRole: actor.role,
+          action: "qc.created",
+          resourceId: id,
+          reason: null,
+        });
+        return id;
       });
     } catch (err: unknown) {
       if (isUniqueViolation(err)) {
@@ -284,7 +311,11 @@ export class QcService {
     const receiptId = inspection["receipt_id"] as string;
     // Notify Purchasing first (fail-closed): a rejected/unreachable call
     // leaves no local decision behind, so the inspector can retry.
-    await this.purchasing.notifyQc(tenantId, receiptId, input.decidedBy, input.lines);
+    try {
+      await this.purchasing.notifyQc(tenantId, receiptId, input.decidedBy, input.lines);
+    } catch (err: unknown) {
+      throw purchasingFailed(err);
+    }
     await this.withTransaction(async (client) => {
       const locked = await client.query<Row>(
         `SELECT id, tenant_id, receipt_id, inspector_id, status, decided_by, decided_at,
@@ -393,7 +424,11 @@ export class QcService {
       }
     }
     // Notify Purchasing first (fail-closed, same as decide).
-    await this.purchasing.notifyDisposition(tenantId, receiptId, input.decidedBy, input.lines);
+    try {
+      await this.purchasing.notifyDisposition(tenantId, receiptId, input.decidedBy, input.lines);
+    } catch (err: unknown) {
+      throw purchasingFailed(err);
+    }
     await this.withTransaction(async (client) => {
       const locked = await client.query<Row>(
         `SELECT id, tenant_id, receipt_id, inspector_id, status, decided_by, decided_at,
