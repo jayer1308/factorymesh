@@ -1005,7 +1005,7 @@ async function seedPurchasing(client, Client) {
   const state = await assertSalesTables(client, PURCHASING_COLUMNS);
   if (state === "absent") {
     console.log("  purchasing: tables not present (pre-M3 DB) — skipping purchasing slice");
-    return;
+    return "skipped";
   }
   // Supplier ids live in the ORDERS database (partners), item ids in
   // the INVENTORY database, warehouse ids in the PLATFORM database
@@ -1189,6 +1189,7 @@ async function seedPurchasing(client, Client) {
       });
     }
   }
+  return "seeded";
 }
 
 // Presence-based verification for the seeded purchasing slice (same
@@ -1431,6 +1432,7 @@ async function main() {
     console.error("Cannot load the 'pg' package. Run `pnpm install --frozen-lockfile` first.");
     process.exit(1);
   }
+  let purchasingSlice = "seeded";
   for (const db of DATABASES) {
     if (opts.only && !opts.only.includes(db.key)) continue;
     const client = new Client({ connectionString: db.url });
@@ -1445,6 +1447,7 @@ async function main() {
         console.log(
           `  purchasing: database unreachable (${db.url.replace(/:\/\/[^@]+@/, "://***@")}) — skipping purchasing slice (pre-M3 stack?)`,
         );
+        purchasingSlice = "skipped";
         continue;
       }
       console.error(
@@ -1454,7 +1457,10 @@ async function main() {
       process.exit(1);
     }
     try {
-      await seeders[db.key](client);
+      const seederResult = await seeders[db.key](client);
+      if (db.key === "purchasing" && seederResult === "skipped") {
+        purchasingSlice = "skipped";
+      }
       await verifyCounts(client, db.key);
       if (db.key === "orders") {
         await seedSalesOrders(client, Client);
@@ -1475,7 +1481,7 @@ async function main() {
     }
   }
   console.log(
-    "PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present, sales slice seeded, purchasing slice seeded)",
+    `PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present, sales slice seeded, purchasing slice ${purchasingSlice})`,
   );
 }
 
