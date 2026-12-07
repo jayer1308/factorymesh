@@ -1,12 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ApiClientError,
+  approvePr,
+  cancelPo,
+  createPo,
+  createPr,
+  createQcInspection,
+  decideQcInspection,
+  dispositionQcInspection,
   getAuthMe,
   getCsrfToken,
   getHealth,
   getServicesHealth,
   listItems,
   listOrgUnits,
+  listPos,
+  listQcAudit,
+  receivePo,
   selectTenant,
 } from "./index.js";
 
@@ -308,5 +318,124 @@ describe("sales client (M2)", () => {
       code: undefined,
     });
     await expect(listQuotes("", T1)).rejects.toBeInstanceOf(ApiClientError);
+  });
+});
+
+describe("api-client M3 purchasing + QC", () => {
+  const T1 = "10000000-0000-4000-8000-000000000001";
+  const SUPPLIER = "20000000-0000-4000-8000-000000000001";
+  const ITEM = "20000000-0000-4000-8000-000000000002";
+  const WAREHOUSE = "20000000-0000-4000-8000-000000000003";
+
+  function stubJson(body: unknown, status = 200) {
+    // A fresh Response per call: a Response body can only be read once,
+    // and these tests make several calls against the same stub.
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it("createPr posts supplier + lines to the tenant PR collection", async () => {
+    const fetchMock = stubJson({ id: "pr-1", status: "draft" }, 201);
+    await createPr(
+      "",
+      T1,
+      { supplierId: SUPPLIER, requestedBy: "u-1", lines: [{ itemId: ITEM, qty: 5, unitPrice: 100 }] },
+      "csrf-1",
+    );
+    const [url, init] = fetchMock.mock.calls[0] as [string, Record<string, unknown>];
+    expect(url).toBe(`/api/v1/tenants/${T1}/prs`);
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({
+      supplierId: SUPPLIER,
+      requestedBy: "u-1",
+      lines: [{ itemId: ITEM, qty: 5, unitPrice: 100 }],
+    });
+    expect(init.headers).toMatchObject({ "X-CSRF-Token": "csrf-1" });
+  });
+
+  it("approvePr / createPo hit the transition endpoints", async () => {
+    const fetchMock = stubJson({ id: "pr-1", status: "approved" });
+    await approvePr("", T1, "pr-1", "u-2", "csrf-1");
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/v1/tenants/${T1}/prs/pr-1/approve`,
+      expect.objectContaining({ method: "POST" }),
+    );
+    const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, Record<string, unknown>])[1].body));
+    expect(body).toEqual({ approvedBy: "u-2" });
+    await createPo("", T1, "pr-1", "csrf-1");
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      `/api/v1/tenants/${T1}/pos`,
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
+  it("receivePo posts receipt lines and cancelPo posts cancel lines", async () => {
+    const fetchMock = stubJson({ id: "rc-1", status: "pending_qc" }, 201);
+    await receivePo(
+      "",
+      T1,
+      "po-1",
+      { lines: [{ itemId: ITEM, qty: 3, warehouseId: WAREHOUSE }] },
+      "csrf-1",
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/v1/tenants/${T1}/pos/po-1/receive`,
+      expect.objectContaining({ method: "POST" }),
+    );
+    await cancelPo("", T1, "po-1", { lines: [{ itemId: ITEM, qty: 2 }] }, "csrf-1");
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      `/api/v1/tenants/${T1}/pos/po-1/cancel`,
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
+  it("QC inspection create/decide/disposition hit the manufacturing QC paths", async () => {
+    const fetchMock = stubJson({ id: "insp-1", status: "draft" }, 201);
+    await createQcInspection("", T1, { receiptId: "rc-1", inspectorId: "u-1" }, "csrf-1");
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/v1/tenants/${T1}/qc/inspections`,
+      expect.objectContaining({ method: "POST" }),
+    );
+    await decideQcInspection(
+      "",
+      T1,
+      "insp-1",
+      { lines: [{ receiptLineId: "rl-1", result: "fail", reason: "hong" }], decidedBy: "u-1" },
+      "csrf-1",
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      `/api/v1/tenants/${T1}/qc/inspections/insp-1/decide`,
+      expect.objectContaining({ method: "POST" }),
+    );
+    await dispositionQcInspection(
+      "",
+      T1,
+      "insp-1",
+      { lines: [{ receiptLineId: "rl-1", disposition: "return", reason: "tra lai" }], decidedBy: "u-1" },
+      "csrf-1",
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      `/api/v1/tenants/${T1}/qc/inspections/insp-1/disposition`,
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
+  it("listPos / listQcAudit are plain tenant-scoped GETs", async () => {
+    const fetchMock = stubJson([]);
+    await listPos("", T1);
+    await listQcAudit("", T1);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, `/api/v1/tenants/${T1}/pos`, expect.anything());
+    expect(fetchMock).toHaveBeenNthCalledWith(2, `/api/v1/tenants/${T1}/qc/audit`, expect.anything());
   });
 });

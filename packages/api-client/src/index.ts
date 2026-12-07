@@ -904,3 +904,373 @@ export async function getPayment(
 ): Promise<Payment> {
   return requestJson<Payment>(baseUrl, `/api/v1/tenants/${tenantId}/payments/${paymentId}`);
 }
+
+/* ------------------------------------------------------------------ */
+/* M3 purchasing + incoming QC (GOAL-004)                              */
+/*                                                                     */
+/* Shapes mirror packages/contracts/src/purchasing.ts (PR/PO/receipt) */
+/* and packages/contracts/src/manufacturing.ts (QC inspection)         */
+/* exactly — field names, statuses and per-line quantities are the     */
+/* ones the SPA relies on; if a service body differs, this client is   */
+/* the reconciliation point (same rule as the M2 section above).        */
+/* Routes follow the M1/M2 tenant-scoped convention:                   */
+/*   /api/v1/tenants/:tenantId/prs | pos | receipts (purchasing :3009) */
+/*   /api/v1/tenants/:tenantId/qc/... (manufacturing :3003)            */
+/* The BFF proxy (apps/web/bff/src/proxy/proxy.ts) routes those       */
+/* resources to the two services.                                      */
+/* ------------------------------------------------------------------ */
+
+export type PrStatus = "draft" | "approved" | "converted";
+
+/** One PR line (price/quantity as entered by purchasing). */
+export interface PrLineInput {
+  itemId: string;
+  qty: number;
+  unitPrice: number;
+}
+
+export interface PrLine extends PrLineInput {
+  id: string;
+  prId: string;
+  itemCode?: string;
+  lineTotal: number;
+}
+
+/** Purchase requisition, purchasing service. */
+export interface PurchaseRequisition {
+  id: string;
+  tenantId: string;
+  supplierId: string;
+  code: string;
+  status: PrStatus;
+  requestedBy: string;
+  approvedBy: string | null;
+  totalAmount: number;
+  createdAt: string;
+  updatedAt: string;
+  lines: PrLine[];
+}
+
+export interface PrInput {
+  supplierId: string;
+  requestedBy: string;
+  lines: PrLineInput[];
+}
+
+export type PoStatus = "open" | "partially_received" | "fully_received" | "cancelled";
+
+/** One PO line with the reconciled quantities (R-1/R-4/R-5). */
+export interface PoLine {
+  id: string;
+  poId: string;
+  prLineId: string | null;
+  itemId: string;
+  itemCode?: string;
+  qtyOrdered: number;
+  qtyReceived: number;
+  qtyQcPassed: number;
+  qtyQcFailed: number;
+  qtyCancelled: number;
+  unitPrice: number;
+  lineTotal: number;
+}
+
+/** Purchase order, purchasing service. */
+export interface PurchaseOrder {
+  id: string;
+  tenantId: string;
+  prId: string;
+  supplierId: string;
+  code: string;
+  status: PoStatus;
+  totalAmount: number;
+  createdAt: string;
+  updatedAt: string;
+  lines: PoLine[];
+}
+
+export interface ReceivePoLineInput {
+  itemId: string;
+  qty: number;
+  warehouseId: string;
+}
+
+export interface CancelPoLineInput {
+  itemId: string;
+  qty: number;
+}
+
+export type ReceiptStatus = "pending_qc" | "partially_inspected" | "inspected";
+export type ReceiptLineQcResult = "pending" | "pass" | "fail";
+export type QcDisposition = "return" | "scrap";
+
+/** One received line, in QC-hold until its QC outcome is decided. */
+export interface ReceiptLine {
+  id: string;
+  receiptId: string;
+  poLineId: string;
+  itemId: string;
+  warehouseId: string;
+  qtyReceived: number;
+  qtyQcPassed: number;
+  qtyQcFailed: number;
+  qtyDisposed: number;
+  qcResult: ReceiptLineQcResult;
+  disposition: QcDisposition | null;
+  decidedBy: string | null;
+  reason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Receipt, purchasing service. */
+export interface Receipt {
+  id: string;
+  tenantId: string;
+  poId: string;
+  code: string;
+  status: ReceiptStatus;
+  createdAt: string;
+  updatedAt: string;
+  lines: ReceiptLine[];
+}
+
+export type QcResult = "pass" | "fail";
+export type InspectionStatus = "draft" | "decided";
+
+/** One receipt line as stored on a QC inspection. */
+export interface InspectionLine {
+  id: string;
+  inspectionId: string;
+  receiptLineId: string;
+  result: QcResult | null;
+  reason: string | null;
+  disposition: QcDisposition | null;
+  dispositionReason: string | null;
+  dispositionDecidedBy: string | null;
+  dispositionDecidedAt: string | null;
+  decidedAt: string | null;
+  createdAt: string;
+}
+
+/** QC inspection, manufacturing service. */
+export interface QcInspection {
+  id: string;
+  tenantId: string;
+  receiptId: string;
+  inspectorId: string;
+  status: InspectionStatus;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  lines: InspectionLine[];
+}
+
+export interface QcDecideLineInput {
+  receiptLineId: string;
+  result: QcResult;
+  reason?: string;
+}
+
+export interface QcDispositionLineInput {
+  receiptLineId: string;
+  disposition: QcDisposition;
+  reason: string;
+}
+
+/** One QC audit entry (GET .../qc/audit, same shape as the platform audit log). */
+export interface QcAuditEntry {
+  id: string;
+  tenantId: string;
+  actorUserId: string;
+  actorRole: string;
+  action: string;
+  resourceType: string;
+  resourceId: string | null;
+  reason: string | null;
+  correlationId: string | null;
+  occurredAt: string;
+}
+
+/* Purchase requisitions ---------------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/prs */
+export async function listPrs(baseUrl: string, tenantId: string): Promise<PurchaseRequisition[]> {
+  return requestJson<PurchaseRequisition[]>(baseUrl, `/api/v1/tenants/${tenantId}/prs`);
+}
+
+/** GET /api/v1/tenants/:tenantId/prs/:prId */
+export async function getPr(
+  baseUrl: string,
+  tenantId: string,
+  prId: string,
+): Promise<PurchaseRequisition> {
+  return requestJson<PurchaseRequisition>(baseUrl, `/api/v1/tenants/${tenantId}/prs/${prId}`);
+}
+
+/** POST /api/v1/tenants/:tenantId/prs */
+export async function createPr(
+  baseUrl: string,
+  tenantId: string,
+  input: PrInput,
+  csrfToken: string,
+): Promise<PurchaseRequisition> {
+  return requestJson<PurchaseRequisition>(baseUrl, `/api/v1/tenants/${tenantId}/prs`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/** POST /api/v1/tenants/:tenantId/prs/:prId/approve */
+export async function approvePr(
+  baseUrl: string,
+  tenantId: string,
+  prId: string,
+  approvedBy: string,
+  csrfToken: string,
+): Promise<PurchaseRequisition> {
+  return requestJson<PurchaseRequisition>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/prs/${prId}/approve`,
+    { method: "POST", body: JSON.stringify({ approvedBy }), csrfToken },
+  );
+}
+
+/* Purchase orders ----------------------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/pos */
+export async function listPos(baseUrl: string, tenantId: string): Promise<PurchaseOrder[]> {
+  return requestJson<PurchaseOrder[]>(baseUrl, `/api/v1/tenants/${tenantId}/pos`);
+}
+
+/** GET /api/v1/tenants/:tenantId/pos/:poId */
+export async function getPo(
+  baseUrl: string,
+  tenantId: string,
+  poId: string,
+): Promise<PurchaseOrder> {
+  return requestJson<PurchaseOrder>(baseUrl, `/api/v1/tenants/${tenantId}/pos/${poId}`);
+}
+
+/** POST /api/v1/tenants/:tenantId/pos { prId } — an approved PR becomes a PO. */
+export async function createPo(
+  baseUrl: string,
+  tenantId: string,
+  prId: string,
+  csrfToken: string,
+): Promise<PurchaseOrder> {
+  return requestJson<PurchaseOrder>(baseUrl, `/api/v1/tenants/${tenantId}/pos`, {
+    method: "POST",
+    body: JSON.stringify({ prId }),
+    csrfToken,
+  });
+}
+
+/**
+ * POST /api/v1/tenants/:tenantId/pos/:poId/receive.
+ * Goods land in QC-hold (never usable stock) until they pass QC.
+ * A receipt above the ordered quantity is refused with 400 (R-4).
+ */
+export async function receivePo(
+  baseUrl: string,
+  tenantId: string,
+  poId: string,
+  input: { lines: ReceivePoLineInput[] },
+  csrfToken: string,
+): Promise<Receipt> {
+  return requestJson<Receipt>(baseUrl, `/api/v1/tenants/${tenantId}/pos/${poId}/receive`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/**
+ * POST /api/v1/tenants/:tenantId/pos/:poId/cancel.
+ * Cancels the unreceived quantity only; received history stays intact (R-5).
+ */
+export async function cancelPo(
+  baseUrl: string,
+  tenantId: string,
+  poId: string,
+  input: { lines: CancelPoLineInput[] },
+  csrfToken: string,
+): Promise<PurchaseOrder> {
+  return requestJson<PurchaseOrder>(baseUrl, `/api/v1/tenants/${tenantId}/pos/${poId}/cancel`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/* Incoming QC (manufacturing) ----------------------------------------- */
+
+/** POST /api/v1/tenants/:tenantId/qc/inspections { receiptId, inspectorId } */
+export async function createQcInspection(
+  baseUrl: string,
+  tenantId: string,
+  input: { receiptId: string; inspectorId: string },
+  csrfToken: string,
+): Promise<QcInspection> {
+  return requestJson<QcInspection>(baseUrl, `/api/v1/tenants/${tenantId}/qc/inspections`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/** GET /api/v1/tenants/:tenantId/qc/inspections/:inspectionId */
+export async function getQcInspection(
+  baseUrl: string,
+  tenantId: string,
+  inspectionId: string,
+): Promise<QcInspection> {
+  return requestJson<QcInspection>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/qc/inspections/${inspectionId}`,
+  );
+}
+
+/**
+ * POST /api/v1/tenants/:tenantId/qc/inspections/:inspectionId/decide.
+ * Pass moves the line's hold to usable stock; fail keeps it in hold
+ * until a disposition (return/scrap) is recorded.
+ */
+export async function decideQcInspection(
+  baseUrl: string,
+  tenantId: string,
+  inspectionId: string,
+  input: { lines: QcDecideLineInput[]; decidedBy: string },
+  csrfToken: string,
+): Promise<QcInspection> {
+  return requestJson<QcInspection>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/qc/inspections/${inspectionId}/decide`,
+    { method: "POST", body: JSON.stringify(input), csrfToken },
+  );
+}
+
+/**
+ * POST /api/v1/tenants/:tenantId/qc/inspections/:inspectionId/disposition.
+ * Failed lines only: return to supplier, or scrap — with a reason (R-3).
+ */
+export async function dispositionQcInspection(
+  baseUrl: string,
+  tenantId: string,
+  inspectionId: string,
+  input: { lines: QcDispositionLineInput[]; decidedBy: string },
+  csrfToken: string,
+): Promise<QcInspection> {
+  return requestJson<QcInspection>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/qc/inspections/${inspectionId}/disposition`,
+    { method: "POST", body: JSON.stringify(input), csrfToken },
+  );
+}
+
+/** GET /api/v1/tenants/:tenantId/qc/audit — QC decisions, newest first. */
+export async function listQcAudit(baseUrl: string, tenantId: string): Promise<QcAuditEntry[]> {
+  return requestJson<QcAuditEntry[]>(baseUrl, `/api/v1/tenants/${tenantId}/qc/audit`);
+}

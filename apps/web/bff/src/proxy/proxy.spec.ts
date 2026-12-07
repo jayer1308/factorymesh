@@ -91,6 +91,20 @@ describe("resolveProxyTarget", () => {
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/payments/p1`)).toBe("finance");
   });
 
+  it("routes M3 purchasing resources to purchasing, QC to manufacturing", () => {
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/prs`)).toBe("purchasing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/prs/pr1/approve`)).toBe("purchasing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/pos`)).toBe("purchasing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/pos/po1/receive`)).toBe("purchasing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/pos/po1/cancel`)).toBe("purchasing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/receipts`)).toBe("purchasing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/qc/inspections`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/qc/inspections/i1/decide`)).toBe(
+      "manufacturing",
+    );
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/qc/audit`)).toBe("manufacturing");
+  });
+
   it("routes all other tenant paths and non-tenant paths to platform", () => {
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/org-units`)).toBe("platform");
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/members/me`)).toBe("platform");

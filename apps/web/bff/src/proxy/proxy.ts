@@ -11,6 +11,9 @@ import type { BffSession } from "../auth/session.js";
  * /payments -> finance :3004; everything else under /tenants/*
  * (and non-tenant /api/v1 paths) -> platform :3008.
  *
+ * M3 adds: /prs, /pos, /receipts -> purchasing :3009;
+ * /qc/* (inspections, audit) -> manufacturing :3003.
+ *
  * Enforcement, before any forward:
  *  - a logged-in session with an access token (401 otherwise);
  *  - the tenant in the path must equal the session's selected tenant
@@ -22,7 +25,13 @@ import type { BffSession } from "../auth/session.js";
  * through unchanged: status, content-type and body are all forwarded.
  */
 
-export type ProxyServiceName = "platform" | "orders" | "inventory" | "manufacturing" | "finance";
+export type ProxyServiceName =
+  | "platform"
+  | "orders"
+  | "inventory"
+  | "manufacturing"
+  | "finance"
+  | "purchasing";
 
 export const SERVICE_BASE_URLS: Record<ProxyServiceName, string> = {
   platform: "http://localhost:3008",
@@ -30,6 +39,7 @@ export const SERVICE_BASE_URLS: Record<ProxyServiceName, string> = {
   inventory: "http://localhost:3002",
   manufacturing: "http://localhost:3003",
   finance: "http://localhost:3004",
+  purchasing: "http://localhost:3009",
 };
 
 export const SERVICE_ENV_VARS: Record<ProxyServiceName, string> = {
@@ -38,6 +48,7 @@ export const SERVICE_ENV_VARS: Record<ProxyServiceName, string> = {
   inventory: "INVENTORY_URL",
   manufacturing: "MANUFACTURING_URL",
   finance: "FINANCE_URL",
+  purchasing: "PURCHASING_URL",
 };
 
 export function serviceBaseUrl(service: ProxyServiceName): string {
@@ -68,11 +79,14 @@ export function resolveProxyTarget(pathname: string): ProxyServiceName | null {
   ) {
     return "inventory";
   }
-  if (resource === "boms") {
+  if (resource === "boms" || resource === "qc") {
     return "manufacturing";
   }
   if (resource === "payments") {
     return "finance";
+  }
+  if (resource === "prs" || resource === "pos" || resource === "receipts") {
+    return "purchasing";
   }
   return "platform";
 }
