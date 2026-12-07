@@ -4,6 +4,8 @@ import { createClient } from "redis";
 import type { RedisClient } from "../session-store.js";
 import { RedisConnection, createNodeRedisClient } from "bullmq";
 import {
+  BFF_EVENTS_QUEUE,
+  BFF_EVENT_TYPES,
   EventEnvelopeSchema,
   FORWARD_DELAY_MS,
   KNOWN_EVENT_TYPES,
@@ -11,13 +13,23 @@ import {
 } from "@factorymesh/contracts";
 
 /**
- * BullMQ consumer for the `factorymesh-events` queue.
+ * BullMQ consumer for the BFF's own queue (`factorymesh-bff-events`).
  *
  * The platform relay publishes one BullMQ job per event; the JOB NAME
  * is the event type (e.g. `platform.member.revoked`) and the job data
  * is the contracts EventEnvelope. On `platform.member.revoked` the
  * consumer destroys every session of that user (via the Redis
  * `user-sessions:<userId>` index) so the revocation bites immediately.
+ *
+ * The BFF listens on its OWN queue, not the shared `factorymesh-events`
+ * queue: it handles just two rare event types, so its worker is idle
+ * ~always, and on the shared queue an idle worker wins the race for
+ * every re-queued (forwarded) job — it grabs the job, forwards it, and
+ * grabs it again, starving the handling worker (observed 07/12: an
+ * `orders.order.confirmed` event bounced 50 times, the BFF forwarded
+ * 38 of them, hit the hop cap and was lost, stalling the order saga).
+ * A foreign event that ever lands here is forwarded to the SHARED
+ * queue, where its handler lives.
  *
  * Safety rules (CHK-4):
  *  - dedup via Redis SET `processed-events` (eventId, 24h TTL);
@@ -32,11 +44,14 @@ import {
  *    handler. Truly unknown types still go to the failed set.
  */
 
-export const EVENTS_QUEUE = "factorymesh-events";
+/** Queue this consumer listens on: only the BFF's own events. */
+export const EVENTS_QUEUE = BFF_EVENTS_QUEUE;
+/** Shared queue a foreign event is forwarded to (its handler lives there). */
+export const SHARED_EVENTS_QUEUE = "factorymesh-events";
 export const PROCESSED_EVENTS_KEY = "processed-events";
 export const PROCESSED_EVENTS_TTL_SECONDS = 24 * 60 * 60;
 
-export const SUPPORTED_EVENT_TYPES = ["platform.member.revoked", "platform.member.role_changed"];
+export const SUPPORTED_EVENT_TYPES = BFF_EVENT_TYPES;
 export const SUPPORTED_EVENT_VERSIONS = [1];
 
 export interface ConsumerRedis {
@@ -129,7 +144,7 @@ export async function processFactoryMeshEvent(
     throw new Error("Event payload type does not match job name");
   }
   if (
-    !SUPPORTED_EVENT_TYPES.includes(jobName) &&
+    !(SUPPORTED_EVENT_TYPES as readonly string[]).includes(jobName) &&
     !(KNOWN_EVENT_TYPES as readonly string[]).includes(jobName)
   ) {
     logger.error(`[events] unknown event type ${jobName} for ${envelope.eventId}`);
@@ -138,7 +153,7 @@ export async function processFactoryMeshEvent(
 
   // A known event for another service: forward it, do not fail it and
   // do not mark it processed (the handling worker marks it).
-  if (!SUPPORTED_EVENT_TYPES.includes(jobName)) {
+  if (!(SUPPORTED_EVENT_TYPES as readonly string[]).includes(jobName)) {
     if (forwardHops >= MAX_FORWARD_HOPS) {
       logger.error(
         `[events] ${envelope.eventId} (${jobName}) forwarded ${forwardHops} times, giving up`,
@@ -218,7 +233,10 @@ export async function startEventsConsumer(options: StartConsumerOptions): Promis
     };
     clientFactoryInstalled = true;
   }
-  const queue = new Queue(EVENTS_QUEUE, { connection: createNodeRedisClient(client) });
+  // Foreign events are forwarded to the SHARED queue (their handler
+  // lives there) — never back onto this queue, or they would loop
+  // here forever with no handler to claim them.
+  const sharedQueue = new Queue(SHARED_EVENTS_QUEUE, { connection: createNodeRedisClient(client) });
   const worker = new Worker(
     EVENTS_QUEUE,
     async (job) => {
@@ -230,7 +248,7 @@ export async function startEventsConsumer(options: StartConsumerOptions): Promis
             typeof jobData === "object" && jobData !== null
               ? { ...(jobData as Record<string, unknown>), _forwardHops: hops }
               : jobData;
-          await queue.add(jobName, data, { jobId: randomUUID(), delay: FORWARD_DELAY_MS });
+          await sharedQueue.add(jobName, data, { jobId: randomUUID(), delay: FORWARD_DELAY_MS });
         },
         logger,
       });

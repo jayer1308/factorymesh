@@ -1,7 +1,9 @@
 import { describe, expect, it, vi, type Mock } from "vitest";
 import {
+  EVENTS_QUEUE,
   PROCESSED_EVENTS_KEY,
   PROCESSED_EVENTS_TTL_SECONDS,
+  SHARED_EVENTS_QUEUE,
   processFactoryMeshEvent,
   type ConsumerRedis,
   type EventProcessorDeps,
@@ -48,6 +50,15 @@ function envelope(overrides: Record<string, unknown> = {}): Record<string, unkno
 }
 
 describe("processFactoryMeshEvent", () => {
+  it("listens on the dedicated BFF queue and forwards to the shared queue", () => {
+    // The BFF must not compete on the shared queue (see BFF_EVENTS_QUEUE
+    // in contracts): an idle worker there wins the race for every
+    // forwarded job and starves the handling worker (observed 07/12:
+    // a saga event bounced 50 times and was lost).
+    expect(EVENTS_QUEUE).toBe("factorymesh-bff-events");
+    expect(SHARED_EVENTS_QUEUE).toBe("factorymesh-events");
+  });
+
   it("revokes the user and marks the event processed (24h TTL)", async () => {
     const redis = fakeRedis();
     const revokeUserSessions = vi.fn().mockResolvedValue(["sess-a"]);

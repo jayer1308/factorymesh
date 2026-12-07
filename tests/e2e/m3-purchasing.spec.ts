@@ -137,9 +137,14 @@ test("owner creates + approves a PR, creates a PO, receives and QC-passes it in 
   // Open the PO detail and receive 2 of 5 into KHO-01.
   await page.locator(`[data-testid="po-link-${poId}"]`).click();
   await expect(page.getByRole("heading", { name: new RegExp(`${poCode} —`) })).toBeVisible();
-  await page
-    .locator('[data-testid="receive-line"]')
-    .selectOption({ label: /Bo dieu khien tuoi thong minh FM-01 \(FM-01\) — còn nhận 5/ });
+  // selectOption takes a string label, not a RegExp — resolve the
+  // option's value first (same pattern as the po-pr select above).
+  const receiveLineValue = await page
+    .locator('[data-testid="receive-line"] option', {
+      hasText: /Bo dieu khien tuoi thong minh FM-01 \(FM-01\) — còn nhận 5/,
+    })
+    .evaluate((el) => (el as HTMLOptionElement).value);
+  await page.locator('[data-testid="receive-line"]').selectOption(receiveLineValue);
   await page.locator('[data-testid="receive-qty"]').fill("2");
   await page
     .locator('[data-testid="receive-warehouse"]')

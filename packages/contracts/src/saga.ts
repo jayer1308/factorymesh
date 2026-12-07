@@ -46,7 +46,8 @@ export const DEFAULT_SAGA_STEP_TIMEOUT_MS = 30000;
  * SUPPORTED_EVENT_TYPES): orders.order.confirmed -> inventory,
  * inventory.reservation.* -> orders (stock.shipped is a no-op there),
  * finance.payment.requested -> finance, finance.payment.* -> orders,
- * orders.saga.compensate -> inventory, platform.* -> BFF.
+ * orders.saga.compensate -> inventory, platform.* -> BFF (via the BFF
+ * queue, not the shared queue — see BFF_EVENTS_QUEUE below).
  */
 export const KNOWN_EVENT_TYPES = [
   "orders.order.confirmed",
@@ -62,6 +63,28 @@ export const KNOWN_EVENT_TYPES = [
   "platform.member.role_changed",
 ] as const;
 
+/**
+ * Queue carrying only the BFF's own events (`platform.member.*`).
+ *
+ * The BFF handles just two rare event types, so its worker is idle
+ * ~always. On the shared `factorymesh-events` queue an idle worker
+ * wins the race for every re-queued (forwarded) job: it grabs the job,
+ * forwards it, and grabs it again, starving the handling worker.
+ * Observed live 07/12 (CI run 47775801990): an `orders.order.confirmed`
+ * event bounced 50 times — the BFF forwarded 38 of them — hit
+ * MAX_FORWARD_HOPS and was LOST, stalling the order saga at the
+ * reserve step (the order stayed "confirmed" past the 120s test poll).
+ * Giving the BFF its own queue removes the idle worker from the shared
+ * queue entirely, so forwarded saga events circulate only among the
+ * services that handle them. The platform relay routes these types
+ * here; the BFF listens here and forwards any foreign event it ever
+ * sees to the shared queue.
+ */
+export const BFF_EVENTS_QUEUE = "factorymesh-bff-events";
+
+/** Event types delivered to the BFF (subset of KNOWN_EVENT_TYPES). */
+export const BFF_EVENT_TYPES = ["platform.member.revoked", "platform.member.role_changed"] as const;
+
 /** Give up forwarding after this many hops (no handling worker found). */
 export const MAX_FORWARD_HOPS = 50;
 
@@ -75,6 +98,14 @@ export const MAX_FORWARD_HOPS = 50;
  * had already failed the saga). At 200ms even a 50-hop worst case costs
  * ~10s, well inside the timeout, and the delay is still long enough to
  * avoid a hot loop (BullMQ's own processing overhead dominates).
+ *
+ * NOTE: that ~10s bound assumes each hop costs only the delay. Under
+ * load on a 2-core runner a hop also costs worker pickup + processing,
+ * so a 50-hop bounce can take ~14s wall-clock — and, worse, the event
+ * is LOST at the hop cap (observed 07/12, see BFF_EVENTS_QUEUE). The
+ * delay alone does not bound delivery; the BFF queue separation is
+ * what keeps the hop count low by removing the idle worker from the
+ * shared queue.
  */
 export const FORWARD_DELAY_MS = 200;
 
