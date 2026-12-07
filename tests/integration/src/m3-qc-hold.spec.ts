@@ -111,9 +111,7 @@ describe("m3-qc-hold", () => {
         { itemId: fm02Id, qty: 3, unitPrice: 900000 },
       ]);
       const poId = poIdOf(po);
-      await receivePo(T1, ownerAuth, poId, [
-        { itemId: fm02Id, qty: 3, warehouseId: kho01Id },
-      ]);
+      await receivePo(T1, ownerAuth, poId, [{ itemId: fm02Id, qty: 3, warehouseId: kho01Id }]);
       await pollStockLevel(
         T1,
         fm02Id,

@@ -30,7 +30,15 @@
 //   Every decide/disposition writes qc_audit_log rows (action
 //   "qc.decided" / "qc.dispositioned", resourceType "qc_inspection",
 //   resourceId = inspection id, reason = the given reason), retrievable
-//   via GET /api/v1/tenants/:id/qc/audit.
+//   via GET /api/v1/tenants/:id/qc/audit. AUDIT BOUNDARY (coordinator,
+//   2026-12-07; ADR-002): the platform service has no POST audit
+//   endpoint and cross-service DB writes are forbidden, so the QC
+//   audit does NOT land in the platform audit store — it lives in
+//   Manufacturing only (qc_audit_log + outbox events, the latter
+//   written but not published in M3: Manufacturing has no outbox
+//   relay yet, so no suite asserts on event delivery from
+//   Manufacturing). The inspection detail (GET /qc/inspections/:id)
+//   carries the same decisions per line.
 //   (packages/contracts/src/manufacturing.ts;
 //    services/manufacturing/src/qc/qc.controller.ts + qc.service.ts)
 // - Inventory :3002 stock rows carry qcHold: onHand counts USABLE units
@@ -64,13 +72,7 @@ import {
   request,
   T1,
 } from "./helpers.js";
-import {
-  expectOkStatus,
-  getItemId,
-  getPartnerId,
-  getWarehouseId,
-  type Auth,
-} from "./m2-flow.js";
+import { expectOkStatus, getItemId, getPartnerId, getWarehouseId, type Auth } from "./m2-flow.js";
 
 export type { Auth } from "./m2-flow.js";
 
@@ -446,18 +448,15 @@ export async function tryReserve(
   warehouseId: string,
   qty: number,
 ): Promise<request.Response> {
-  return request(INVENTORY_URL)
-    .post(`/api/v1/tenants/${tenantId}/reservations`)
-    .set(auth)
-    .send({
-      orderId: randomUUID(),
-      lineId: randomUUID(),
-      itemId,
-      warehouseId,
-      qty,
-      expiresInSec: 10,
-      correlationId: randomUUID(),
-    });
+  return request(INVENTORY_URL).post(`/api/v1/tenants/${tenantId}/reservations`).set(auth).send({
+    orderId: randomUUID(),
+    lineId: randomUUID(),
+    itemId,
+    warehouseId,
+    qty,
+    expiresInSec: 10,
+    correlationId: randomUUID(),
+  });
 }
 
 /** T1 ids + the seeded FM-01/FM-02 items, KHO-01 warehouse and NCC-01 supplier. */

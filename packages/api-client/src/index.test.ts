@@ -346,7 +346,11 @@ describe("api-client M3 purchasing + QC", () => {
     await createPr(
       "",
       T1,
-      { supplierId: SUPPLIER, requestedBy: "u-1", lines: [{ itemId: ITEM, qty: 5, unitPrice: 100 }] },
+      {
+        supplierId: SUPPLIER,
+        requestedBy: "u-1",
+        lines: [{ itemId: ITEM, qty: 5, unitPrice: 100 }],
+      },
       "csrf-1",
     );
     const [url, init] = fetchMock.mock.calls[0] as [string, Record<string, unknown>];
@@ -367,7 +371,9 @@ describe("api-client M3 purchasing + QC", () => {
       `/api/v1/tenants/${T1}/prs/pr-1/approve`,
       expect.objectContaining({ method: "POST" }),
     );
-    const body = JSON.parse(String((fetchMock.mock.calls[0] as [string, Record<string, unknown>])[1].body));
+    const body = JSON.parse(
+      String((fetchMock.mock.calls[0] as [string, Record<string, unknown>])[1].body),
+    );
     expect(body).toEqual({ approvedBy: "u-2" });
     await createPo("", T1, "pr-1", "csrf-1");
     expect(fetchMock).toHaveBeenNthCalledWith(
@@ -421,7 +427,10 @@ describe("api-client M3 purchasing + QC", () => {
       "",
       T1,
       "insp-1",
-      { lines: [{ receiptLineId: "rl-1", disposition: "return", reason: "tra lai" }], decidedBy: "u-1" },
+      {
+        lines: [{ receiptLineId: "rl-1", disposition: "return", reason: "tra lai" }],
+        decidedBy: "u-1",
+      },
       "csrf-1",
     );
     expect(fetchMock).toHaveBeenNthCalledWith(
@@ -436,6 +445,10 @@ describe("api-client M3 purchasing + QC", () => {
     await listPos("", T1);
     await listQcAudit("", T1);
     expect(fetchMock).toHaveBeenNthCalledWith(1, `/api/v1/tenants/${T1}/pos`, expect.anything());
-    expect(fetchMock).toHaveBeenNthCalledWith(2, `/api/v1/tenants/${T1}/qc/audit`, expect.anything());
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      `/api/v1/tenants/${T1}/qc/audit`,
+      expect.anything(),
+    );
   });
 });

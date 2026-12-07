@@ -4,7 +4,7 @@
 // main() behind an invoked-as-script check.)
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { deterministicUuid, plan, salesPlan } from "./seed-demo.mjs";
+import { deterministicUuid, plan, purchasingPlan, salesPlan } from "./seed-demo.mjs";
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -116,5 +116,67 @@ describe("salesPlan (M2 slice)", () => {
     assert.equal(dh002.lines[0].ordered, 20);
     assert.equal(dh002.lines[0].reserved, 12);
     assert.equal(dh002.lines[0].shipped, 8);
+  });
+});
+
+describe("purchasingPlan (M3 slice)", () => {
+  it("plans 3 PRs (2 T1, 1 T2), 1 T1 PO and 1 T1 receipt", () => {
+    const purchasing = purchasingPlan();
+    assert.equal(purchasing.prs.length, 3);
+    assert.equal(purchasing.pos.length, 1);
+    assert.equal(purchasing.receipts.length, 1);
+    const t1 = "10000000-0000-4000-8000-000000000001";
+    assert.deepEqual(
+      purchasing.prs.filter((p) => p.tenantId === t1).map((p) => p.code),
+      ["PR-001", "PR-002"],
+    );
+    assert.deepEqual(
+      purchasing.prs.map((p) => p.status),
+      ["approved", "draft", "draft"],
+    );
+    assert.deepEqual(
+      purchasing.pos.map((p) => p.code),
+      ["PO-001"],
+    );
+    assert.deepEqual(
+      purchasing.receipts.map((r) => r.code),
+      ["RC-001"],
+    );
+  });
+
+  it("PR-001 totals 50 x 1,400,000 and PO-001 is partially received 20/50 QC-passed", () => {
+    const purchasing = purchasingPlan();
+    const pr001 = purchasing.prs.find((p) => p.code === "PR-001");
+    assert.equal(pr001.totalAmount, 50 * 1400000);
+    assert.equal(pr001.supplierCode, "NCC-01");
+    const po001 = purchasing.pos.find((p) => p.code === "PO-001");
+    assert.equal(po001.prCode, "PR-001");
+    assert.equal(po001.status, "partially_received");
+    assert.equal(po001.totalAmount, 50 * 1400000);
+    const line = po001.lines[0];
+    assert.equal(line.itemCode, "FM-01");
+    assert.equal(line.ordered, 50);
+    assert.equal(line.received, 20);
+    assert.equal(line.qcPassed, 20);
+    assert.equal(line.qcFailed, 0);
+    assert.equal(line.cancelled, 0);
+    const rc001 = purchasing.receipts.find((r) => r.code === "RC-001");
+    assert.equal(rc001.poCode, "PO-001");
+    assert.equal(rc001.status, "inspected");
+    assert.equal(rc001.lines[0].received, 20);
+    assert.equal(rc001.lines[0].qcPassed, 20);
+    assert.equal(rc001.lines[0].qcResult, "pass");
+  });
+
+  it("totals are qty * unit price per PR/PO", () => {
+    const purchasing = purchasingPlan();
+    for (const pr of purchasing.prs) {
+      const expected = pr.lines.reduce((s, l) => s + l.qty * l.unitPrice, 0);
+      assert.equal(pr.totalAmount, expected);
+    }
+    for (const po of purchasing.pos) {
+      const expected = po.lines.reduce((s, l) => s + l.ordered * l.unitPrice, 0);
+      assert.equal(po.totalAmount, expected);
+    }
   });
 });

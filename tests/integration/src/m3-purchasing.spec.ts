@@ -185,12 +185,9 @@ describe("m3-purchasing", () => {
       const inspection = await createQcInspection(T1, ownerAuth, receiptIdOf(receipt));
       expect(inspectionStatus(inspection)).toBe("draft");
       const inspectionId = inspectionIdOf(inspection);
-      const decided = await decideQcInspection(
-        T1,
-        ownerAuth,
-        inspectionId,
-        [{ receiptLineId: receiptLineIdOf(receiptLines(receipt)[0]), result: "pass" }],
-      );
+      const decided = await decideQcInspection(T1, ownerAuth, inspectionId, [
+        { receiptLineId: receiptLineIdOf(receiptLines(receipt)[0]), result: "pass" },
+      ]);
       expect(inspectionStatus(decided)).toBe("decided");
 
       // The passed 6 leave QC-hold and become usable stock.
@@ -252,9 +249,7 @@ describe("m3-purchasing", () => {
   );
 
   it("T2 cannot list T1 purchase orders", async () => {
-    const res = await request(PURCHASING_URL)
-      .get(`/api/v1/tenants/${T2}/pos`)
-      .set(ownerT2Auth);
+    const res = await request(PURCHASING_URL).get(`/api/v1/tenants/${T2}/pos`).set(ownerT2Auth);
     expectStatus(res, 200);
     const t2Codes = asList(res.body).map((p) => String(p.code));
     expect(t2Codes).not.toContain("PO-001");

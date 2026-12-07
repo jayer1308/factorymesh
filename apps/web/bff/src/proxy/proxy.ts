@@ -26,12 +26,7 @@ import type { BffSession } from "../auth/session.js";
  */
 
 export type ProxyServiceName =
-  | "platform"
-  | "orders"
-  | "inventory"
-  | "manufacturing"
-  | "finance"
-  | "purchasing";
+  "platform" | "orders" | "inventory" | "manufacturing" | "finance" | "purchasing";
 
 export const SERVICE_BASE_URLS: Record<ProxyServiceName, string> = {
   platform: "http://localhost:3008",

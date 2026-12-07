@@ -73,9 +73,7 @@ describe("m3-cancel", () => {
       );
 
       // Cancel the 6 unreceived units.
-      const cancelled = await cancelPo(T1, ownerAuth, poId, [
-        { itemId: fm01Id, qty: 6 },
-      ]);
+      const cancelled = await cancelPo(T1, ownerAuth, poId, [{ itemId: fm01Id, qty: 6 }]);
       expect(poLineQty(poLines(cancelled)[0], "cancelled")).toBe(6);
 
       // Received history is intact: received 4, QC-passed 4, ordered 10.

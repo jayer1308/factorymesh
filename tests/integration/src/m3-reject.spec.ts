@@ -7,6 +7,17 @@
 // stock. One QC decision applies to the whole received quantity of a
 // receipt line (contract), so the return/scrap split uses two lines.
 //
+// AUDIT BOUNDARY (coordinator, 2026-12-07; ADR-002): the platform
+// service has NO POST audit endpoint and cross-service DB writes are
+// forbidden, so the QC decision/disposition audit does NOT land in the
+// platform audit store. It is durably audited inside Manufacturing:
+// one qc_audit_log row per line (who/what/why) + outbox events,
+// retrievable via GET /qc/audit and the inspection detail — and this
+// suite asserts the evidence THERE, nowhere else. Manufacturing has
+// no outbox relay yet, so its outbox rows are written but not
+// published: this suite does NOT assert on event delivery from
+// Manufacturing in M3.
+//
 // DOCKER-GATED: needs the live compose stack (see the check-m3-*.sh
 // scripts). It was NOT run on the home VM (no Docker there) — written
 // against the landed contracts (manufacturing.qc AuditEntry shape,
@@ -174,8 +185,10 @@ describe("m3-reject", () => {
       expect(poLineQty(byItem.get(fm02Id)!, "qcFailed")).toBe(4);
       expect(poLineQty(byItem.get(fm01Id)!, "qcPassed")).toBe(0);
 
-      // Audit: one qc.dispositioned entry per line, naming who decided,
-      // what was decided and why (resourceId = the inspection).
+      // Audit (Manufacturing GET /qc/audit — NOT the platform audit
+      // store, per the ADR-002 boundary above): one qc.dispositioned
+      // entry per line, naming who decided, what was decided and why
+      // (resourceId = the inspection).
       const audit = await listQcAudit(T1, ownerAuth);
       const dispositions = audit.filter(
         (e) => e.action === "qc.dispositioned" && e.resourceId === inspectionId,

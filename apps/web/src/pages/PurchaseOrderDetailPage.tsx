@@ -163,8 +163,7 @@ function PoDetail({
   });
   const receiveMutation = useMutation({
     networkMode: "always",
-    mutationFn: (values: ReceiveForm) =>
-      receivePo("", tenantId, poId, { lines: [values] }, csrf!),
+    mutationFn: (values: ReceiveForm) => receivePo("", tenantId, poId, { lines: [values] }, csrf!),
     onSuccess: (created) => {
       // The receipt returned here is the QC work item: its lines go
       // into QC-hold until an inspection decides them (see QcSection).
@@ -183,8 +182,7 @@ function PoDetail({
   });
   const cancelMutation = useMutation({
     networkMode: "always",
-    mutationFn: (values: CancelForm) =>
-      cancelPo("", tenantId, poId, { lines: [values] }, csrf!),
+    mutationFn: (values: CancelForm) => cancelPo("", tenantId, poId, { lines: [values] }, csrf!),
     onSuccess: () => {
       cancelForm.reset({ itemId: "", qty: 1 });
       refreshPo();
@@ -241,8 +239,8 @@ function PoDetail({
         <section className="mt-8">
           <h2 className="text-lg font-medium text-slate-900">Nhận hàng</h2>
           <p className="mt-1 text-sm text-slate-600">
-            Hàng nhận vào sẽ nằm trong kho chờ kiểm tra (QC-hold), chưa dùng được cho sản
-            xuất/xuất kho cho đến khi qua kiểm tra. Nhận vượt số lượng đặt sẽ bị từ chối (400).
+            Hàng nhận vào sẽ nằm trong kho chờ kiểm tra (QC-hold), chưa dùng được cho sản xuất/xuất
+            kho cho đến khi qua kiểm tra. Nhận vượt số lượng đặt sẽ bị từ chối (400).
           </p>
           <form
             className="mt-4 space-y-3 rounded-md border border-slate-200 bg-white p-4"
@@ -314,8 +312,8 @@ function PoDetail({
           >
             <h3 className="font-medium text-slate-900">Hủy phần chưa nhận</h3>
             <p className="text-sm text-slate-600">
-              Chỉ hủy được phần chưa nhận; hàng đã nhận, đã kiểm tra và đã nhập kho vẫn giữ
-              nguyên lịch sử.
+              Chỉ hủy được phần chưa nhận; hàng đã nhận, đã kiểm tra và đã nhập kho vẫn giữ nguyên
+              lịch sử.
             </p>
             <div className="flex flex-wrap items-end gap-2">
               <label className="block text-sm">
@@ -567,11 +565,7 @@ function QcSection({
               </label>
             </div>
           ))}
-          <Button
-            type="submit"
-            size="sm"
-            disabled={(online && !csrf) || decideMutation.isPending}
-          >
+          <Button type="submit" size="sm" disabled={(online && !csrf) || decideMutation.isPending}>
             Ghi quyết định QC
           </Button>
           {decideMutation.isError && (
@@ -591,15 +585,13 @@ function QcSection({
         >
           <h3 className="font-medium text-slate-900">Xử lý hàng hỏng</h3>
           <p className="text-sm text-slate-600">
-            Hàng hỏng phải được trả lại nhà cung cấp hoặc hủy, kèm lý do — quyết định được ghi
-            vào nhật ký kiểm tra.
+            Hàng hỏng phải được trả lại nhà cung cấp hoặc hủy, kèm lý do — quyết định được ghi vào
+            nhật ký kiểm tra.
           </p>
           {undispositioned.map((line) => (
             <div key={line.id} className="flex flex-wrap items-end gap-2">
               <span className="text-sm font-medium">
-                {itemName(
-                  receipt.lines.find((rl) => rl.id === line.receiptLineId)?.itemId ?? "",
-                )}
+                {itemName(receipt.lines.find((rl) => rl.id === line.receiptLineId)?.itemId ?? "")}
               </span>
               <label className="block text-sm">
                 <span className="text-slate-700">Xử lý</span>

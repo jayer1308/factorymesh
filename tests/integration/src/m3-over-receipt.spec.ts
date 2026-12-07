@@ -83,9 +83,7 @@ describe("m3-over-receipt", () => {
         { itemId: fm01Id, qty: 10, unitPrice: 1400000 },
       ]);
       const poId = poIdOf(po);
-      await receivePo(T1, ownerAuth, poId, [
-        { itemId: fm01Id, qty: 6, warehouseId: kho01Id },
-      ]);
+      await receivePo(T1, ownerAuth, poId, [{ itemId: fm01Id, qty: 6, warehouseId: kho01Id }]);
       // 6 already received; 5 more would make 11 > 10.
       const over = await receivePoRaw(T1, ownerAuth, poId, [
         { itemId: fm01Id, qty: 5, warehouseId: kho01Id },
@@ -94,9 +92,7 @@ describe("m3-over-receipt", () => {
       const poAfter = await getPo(T1, ownerAuth, poId);
       expect(poLineQty(poLines(poAfter)[0], "received")).toBe(6);
       // The remaining 4 can still be received.
-      await receivePo(T1, ownerAuth, poId, [
-        { itemId: fm01Id, qty: 4, warehouseId: kho01Id },
-      ]);
+      await receivePo(T1, ownerAuth, poId, [{ itemId: fm01Id, qty: 4, warehouseId: kho01Id }]);
       const poFull = await getPo(T1, ownerAuth, poId);
       expect(poLineQty(poLines(poFull)[0], "received")).toBe(10);
     },

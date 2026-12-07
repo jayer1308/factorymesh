@@ -194,7 +194,11 @@ function PrSection({
           </thead>
           <tbody>
             {prs.map((pr) => (
-              <tr key={pr.id} className="border-b border-slate-100 last:border-0" data-testid={`pr-row-${pr.id}`}>
+              <tr
+                key={pr.id}
+                className="border-b border-slate-100 last:border-0"
+                data-testid={`pr-row-${pr.id}`}
+              >
                 <td className="px-4 py-2 font-medium">{pr.code}</td>
                 <td className="px-4 py-2">{prStatusLabel[pr.status]}</td>
                 <td className="px-4 py-2">{pr.totalAmount.toLocaleString("vi-VN")} đ</td>
@@ -375,7 +379,11 @@ function PoSection({ tenantId, canCreate }: { tenantId: string; canCreate: boole
           </thead>
           <tbody>
             {pos.map((po) => (
-              <tr key={po.id} className="border-b border-slate-100 last:border-0" data-testid={`po-row-${po.id}`}>
+              <tr
+                key={po.id}
+                className="border-b border-slate-100 last:border-0"
+                data-testid={`po-row-${po.id}`}
+              >
                 <td className="px-4 py-2 font-medium">
                   <Link
                     to={`/purchasing/pos/${po.id}`}
