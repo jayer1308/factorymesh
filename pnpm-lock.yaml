@@ -744,6 +744,9 @@ importers:
       '@eslint/js':
         specifier: ^9.36.0
         version: 9.39.5
+      '@factorymesh/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
       '@factorymesh/test-support':
         specifier: workspace:*
         version: link:../../packages/test-support

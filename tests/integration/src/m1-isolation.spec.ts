@@ -8,6 +8,7 @@
 // session survives and the job lands in BullMQ's failed set.
 import { Queue } from "bullmq";
 import { beforeAll, describe, expect, it } from "vitest";
+import { queueForEventType } from "@factorymesh/contracts";
 import { DEMO_USERS } from "@factorymesh/test-support";
 import {
   bearer,
@@ -114,9 +115,15 @@ describe("m1-isolation", () => {
       expect(meBefore.status).toBe(200);
 
       // Forged event: envelope says T1, payload says T2 (mismatched tenant).
+      // Inject it on the queue this event type is actually delivered on
+      // (queueForEventType): since the round-4 per-service routing the
+      // BFF listens on its own queue, and the old shared queue has no
+      // consumer — a job injected there is never seen by anyone, so
+      // `failed` would stay false and the test would fail without the
+      // rejection ever being exercised.
       const eventId = `forged-${Date.now().toString(36)}`;
       const redisUrl = new URL(REDIS_URL);
-      const queue = new Queue("factorymesh-events", {
+      const queue = new Queue(queueForEventType("platform.member.revoked"), {
         connection: {
           host: redisUrl.hostname,
           port: Number(redisUrl.port || 6379),
