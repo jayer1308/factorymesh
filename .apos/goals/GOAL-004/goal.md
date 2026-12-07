@@ -1,6 +1,6 @@
 # GOAL-004 v1: A purchase requisition becomes a purchase order, goods are received partially, inspected, and only then become usable stock — end to end, per role, with new receipts in QC-hold until they pass inspection, rejected goods returned or scrapped by an audited decision, over-receipt refused in v1, and a cancel of unreceived quantity keeping the received history intact.
 
-Status: approved
+Status: executing
 
 ```json
 {
