@@ -21,7 +21,28 @@ const STOCK_ROW = {
   warehouse_id: WH,
   on_hand: 10,
   reserved: 0,
+  qc_hold: 0,
 };
+
+/** Current QC-hold receipt, if one has been recorded through the stub. */
+let currentQcHold: Record<string, unknown> | null = null;
+
+function qcHoldRow(): Record<string, unknown> {
+  return {
+    id: "00000000-0000-4000-8000-000000000701",
+    tenant_id: T1,
+    receipt_line_id: LINE,
+    item_id: ITEM,
+    warehouse_id: WH,
+    qty_received: 10,
+    qty_released: 0,
+    qty_returned: 0,
+    qty_scrapped: 0,
+    status: "held",
+    created_at: new Date("2026-12-07T09:00:00.000Z"),
+    updated_at: new Date("2026-12-07T09:00:00.000Z"),
+  };
+}
 
 let currentReservation = {
   id: RES,
@@ -89,6 +110,31 @@ function makePoolQuery() {
     if (sql.includes("FROM stock WHERE")) {
       return { rows: [STOCK_ROW], rowCount: 1 };
     }
+    if (sql.includes("FROM qc_hold_receipts")) {
+      return { rows: currentQcHold ? [currentQcHold] : [], rowCount: currentQcHold ? 1 : 0 };
+    }
+    if (sql.startsWith("INSERT INTO stock (")) {
+      return { rows: [{ ...STOCK_ROW, qc_hold: 10 }], rowCount: 1 };
+    }
+    if (sql.startsWith("INSERT INTO qc_hold_receipts")) {
+      currentQcHold = qcHoldRow();
+      return { rows: [currentQcHold], rowCount: 1 };
+    }
+    if (sql.includes("UPDATE stock SET qc_hold")) {
+      return { rows: [STOCK_ROW], rowCount: 1 };
+    }
+    if (sql.includes("UPDATE qc_hold_receipts SET qty_released")) {
+      currentQcHold = { ...currentQcHold, qty_released: params?.[1], status: params?.[2] };
+      return { rows: [currentQcHold], rowCount: 1 };
+    }
+    if (sql.includes("UPDATE qc_hold_receipts SET qty_returned")) {
+      currentQcHold = { ...currentQcHold, qty_returned: params?.[1], status: params?.[2] };
+      return { rows: [currentQcHold], rowCount: 1 };
+    }
+    if (sql.includes("UPDATE qc_hold_receipts SET qty_scrapped")) {
+      currentQcHold = { ...currentQcHold, qty_scrapped: params?.[1], status: params?.[2] };
+      return { rows: [currentQcHold], rowCount: 1 };
+    }
     if (sql.includes("FROM stock_movements")) {
       return { rows: [], rowCount: 0 };
     }
@@ -127,6 +173,7 @@ describe("ReservationsController auth + roles (HTTP)", () => {
   });
 
   beforeEach(() => {
+    currentQcHold = null;
     currentReservation = {
       id: RES,
       tenant_id: T1,
@@ -240,6 +287,78 @@ describe("ReservationsController auth + roles (HTTP)", () => {
       .expect((res) => {
         expect(res.body.id).toBe(RES);
         expect(res.body.status).toBe("active");
+      });
+  });
+
+  it("qc-hold: warehouse may record a receipt into hold; replay is idempotent; executive may not", async () => {
+    const body = { receiptLineId: LINE, itemId: ITEM, warehouseId: WH, qty: 10 };
+    await request(app.getHttpServer())
+      .post(`/api/v1/tenants/${T1}/stock/qc-hold`)
+      .set("Authorization", "Bearer warehouse-token")
+      .send(body)
+      .expect(201)
+      .expect((res) => {
+        expect(res.body.status).toBe("held");
+        expect(res.body.qtyReceived).toBe(10);
+        expect(res.body.receiptLineId).toBe(LINE);
+      });
+    // Replay of the same receipt line: same receipt, no double-count.
+    await request(app.getHttpServer())
+      .post(`/api/v1/tenants/${T1}/stock/qc-hold`)
+      .set("Authorization", "Bearer warehouse-token")
+      .send(body)
+      .expect(201)
+      .expect((res) => {
+        expect(res.body.qtyReceived).toBe(10);
+        expect(res.body.status).toBe("held");
+      });
+    await request(app.getHttpServer())
+      .post(`/api/v1/tenants/${T1}/stock/qc-hold`)
+      .set("Authorization", "Bearer exec-token")
+      .send(body)
+      .expect(403)
+      .expect((res) => expect(res.body.code).toBe("ROLE_FORBIDDEN"));
+  });
+
+  it("qc-release moves hold to usable stock; qc-dispose returns stock out of hold", async () => {
+    const holdBody = { receiptLineId: LINE, itemId: ITEM, warehouseId: WH, qty: 10 };
+    await request(app.getHttpServer())
+      .post(`/api/v1/tenants/${T1}/stock/qc-hold`)
+      .set("Authorization", "Bearer warehouse-token")
+      .send(holdBody)
+      .expect(201);
+    await request(app.getHttpServer())
+      .post(`/api/v1/tenants/${T1}/stock/qc-release`)
+      .set("Authorization", "Bearer warehouse-token")
+      .send({ receiptLineId: LINE, qty: 6 })
+      .expect(200)
+      .expect((res) => {
+        expect(res.body.qtyReleased).toBe(6);
+        expect(res.body.status).toBe("partial");
+      });
+    await request(app.getHttpServer())
+      .post(`/api/v1/tenants/${T1}/stock/qc-dispose`)
+      .set("Authorization", "Bearer warehouse-token")
+      .send({ receiptLineId: LINE, qty: 4, disposition: "return" })
+      .expect(200)
+      .expect((res) => {
+        expect(res.body.qtyReturned).toBe(4);
+        expect(res.body.status).toBe("closed");
+      });
+    // The hold is closed: releasing more is 409, nothing re-enters stock.
+    await request(app.getHttpServer())
+      .post(`/api/v1/tenants/${T1}/stock/qc-release`)
+      .set("Authorization", "Bearer warehouse-token")
+      .send({ receiptLineId: LINE, qty: 1 })
+      .expect(409)
+      .expect((res) => expect(res.body.code).toBe("QC_HOLD_INSUFFICIENT"));
+    await request(app.getHttpServer())
+      .get(`/api/v1/tenants/${T1}/stock/qc-hold`)
+      .set("Authorization", "Bearer exec-token")
+      .expect(200)
+      .expect((res) => {
+        expect(res.body).toHaveLength(1);
+        expect(res.body[0].status).toBe("closed");
       });
   });
 });

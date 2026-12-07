@@ -19,6 +19,27 @@ function stockRow(overrides: Record<string, unknown> = {}) {
     warehouse_id: WH,
     on_hand: 10,
     reserved: 0,
+    qc_hold: 0,
+    ...overrides,
+  };
+}
+
+const RECEIPT_LINE = "00000000-0000-4000-8000-000000000601";
+
+function qcHoldRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "00000000-0000-4000-8000-000000000701",
+    tenant_id: T1,
+    receipt_line_id: RECEIPT_LINE,
+    item_id: ITEM,
+    warehouse_id: WH,
+    qty_received: 10,
+    qty_released: 0,
+    qty_returned: 0,
+    qty_scrapped: 0,
+    status: "held",
+    created_at: new Date("2026-12-07T09:00:00.000Z"),
+    updated_at: new Date("2026-12-07T09:00:00.000Z"),
     ...overrides,
   };
 }
@@ -518,6 +539,7 @@ describe("InventoryService stock reads", () => {
       warehouseId: WH,
       onHand: 120,
       reserved: 20,
+      qcHold: 0,
       available: 100,
     });
   });
@@ -542,5 +564,264 @@ describe("InventoryService stock reads", () => {
     } catch (err: unknown) {
       expectStatus(err, 400);
     }
+  });
+});
+
+describe("InventoryService QC-hold (M3, AC-3)", () => {
+  const holdBody = { receiptLineId: RECEIPT_LINE, itemId: ITEM, warehouseId: WH, qty: 10 };
+
+  function holdPool(existing: Record<string, unknown>[] | null) {
+    return stubPool(
+      baseHandler({
+        "FROM qc_hold_receipts": () => ({ rows: existing ?? [], rowCount: existing?.length ?? 0 }),
+        "INSERT INTO stock": () => ({ rows: [stockRow({ qc_hold: 10 })], rowCount: 1 }),
+        "INSERT INTO qc_hold_receipts": () => ({ rows: [qcHoldRow()], rowCount: 1 }),
+      }),
+    );
+  }
+
+  it("receipt in hold leaves usable stock untouched and writes a qc_hold movement", async () => {
+    const { pool, calls } = holdPool(null);
+    const service = new InventoryService(pool);
+    const receipt = await service.qcHoldReceipt(T1, holdBody);
+    expect(receipt.status).toBe("held");
+    expect(receipt.qtyReceived).toBe(10);
+    expect(receipt.receiptLineId).toBe(RECEIPT_LINE);
+    // The stock upsert grows qc_hold only: no UPDATE ever touches on_hand.
+    expect(calls.some((c) => c.sql.includes("UPDATE stock SET"))).toBe(false);
+    expect(calls.some((c) => c.sql.includes("on_hand = on_hand +"))).toBe(false);
+    const upsert = calls.find((c) => c.sql.includes("INSERT INTO stock"));
+    expect(upsert?.sql).toContain("qc_hold");
+    expect(upsert?.params).toEqual([T1, ITEM, WH, 10]);
+    const movement = calls.find((c) => c.sql.includes("INSERT INTO stock_movements"));
+    expect(movement?.params?.[3]).toBe("qc_hold");
+    expect(movement?.params?.[4]).toBe(10);
+    expect(movement?.params?.[5]).toBe("receipt_line");
+    expect(movement?.params?.[6]).toBe(RECEIPT_LINE);
+  });
+
+  it("allocation from QC-hold is refused and usable stock is unchanged (REST reserve)", async () => {
+    // Stock row holds 10 units in QC-hold and 0 usable units.
+    const { pool, calls } = stubPool(
+      baseHandler({
+        "UPDATE stock SET reserved": () => ({ rows: [], rowCount: 0 }),
+        "SELECT COALESCE(SUM(on_hand - reserved)": () => ({
+          rows: [{ available: 0 }],
+          rowCount: 1,
+        }),
+      }),
+    );
+    const service = new InventoryService(pool);
+    try {
+      await service.createReservation(T1, {
+        orderId: ORDER,
+        lineId: LINE1,
+        itemId: ITEM,
+        warehouseId: WH,
+        qty: 5,
+      });
+      expect.unreachable();
+    } catch (err: unknown) {
+      expectStatus(err, 409);
+      expect(errorBody(err).code).toBe("INSUFFICIENT_STOCK");
+      expect(errorBody(err).message).toContain("0");
+    }
+    // The reserve guard draws only on usable on_hand: the UPDATE matched
+    // no row, so no reservation and no movement were written.
+    expect(calls.map((c) => c.sql)).toContain("ROLLBACK");
+    expect(calls.some((c) => c.sql.includes("INSERT INTO reservations"))).toBe(false);
+    expect(calls.some((c) => c.sql.includes("INSERT INTO stock_movements"))).toBe(false);
+  });
+
+  it("allocation from QC-hold is refused on the saga path too (reserveForOrder)", async () => {
+    const { pool, calls } = stubPool(
+      baseHandler({
+        "UPDATE stock SET reserved": () => ({ rows: [], rowCount: 0 }),
+      }),
+    );
+    const service = new InventoryService(pool);
+    const result = await service.reserveForOrder(
+      T1,
+      ORDER,
+      [{ lineId: LINE1, itemId: ITEM, qty: 5, unitPrice: 1000, warehouseId: WH }],
+      "corr-1",
+    );
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.shortfall).toEqual([{ itemId: ITEM, requested: 5, available: 0 }]);
+    expect(calls.map((c) => c.sql)).toContain("ROLLBACK");
+    expect(calls.some((c) => c.sql.includes("INSERT INTO reservations"))).toBe(false);
+    const outbox = calls.filter((c) => c.sql.includes("INSERT INTO outbox"));
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0].params?.[3]).toBe("inventory.reservation.failed");
+  });
+
+  it("a replay of the same receipt line is idempotent: no double-count, no second movement", async () => {
+    const { pool, calls } = holdPool([qcHoldRow()]);
+    const service = new InventoryService(pool);
+    const receipt = await service.qcHoldReceipt(T1, holdBody);
+    expect(receipt.qtyReceived).toBe(10);
+    expect(receipt.status).toBe("held");
+    expect(calls.some((c) => c.sql.includes("INSERT INTO stock"))).toBe(false);
+    expect(calls.some((c) => c.sql.includes("INSERT INTO qc_hold_receipts"))).toBe(false);
+    expect(calls.some((c) => c.sql.includes("INSERT INTO stock_movements"))).toBe(false);
+  });
+
+  it("a replay with different values is 409 QC_HOLD_CONFLICT", async () => {
+    const { pool } = holdPool([qcHoldRow()]);
+    const service = new InventoryService(pool);
+    try {
+      await service.qcHoldReceipt(T1, { ...holdBody, qty: 5 });
+      expect.unreachable();
+    } catch (err: unknown) {
+      expectStatus(err, 409);
+      expect(errorBody(err).code).toBe("QC_HOLD_CONFLICT");
+    }
+  });
+
+  it("qc-release moves hold to usable stock and writes a qc_release movement", async () => {
+    const { pool, calls } = stubPool(
+      baseHandler({
+        "FROM qc_hold_receipts": () => ({ rows: [qcHoldRow()], rowCount: 1 }),
+        "UPDATE stock SET qc_hold": () => ({
+          rows: [stockRow({ on_hand: 6, qc_hold: 4 })],
+          rowCount: 1,
+        }),
+        "UPDATE qc_hold_receipts SET qty_released": (_sql, params) => ({
+          rows: [qcHoldRow({ qty_released: params?.[1], status: params?.[2] })],
+          rowCount: 1,
+        }),
+      }),
+    );
+    const service = new InventoryService(pool);
+    const receipt = await service.qcReleaseReceipt(T1, { receiptLineId: RECEIPT_LINE, qty: 6 });
+    expect(receipt.qtyReleased).toBe(6);
+    expect(receipt.status).toBe("partial");
+    const stockUpdate = calls.find((c) => c.sql.includes("UPDATE stock SET qc_hold"));
+    expect(stockUpdate?.params).toEqual([T1, ITEM, WH, 6]);
+    expect(stockUpdate?.sql).toContain("qc_hold = qc_hold - $4");
+    expect(stockUpdate?.sql).toContain("on_hand = on_hand + $4");
+    const movement = calls.find((c) => c.sql.includes("INSERT INTO stock_movements"));
+    expect(movement?.params?.[3]).toBe("qc_release");
+    expect(movement?.params?.[4]).toBe(6);
+    expect(movement?.params?.[6]).toBe(RECEIPT_LINE);
+  });
+
+  it("qc-release above the remaining hold is 409 and touches no stock", async () => {
+    const { pool, calls } = stubPool(
+      baseHandler({
+        "FROM qc_hold_receipts": () => ({ rows: [qcHoldRow()], rowCount: 1 }),
+      }),
+    );
+    const service = new InventoryService(pool);
+    try {
+      await service.qcReleaseReceipt(T1, { receiptLineId: RECEIPT_LINE, qty: 11 });
+      expect.unreachable();
+    } catch (err: unknown) {
+      expectStatus(err, 409);
+      expect(errorBody(err).code).toBe("QC_HOLD_INSUFFICIENT");
+    }
+    expect(calls.some((c) => c.sql.includes("UPDATE stock SET qc_hold"))).toBe(false);
+    expect(calls.some((c) => c.sql.includes("INSERT INTO stock_movements"))).toBe(false);
+  });
+
+  it("qc-release on an unknown receipt line is 404", async () => {
+    const { pool } = stubPool(baseHandler());
+    const service = new InventoryService(pool);
+    try {
+      await service.qcReleaseReceipt(T1, { receiptLineId: RECEIPT_LINE, qty: 1 });
+      expect.unreachable();
+    } catch (err: unknown) {
+      expectStatus(err, 404);
+      expect(errorBody(err).code).toBe("QC_HOLD_NOT_FOUND");
+    }
+  });
+
+  it("qc-dispose moves hold out of stock (return) without touching usable stock", async () => {
+    const { pool, calls } = stubPool(
+      baseHandler({
+        "FROM qc_hold_receipts": () => ({ rows: [qcHoldRow()], rowCount: 1 }),
+        "UPDATE stock SET qc_hold": () => ({
+          rows: [stockRow({ on_hand: 0, qc_hold: 6 })],
+          rowCount: 1,
+        }),
+        "UPDATE qc_hold_receipts SET qty_returned": (_sql, params) => ({
+          rows: [qcHoldRow({ qty_returned: params?.[1], status: params?.[2] })],
+          rowCount: 1,
+        }),
+      }),
+    );
+    const service = new InventoryService(pool);
+    const receipt = await service.qcDisposeReceipt(T1, {
+      receiptLineId: RECEIPT_LINE,
+      qty: 4,
+      disposition: "return",
+    });
+    expect(receipt.qtyReturned).toBe(4);
+    expect(receipt.status).toBe("partial");
+    const stockUpdate = calls.find((c) => c.sql.includes("UPDATE stock SET qc_hold"));
+    expect(stockUpdate?.sql).toContain("qc_hold = qc_hold - $4");
+    expect(stockUpdate?.sql).not.toContain("on_hand = on_hand +");
+    const movement = calls.find((c) => c.sql.includes("INSERT INTO stock_movements"));
+    expect(movement?.params?.[3]).toBe("qc_dispose");
+    expect(movement?.params?.[4]).toBe(-4);
+  });
+
+  it("disposed stock never re-enters usable or QC-hold stock", async () => {
+    // The whole line was scrapped: the hold is closed, remaining 0.
+    const { pool, calls } = stubPool(
+      baseHandler({
+        "FROM qc_hold_receipts": () => ({
+          rows: [qcHoldRow({ qty_scrapped: 10, status: "closed" })],
+          rowCount: 1,
+        }),
+      }),
+    );
+    const service = new InventoryService(pool);
+    try {
+      await service.qcReleaseReceipt(T1, { receiptLineId: RECEIPT_LINE, qty: 1 });
+      expect.unreachable();
+    } catch (err: unknown) {
+      expectStatus(err, 409);
+      expect(errorBody(err).code).toBe("QC_HOLD_INSUFFICIENT");
+    }
+    expect(calls.some((c) => c.sql.includes("UPDATE stock SET qc_hold"))).toBe(false);
+    expect(calls.some((c) => c.sql.includes("INSERT INTO stock_movements"))).toBe(false);
+  });
+
+  it("rejects a bad QC-hold body with 400", async () => {
+    const { pool } = stubPool(baseHandler());
+    const service = new InventoryService(pool);
+    try {
+      await service.qcHoldReceipt(T1, { receiptLineId: RECEIPT_LINE, qty: 0 });
+      expect.unreachable();
+    } catch (err: unknown) {
+      expectStatus(err, 400);
+      expect(errorBody(err).code).toBe("VALIDATION_FAILED");
+    }
+    try {
+      await service.qcDisposeReceipt(T1, {
+        receiptLineId: RECEIPT_LINE,
+        qty: 1,
+        disposition: "keep",
+      });
+      expect.unreachable();
+    } catch (err: unknown) {
+      expectStatus(err, 400);
+      expect(errorBody(err).code).toBe("VALIDATION_FAILED");
+    }
+  });
+
+  it("lists QC-hold receipts newest first", async () => {
+    const { pool } = stubPool(
+      baseHandler({
+        "FROM qc_hold_receipts": () => ({ rows: [qcHoldRow()], rowCount: 1 }),
+      }),
+    );
+    const service = new InventoryService(pool);
+    const holds = await service.listQcHolds(T1, {});
+    expect(holds).toHaveLength(1);
+    expect(holds[0].receiptLineId).toBe(RECEIPT_LINE);
+    expect(holds[0].status).toBe("held");
   });
 });

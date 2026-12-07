@@ -1,4 +1,11 @@
 import { z } from "zod";
+import { QcDispositionSchema } from "./manufacturing.js";
+
+/** Re-exported so Purchasing (which reads the disposition from here) and
+ * Manufacturing share one definition; the index re-exports the same
+ * symbol from both modules, which is unambiguous. */
+export { QcDispositionSchema };
+export type { QcDisposition } from "./manufacturing.js";
 
 /**
  * Inventory: stock, reservations, stock movements (M2, FactoryMesh brief
@@ -59,19 +66,24 @@ export const ConsumeReservationSchema = z.object({
 });
 export type ConsumeReservation = z.infer<typeof ConsumeReservationSchema>;
 
-/** One stock row: on-hand and reserved units of an item in a warehouse. */
+/** One stock row: on-hand and reserved units of an item in a warehouse.
+ * onHand counts USABLE units only (M3): units received into QC-hold live
+ * in qcHold, never in onHand, so (onHand - reserved) is exactly what a
+ * new reservation may take and QC-hold stock can never be reserved. */
 export const StockLevelSchema = z.object({
   tenantId: z.string().uuid(),
   itemId: z.string().uuid(),
   warehouseId: z.string().uuid(),
   onHand: z.number().int().nonnegative(),
   reserved: z.number().int().nonnegative(),
+  /** Units of this stock row held in QC-hold: received, not yet passed. */
+  qcHold: z.number().int().nonnegative(),
   /** onHand - reserved: what a new reservation may still take. */
   available: z.number().int().nonnegative(),
 });
 export type StockLevel = z.infer<typeof StockLevelSchema>;
 
-/** Stock movement kind (DB CHECK in 0003_m2.sql). */
+/** Stock movement kind (DB CHECK in 0003_m2.sql, extended in 0004_m3.sql). */
 export const StockMovementKindSchema = z.enum([
   "receive",
   "reserve",
@@ -79,13 +91,19 @@ export const StockMovementKindSchema = z.enum([
   "ship",
   "adjust",
   "expire",
+  /** M3 QC-hold: receipt lands in hold (+qty), release moves hold -> usable (+qty), dispose moves hold -> out (-qty). */
+  "qc_hold",
+  "qc_release",
+  "qc_dispose",
 ]);
 export type StockMovementKind = z.infer<typeof StockMovementKindSchema>;
 
 /**
  * One append-only ledger entry. qty is signed: positive when stock is
  * taken or held (receive, reserve), negative when the hold or the stock
- * leaves (release, expire, ship); adjust may be either sign.
+ * leaves (release, expire, ship); adjust may be either sign. QC-hold
+ * kinds (M3): qc_hold +qty (receipt into hold), qc_release +qty (hold
+ * -> usable stock), qc_dispose -qty (hold -> returned/scrapped, out).
  */
 export const StockMovementSchema = z.object({
   id: z.string().uuid(),
@@ -100,6 +118,74 @@ export const StockMovementSchema = z.object({
   occurredAt: z.string().datetime(),
 });
 export type StockMovement = z.infer<typeof StockMovementSchema>;
+
+// --- QC-hold (M3, R-2/R-3) ---
+
+/**
+ * Status of one receipt line's QC-hold: held (nothing moved yet),
+ * partial (some released/disposed, some still held), closed (the whole
+ * received quantity has left the hold).
+ */
+export const QcHoldStatusSchema = z.enum(["held", "partial", "closed"]);
+export type QcHoldStatus = z.infer<typeof QcHoldStatusSchema>;
+
+/**
+ * One receipt line's QC-hold ledger row. A receipt lands in hold, not
+ * usable stock; qtyReleased moves hold -> usable, qtyReturned /
+ * qtyScrapped move hold -> out. Returned/scrapped units never re-enter
+ * usable or QC-hold stock: the ledger only ever decreases the hold.
+ * receiptLineId is unique per tenant (the idempotency key for replays).
+ */
+export const QcHoldReceiptSchema = z
+  .object({
+    id: z.string().uuid(),
+    tenantId: z.string().uuid(),
+    receiptLineId: z.string().uuid(),
+    itemId: z.string().uuid(),
+    warehouseId: z.string().uuid(),
+    qtyReceived: z.number().int().positive(),
+    qtyReleased: z.number().int().nonnegative(),
+    qtyReturned: z.number().int().nonnegative(),
+    qtyScrapped: z.number().int().nonnegative(),
+    status: QcHoldStatusSchema,
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+  })
+  .refine(
+    (v) => v.qtyReleased + v.qtyReturned + v.qtyScrapped <= v.qtyReceived,
+    { message: "released + returned + scrapped must not exceed received" },
+  );
+export type QcHoldReceipt = z.infer<typeof QcHoldReceiptSchema>;
+
+/** POST /stock/qc-hold: record a receipt into QC-hold (Purchasing on receive). */
+export const QcHoldRequestSchema = z.object({
+  receiptLineId: z.string().uuid(),
+  itemId: z.string().uuid(),
+  warehouseId: z.string().uuid(),
+  qty: z.number().int().positive(),
+  correlationId: z.string().min(1).max(200).optional(),
+});
+export type QcHoldRequest = z.infer<typeof QcHoldRequestSchema>;
+
+/** POST /stock/qc-release: move hold -> usable stock (QC pass). */
+export const QcReleaseRequestSchema = z.object({
+  receiptLineId: z.string().uuid(),
+  qty: z.number().int().positive(),
+  correlationId: z.string().min(1).max(200).optional(),
+});
+export type QcReleaseRequest = z.infer<typeof QcReleaseRequestSchema>;
+
+/** POST /stock/qc-dispose: move hold -> out (return/scrap decision).
+ * The disposition values are Manufacturing & Quality's QcDisposition
+ * (return | scrap) — reused here, not redefined, so the two services
+ * can never drift apart on what a disposition means. */
+export const QcDisposeRequestSchema = z.object({
+  receiptLineId: z.string().uuid(),
+  qty: z.number().int().positive(),
+  disposition: QcDispositionSchema,
+  correlationId: z.string().min(1).max(200).optional(),
+});
+export type QcDisposeRequest = z.infer<typeof QcDisposeRequestSchema>;
 
 // --- Event payloads (envelope = contracts EventEnvelopeSchema) ---
 

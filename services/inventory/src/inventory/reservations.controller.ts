@@ -87,6 +87,56 @@ export class ReservationsController {
     return this.inventory.listStock(tenantId, { itemId, warehouseId });
   }
 
+  /**
+   * QC-hold (M3): receipts land in hold, not usable stock.
+   * qc-hold is called by Purchasing on receive (purchasing /
+   * warehouse); qc-release / qc-dispose are called on the QC decision
+   * (quality / warehouse). All three are tenant-scoped by the
+   * :tenantId path and the guard, like the reservation endpoints.
+   */
+  @Post("stock/qc-hold")
+  @RequireRoles("company_admin", "purchasing", "warehouse")
+  @HttpCode(201)
+  @ApiOperation({ summary: "Record a receipt into QC-hold (idempotent on receiptLineId)" })
+  @ApiResponse({ status: 201, description: "The QC-hold receipt." })
+  @ApiResponse({ status: 409, description: "Receipt line already held with different values." })
+  qcHoldReceipt(@Param("tenantId") tenantId: string, @Body() body: unknown) {
+    return this.inventory.qcHoldReceipt(tenantId, body);
+  }
+
+  @Post("stock/qc-release")
+  @RequireRoles("company_admin", "quality", "warehouse")
+  @HttpCode(200)
+  @ApiOperation({ summary: "Move QC-hold stock to usable stock (QC pass)" })
+  @ApiResponse({ status: 200, description: "The updated QC-hold receipt." })
+  @ApiResponse({ status: 409, description: "Qty above the remaining hold." })
+  qcReleaseReceipt(@Param("tenantId") tenantId: string, @Body() body: unknown) {
+    return this.inventory.qcReleaseReceipt(tenantId, body);
+  }
+
+  @Post("stock/qc-dispose")
+  @RequireRoles("company_admin", "quality", "warehouse")
+  @HttpCode(200)
+  @ApiOperation({ summary: "Move QC-hold stock out (return to supplier or scrap)" })
+  @ApiResponse({ status: 200, description: "The updated QC-hold receipt." })
+  @ApiResponse({ status: 409, description: "Qty above the remaining hold." })
+  qcDisposeReceipt(@Param("tenantId") tenantId: string, @Body() body: unknown) {
+    return this.inventory.qcDisposeReceipt(tenantId, body);
+  }
+
+  @Get("stock/qc-hold")
+  @ApiOperation({ summary: "List QC-hold receipts, newest first" })
+  @ApiResponse({ status: 200, description: "QC-hold receipts." })
+  listQcHolds(
+    @Param("tenantId") tenantId: string,
+    @Query("receiptLineId") receiptLineId?: string,
+    @Query("itemId") itemId?: string,
+    @Query("warehouseId") warehouseId?: string,
+    @Query("status") status?: string,
+  ) {
+    return this.inventory.listQcHolds(tenantId, { receiptLineId, itemId, warehouseId, status });
+  }
+
   @Get("stock-movements")
   @ApiOperation({ summary: "List stock movements, newest first" })
   @ApiResponse({ status: 200, description: "Stock movements." })
