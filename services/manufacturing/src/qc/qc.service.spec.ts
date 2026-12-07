@@ -69,9 +69,7 @@ function fakePool() {
 
   const detailRows = (tenantId: string, inspectionId: string) => {
     const rows: Record<string, unknown>[] = [];
-    const inspection = inspections.find(
-      (i) => i.tenant_id === tenantId && i.id === inspectionId,
-    );
+    const inspection = inspections.find((i) => i.tenant_id === tenantId && i.id === inspectionId);
     if (!inspection) return rows;
     const inspectionLines = lines.filter((l) => l.inspection_id === inspection.id);
     if (inspectionLines.length === 0) {
@@ -131,9 +129,7 @@ function fakePool() {
       return { rows: [], rowCount: 0 };
     }
     if (normalized.startsWith("INSERT INTO inspections")) {
-      if (
-        inspections.some((i) => i.tenant_id === params[0] && i.receipt_id === params[1])
-      ) {
+      if (inspections.some((i) => i.tenant_id === params[0] && i.receipt_id === params[1])) {
         const err = new Error(
           'duplicate key value violates unique constraint "inspections_tenant_id_receipt_id_key"',
         ) as Error & { code: string };
@@ -226,9 +222,7 @@ function fakePool() {
         "SELECT id, tenant_id, receipt_id, inspector_id, status, decided_by, decided_at,",
       )
     ) {
-      const rows = inspections.filter(
-        (i) => i.tenant_id === params[0] && i.id === params[1],
-      );
+      const rows = inspections.filter((i) => i.tenant_id === params[0] && i.id === params[1]);
       return { rows, rowCount: rows.length };
     }
     if (
@@ -259,8 +253,12 @@ function fakePool() {
 
 /** Purchasing stub: records calls, optionally fails the next call. */
 function stubPurchasing() {
-  const qcCalls: { tenantId: string; receiptId: string; decidedBy: string; lines: QcDecideLine[] }[] =
-    [];
+  const qcCalls: {
+    tenantId: string;
+    receiptId: string;
+    decidedBy: string;
+    lines: QcDecideLine[];
+  }[] = [];
   const dispositionCalls: {
     tenantId: string;
     receiptId: string;
@@ -316,11 +314,7 @@ describe("QcService", () => {
     expect(created.tenantId).toBe(T1);
     expect(created.lines).toEqual([]);
     // Same receipt in another tenant is a different inspection.
-    const other = await service.create(
-      T2,
-      { receiptId: RECEIPT, inspectorId: "user-qc-1" },
-      ACTOR,
-    );
+    const other = await service.create(T2, { receiptId: RECEIPT, inspectorId: "user-qc-1" }, ACTOR);
     expect(other.tenantId).toBe(T2);
     try {
       await service.create(T1, { receiptId: RECEIPT, inspectorId: "user-qc-1" }, ACTOR);
@@ -357,6 +351,7 @@ describe("QcService", () => {
         decidedBy: "user-qc-1",
       },
       ACTOR,
+      "test-bearer-token",
     );
     expect(decided.status).toBe("decided");
     expect(decided.decidedBy).toBe("user-qc-1");
@@ -407,6 +402,7 @@ describe("QcService", () => {
         created.id,
         { lines: [{ receiptLineId: LINE1, result: "pass" }], decidedBy: "user-qc-1" },
         ACTOR,
+        "test-bearer-token",
       );
       expect.unreachable();
     } catch (err: unknown) {
@@ -435,6 +431,7 @@ describe("QcService", () => {
         created.id,
         { lines: [{ receiptLineId: LINE1, result: "pass" }], decidedBy: "user-qc-1" },
         ACTOR,
+        "test-bearer-token",
       );
       expect.unreachable();
     } catch (err: unknown) {
@@ -467,6 +464,7 @@ describe("QcService", () => {
         created.id,
         { lines: [{ receiptLineId: LINE1, result: "pass" }], decidedBy: "u" },
         ACTOR,
+        "test-bearer-token",
       ),
     ).rejects.toMatchObject({ status: 404 });
   });
@@ -490,6 +488,7 @@ describe("QcService", () => {
           decidedBy: "user-qc-1",
         },
         ACTOR,
+        "test-bearer-token",
       );
       expect.unreachable();
     } catch (err: unknown) {
@@ -506,6 +505,7 @@ describe("QcService", () => {
         decidedBy: "user-qc-1",
       },
       ACTOR,
+      "test-bearer-token",
     );
     // Passed line cannot be dispositioned.
     try {
@@ -517,6 +517,7 @@ describe("QcService", () => {
           decidedBy: "user-qc-1",
         },
         ACTOR,
+        "test-bearer-token",
       );
       expect.unreachable();
     } catch (err: unknown) {
@@ -529,6 +530,7 @@ describe("QcService", () => {
         created.id,
         { lines: [{ receiptLineId: LINE2, disposition: "return" }], decidedBy: "user-qc-1" },
         ACTOR,
+        "test-bearer-token",
       );
       expect.unreachable();
     } catch (err: unknown) {
@@ -542,6 +544,7 @@ describe("QcService", () => {
         decidedBy: "user-qc-1",
       },
       ACTOR,
+      "test-bearer-token",
     );
     const line2 = done.lines.find((l) => l.receiptLineId === LINE2);
     expect(line2?.disposition).toBe("return");
@@ -580,6 +583,7 @@ describe("QcService", () => {
           decidedBy: "user-qc-1",
         },
         ACTOR,
+        "test-bearer-token",
       );
       expect.unreachable();
     } catch (err: unknown) {
@@ -605,6 +609,7 @@ describe("QcService", () => {
         decidedBy: "user-qc-1",
       },
       ACTOR,
+      "test-bearer-token",
     );
     const entries = await service.listAudit(T1);
     expect(entries).toHaveLength(2);

@@ -54,10 +54,7 @@ function conflict(code: string, message: string): HttpException {
 
 function purchasingFailed(err: unknown): HttpException {
   if (err instanceof PurchasingClientError) {
-    return new HttpException(
-      { code: err.code, message: err.message },
-      HttpStatus.BAD_GATEWAY,
-    );
+    return new HttpException({ code: err.code, message: err.message }, HttpStatus.BAD_GATEWAY);
   }
   return new HttpException(
     { code: "PURCHASING_SYNC_FAILED", message: "purchasing notification failed" },
@@ -291,6 +288,7 @@ export class QcService {
     inspectionId: string,
     body: unknown,
     actor: QcActor,
+    bearerToken: string,
   ): Promise<Inspection> {
     const parsed = DecideInspectionSchema.safeParse(body);
     if (!parsed.success) {
@@ -311,8 +309,16 @@ export class QcService {
     const receiptId = inspection["receipt_id"] as string;
     // Notify Purchasing first (fail-closed): a rejected/unreachable call
     // leaves no local decision behind, so the inspector can retry.
+    // The user's bearer token is forwarded so Purchasing can validate
+    // the call the same way it validates a direct caller.
     try {
-      await this.purchasing.notifyQc(tenantId, receiptId, input.decidedBy, input.lines);
+      await this.purchasing.notifyQc(
+        tenantId,
+        receiptId,
+        input.decidedBy,
+        input.lines,
+        bearerToken,
+      );
     } catch (err: unknown) {
       throw purchasingFailed(err);
     }
@@ -378,6 +384,7 @@ export class QcService {
     inspectionId: string,
     body: unknown,
     actor: QcActor,
+    bearerToken: string,
   ): Promise<Inspection> {
     const parsed = DispositionInspectionSchema.safeParse(body);
     if (!parsed.success) {
@@ -425,7 +432,13 @@ export class QcService {
     }
     // Notify Purchasing first (fail-closed, same as decide).
     try {
-      await this.purchasing.notifyDisposition(tenantId, receiptId, input.decidedBy, input.lines);
+      await this.purchasing.notifyDisposition(
+        tenantId,
+        receiptId,
+        input.decidedBy,
+        input.lines,
+        bearerToken,
+      );
     } catch (err: unknown) {
       throw purchasingFailed(err);
     }

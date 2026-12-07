@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpException,
   HttpStatus,
@@ -43,6 +44,11 @@ function actorOf(req: AuthedRequest): QcActor {
   return { userId: req.userId ?? membership.userId, role: membership.role };
 }
 
+/** Strip the "Bearer " prefix; the raw token is forwarded to Purchasing. */
+function bearerOf(authorization: string | undefined): string {
+  return (authorization ?? "").replace(/^Bearer\s+/i, "");
+}
+
 function assertQcWrite(req: AuthedRequest): QcActor {
   const actor = actorOf(req);
   if (!(QC_WRITE_ROLES as readonly string[]).includes(actor.role)) {
@@ -72,11 +78,7 @@ export class QcController {
   @ApiOperation({ summary: "Open a QC inspection for a receipt (draft, quality or company_admin)" })
   @ApiResponse({ status: 201, description: "Inspection created in draft." })
   @ApiResponse({ status: 409, description: "Receipt already has an inspection." })
-  create(
-    @Param("tenantId") tenantId: string,
-    @Body() body: unknown,
-    @Req() req: AuthedRequest,
-  ) {
+  create(@Param("tenantId") tenantId: string, @Body() body: unknown, @Req() req: AuthedRequest) {
     const actor = assertQcWrite(req);
     return this.qc.create(tenantId, body, actor);
   }
@@ -91,7 +93,8 @@ export class QcController {
   @Post("inspections/:inspectionId/decide")
   @HttpCode(200)
   @ApiOperation({
-    summary: "Record the QC decision per receipt line and notify Purchasing (quality or company_admin)",
+    summary:
+      "Record the QC decision per receipt line and notify Purchasing (quality or company_admin)",
   })
   @ApiResponse({ status: 200, description: "Inspection decided; lines + audit recorded." })
   @ApiResponse({ status: 409, description: "Inspection already decided." })
@@ -100,15 +103,17 @@ export class QcController {
     @Param("inspectionId") inspectionId: string,
     @Body() body: unknown,
     @Req() req: AuthedRequest,
+    @Headers("authorization") authorization: string | undefined,
   ) {
     const actor = assertQcWrite(req);
-    return this.qc.decide(tenantId, inspectionId, body, actor);
+    return this.qc.decide(tenantId, inspectionId, body, actor, bearerOf(authorization));
   }
 
   @Post("inspections/:inspectionId/disposition")
   @HttpCode(200)
   @ApiOperation({
-    summary: "Decide return/scrap for failed lines and notify Purchasing (quality or company_admin)",
+    summary:
+      "Decide return/scrap for failed lines and notify Purchasing (quality or company_admin)",
   })
   @ApiResponse({ status: 200, description: "Disposition recorded; lines + audit updated." })
   @ApiResponse({ status: 409, description: "Line was not failed or already dispositioned." })
@@ -117,9 +122,10 @@ export class QcController {
     @Param("inspectionId") inspectionId: string,
     @Body() body: unknown,
     @Req() req: AuthedRequest,
+    @Headers("authorization") authorization: string | undefined,
   ) {
     const actor = assertQcWrite(req);
-    return this.qc.disposition(tenantId, inspectionId, body, actor);
+    return this.qc.disposition(tenantId, inspectionId, body, actor, bearerOf(authorization));
   }
 
   @Get("audit")
