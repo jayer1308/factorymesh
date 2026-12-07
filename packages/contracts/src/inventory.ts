@@ -151,10 +151,9 @@ export const QcHoldReceiptSchema = z
     createdAt: z.string().datetime(),
     updatedAt: z.string().datetime(),
   })
-  .refine(
-    (v) => v.qtyReleased + v.qtyReturned + v.qtyScrapped <= v.qtyReceived,
-    { message: "released + returned + scrapped must not exceed received" },
-  );
+  .refine((v) => v.qtyReleased + v.qtyReturned + v.qtyScrapped <= v.qtyReceived, {
+    message: "released + returned + scrapped must not exceed received",
+  });
 export type QcHoldReceipt = z.infer<typeof QcHoldReceiptSchema>;
 
 /** POST /stock/qc-hold: record a receipt into QC-hold (Purchasing on receive). */

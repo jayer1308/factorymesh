@@ -211,8 +211,8 @@ describe("inventory contracts", () => {
       updatedAt: "2026-12-07T09:00:00.000Z",
     };
     expect(QcHoldReceiptSchema.parse(base).status).toBe("held");
-    expect(
-      QcHoldReceiptSchema.safeParse({ ...base, qtyReleased: 6, qtyScrapped: 5 }).success,
-    ).toBe(false);
+    expect(QcHoldReceiptSchema.safeParse({ ...base, qtyReleased: 6, qtyScrapped: 5 }).success).toBe(
+      false,
+    );
   });
 });

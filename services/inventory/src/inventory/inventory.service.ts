@@ -91,19 +91,13 @@ function mapQcHoldReceipt(row: Row): QcHoldReceipt {
 
 /** Units of a hold receipt still sitting in QC-hold. */
 function qcHoldRemaining(receipt: QcHoldReceipt): number {
-  return (
-    receipt.qtyReceived - receipt.qtyReleased - receipt.qtyReturned - receipt.qtyScrapped
-  );
+  return receipt.qtyReceived - receipt.qtyReleased - receipt.qtyReturned - receipt.qtyScrapped;
 }
 
 /** Status after a release/dispose moves qty out of the hold. */
 function qcHoldStatusAfter(receipt: QcHoldReceipt): QcHoldStatus {
   if (qcHoldRemaining(receipt) === 0) return "closed";
-  if (
-    receipt.qtyReleased > 0 ||
-    receipt.qtyReturned > 0 ||
-    receipt.qtyScrapped > 0
-  ) {
+  if (receipt.qtyReleased > 0 || receipt.qtyReturned > 0 || receipt.qtyScrapped > 0) {
     return "partial";
   }
   return "held";
