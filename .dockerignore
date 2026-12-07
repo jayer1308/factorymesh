@@ -1,0 +1,19 @@
+# FactoryMesh — Docker build context is the repository root, and the gate
+# builds 8 images per check (web + 7 services) from that context.
+#
+# Without this file every build ships the host node_modules (~300MB,
+# ~22k files) and .git into the daemon, once per image — the M3 gate
+# spent its whole 20-minute budget still building images (CHK-3), and
+# CHK-2 ran out of time in its later phases after a slow build.
+# The Dockerfiles build from source (pnpm install + pnpm build run
+# inside the image), so none of these are needed from the context.
+# With this file the context is ~4MB of source instead of ~310MB.
+node_modules
+.git
+dist
+dist-bff
+coverage
+test-results
+playwright-report
+*.log
+.env

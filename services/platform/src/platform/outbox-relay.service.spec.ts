@@ -3,9 +3,14 @@ import { OutboxRelayService } from "./outbox-relay.service.js";
 
 const mockAdd = vi.fn().mockResolvedValue({ id: "1" });
 const mockClose = vi.fn().mockResolvedValue(undefined);
+/** Queue names the relay constructed (in creation order). */
+const createdQueueNames: string[] = [];
 
 vi.mock("bullmq", () => ({
   Queue: class {
+    constructor(name: string) {
+      createdQueueNames.push(name);
+    }
     on = vi.fn();
     add = mockAdd;
     close = mockClose;
@@ -84,6 +89,77 @@ describe("OutboxRelayService.relayOnce", () => {
     const relay = new OutboxRelayService(pool as never);
     expect(await relay.relayOnce()).toBe(0);
     expect(mockAdd).not.toHaveBeenCalled();
+    await relay.onModuleDestroy();
+  });
+
+  it("routes BFF events (platform.member.revoked) to the BFF queue", async () => {
+    // The BFF is idle ~always (two rare event types); on the shared
+    // queue it wins the race for every forwarded job and starves the
+    // handling worker (observed 07/12: a saga event bounced 50 times
+    // and was lost). Its events must go to its own queue.
+    createdQueueNames.length = 0;
+    mockAdd.mockClear();
+    const { pool } = makePool([
+      { id: "row-1", event_id: "evt-1", event_type: "platform.member.revoked", payload: ENVELOPE },
+    ]);
+    const relay = new OutboxRelayService(pool as never);
+    expect(await relay.relayOnce()).toBe(1);
+    expect(createdQueueNames).toEqual(["factorymesh-bff-events"]);
+    expect(mockAdd).toHaveBeenCalledWith("platform.member.revoked", ENVELOPE, { jobId: "evt-1" });
+    await relay.onModuleDestroy();
+  });
+
+  it("routes BFF events (platform.member.role_changed) to the BFF queue", async () => {
+    createdQueueNames.length = 0;
+    mockAdd.mockClear();
+    const payload = { ...ENVELOPE, eventType: "platform.member.role_changed" };
+    const { pool } = makePool([
+      { id: "row-3", event_id: "evt-3", event_type: "platform.member.role_changed", payload },
+    ]);
+    const relay = new OutboxRelayService(pool as never);
+    expect(await relay.relayOnce()).toBe(1);
+    expect(createdQueueNames).toEqual(["factorymesh-bff-events"]);
+    expect(mockAdd).toHaveBeenCalledWith("platform.member.role_changed", payload, {
+      jobId: "evt-3",
+    });
+    await relay.onModuleDestroy();
+  });
+
+  it("routes orders.order.confirmed to the inventory queue", async () => {
+    // Per-service routing (contracts queueForEventType): the confirm
+    // event belongs to inventory. It used to go to the shared queue,
+    // where an idle worker could win the race for every forwarded job
+    // and starve the handler (observed 07/12: a saga event bounced 50
+    // times and was lost).
+    createdQueueNames.length = 0;
+    mockAdd.mockClear();
+    const { pool } = makePool([
+      { id: "row-9", event_id: "evt-9", event_type: "orders.order.confirmed", payload: ENVELOPE },
+    ]);
+    const relay = new OutboxRelayService(pool as never);
+    expect(await relay.relayOnce()).toBe(1);
+    expect(createdQueueNames).toEqual(["factorymesh-inventory-events"]);
+    expect(mockAdd).toHaveBeenCalledWith("orders.order.confirmed", ENVELOPE, { jobId: "evt-9" });
+    await relay.onModuleDestroy();
+  });
+
+  it("routes handler-less types to the shared queue", async () => {
+    createdQueueNames.length = 0;
+    mockAdd.mockClear();
+    const { pool } = makePool([
+      {
+        id: "row-10",
+        event_id: "evt-10",
+        event_type: "purchasing.receipt.qc_passed",
+        payload: ENVELOPE,
+      },
+    ]);
+    const relay = new OutboxRelayService(pool as never);
+    expect(await relay.relayOnce()).toBe(1);
+    expect(createdQueueNames).toEqual(["factorymesh-events"]);
+    expect(mockAdd).toHaveBeenCalledWith("purchasing.receipt.qc_passed", ENVELOPE, {
+      jobId: "evt-10",
+    });
     await relay.onModuleDestroy();
   });
 });

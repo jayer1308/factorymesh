@@ -61,3 +61,5 @@ export * from "./orders.js";
 export * from "./saga.js";
 export * from "./finance.js";
 export * from "./inventory.js";
+export * from "./purchasing.js";
+export * from "./manufacturing.js";

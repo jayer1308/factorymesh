@@ -5,15 +5,20 @@ import { RedisConnection, createNodeRedisClient } from "bullmq";
 import {
   EventEnvelopeSchema,
   FORWARD_DELAY_MS,
+  INVENTORY_EVENTS_QUEUE,
   KNOWN_EVENT_TYPES,
   MAX_FORWARD_HOPS,
+  queueForEventType,
 } from "@factorymesh/contracts";
 import { OrderConfirmedPayloadSchema, SagaCompensatePayloadSchema } from "@factorymesh/contracts";
 import type { InventoryService, ReserveForOrderResult } from "./inventory.service";
-import { EVENTS_QUEUE } from "./outbox-relay.service";
+
+/** Queue this consumer listens on: only the inventory service's events. */
+export const EVENTS_QUEUE = INVENTORY_EVENTS_QUEUE;
 
 /**
- * BullMQ consumer for the `factorymesh-events` queue (inventory side).
+ * BullMQ consumer for the inventory service (its own queue
+ * `factorymesh-inventory-events`).
  *
  * Handles: orders.order.confirmed (reserve every line, all-or-nothing)
  * and orders.saga.compensate (release named reservations).
@@ -21,8 +26,8 @@ import { EVENTS_QUEUE } from "./outbox-relay.service";
  * already applied by the publisher (the sweeper expires first, then
  * publishes), and the announcement belongs to the orders service,
  * which reconciles its lines. Exactly one service handles each event
- * type — a shared queue delivers each job once, so a second handler
- * would starve the first.
+ * type — the relay routes each type straight to its handler's queue,
+ * so this worker only ever receives events it handles.
  *
  * Safety rules (CHK-4 pattern, M1 BFF consumer):
  *  - dedup via Redis SET `processed-events` (eventId, 24h TTL);
@@ -31,17 +36,15 @@ import { EVENTS_QUEUE } from "./outbox-relay.service";
  *    logged and THROWN (BullMQ moves it to the failed set) with NO
  *    state change and WITHOUT being marked processed.
  *
- * Competing consumers: every M2 service runs a Worker on the SAME
- * queue, and BullMQ delivers each job to exactly ONE worker. An event
- * meant for the orders service can therefore land on THIS worker, and
- * vice versa. Throwing it (the M1 rule) would silently lose the event
- * and stall the saga. So a KNOWN event type this service does not
- * handle is FORWARDED, not failed: it is re-queued as a fresh job
- * (new jobId, same envelope/eventId, hop counter bumped, 2s delay)
- * until it lands on the worker that handles it. Truly unknown types
- * still go to the failed set. Every M2 consumer adopts the same
- * forward rule — a worker that throws foreign events breaks the saga
- * for everyone. (Coordinator reconciliation point.)
+ * Competing consumers: the relay routes each event type to its
+ * handler's queue, so a foreign event should never land here. If one
+ * does (a misrouted publish), it is FORWARDED directly to its
+ * handler's queue (queueForEventType), not failed and never back onto
+ * a shared queue: on a shared queue an idle worker can re-grab a
+ * forwarded job and starve the handler (observed 07/12: a saga event
+ * bounced 50 times and was lost). Truly unknown types still go to the
+ * failed set. Every consumer adopts the same forward rule — a worker
+ * that throws foreign events breaks the saga for everyone.
  */
 
 export const PROCESSED_EVENTS_KEY = "processed-events";
@@ -269,7 +272,21 @@ export async function startEventsConsumer(options: StartConsumerOptions): Promis
     };
     clientFactoryInstalled = true;
   }
-  const queue = new Queue(EVENTS_QUEUE, { connection: createNodeRedisClient(client) });
+  // This service listens on its OWN queue; the relay routes each event
+  // type to its handler's queue, so this worker only ever receives
+  // events it handles. A foreign event (misrouted) is forwarded
+  // directly to its handler's queue (queueForEventType) — never back
+  // onto a shared queue, where an idle worker could re-grab it and
+  // starve the handler (the 50-hop loss observed 07/12).
+  const queues = new Map<string, Queue>();
+  const getQueue = (queueName: string): Queue => {
+    let queue = queues.get(queueName);
+    if (!queue) {
+      queue = new Queue(queueName, { connection: createNodeRedisClient(client) });
+      queues.set(queueName, queue);
+    }
+    return queue;
+  };
   const worker = new Worker(
     EVENTS_QUEUE,
     async (job) => {
@@ -281,7 +298,10 @@ export async function startEventsConsumer(options: StartConsumerOptions): Promis
             typeof jobData === "object" && jobData !== null
               ? { ...(jobData as Record<string, unknown>), _forwardHops: hops }
               : jobData;
-          await queue.add(jobName, data, { jobId: randomUUID(), delay: FORWARD_DELAY_MS });
+          await getQueue(queueForEventType(jobName)).add(jobName, data, {
+            jobId: randomUUID(),
+            delay: FORWARD_DELAY_MS,
+          });
         },
         logger,
       });

@@ -14,7 +14,7 @@ re-check locally once the coordinator has loaded the images).
 | PostgreSQL                        | 17.7           | postgres:17.7                                | sha256:2006493727bd5277eece187319af1ef82b4cf82cf4fc1ed00da0775b646ac2a4 | Docker Hub API, 2026-12-03   |
 | Redis                             | 8.2.2          | redis:8.2.2                                  | sha256:4521b581dbddea6e7d81f8fe95ede93f5648aaa66a9dacd581611bf6fe7527bd | Docker Hub API, 2026-12-03   |
 | Mosquitto                         | 2.0.23         | eclipse-mosquitto:2.0.23                     | sha256:6a332cc7a8dbe011cbc076180cbb76b37c6f0f55809682ea08e7980ef0112ad9 | Docker Hub API, 2026-12-03   |
-| Keycloak                          | 26.8.2         | keycloak/keycloak:26.8.2                     | sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3 | Docker Hub API, 2026-12-03   |
+| Keycloak                          | 26.8.2         | keycloak/keycloak:26.8.2                     | sha256:b12c63c23040beff917078db3d32acfefae21383dc96362cd4b47dd7a9e3ec43 | Docker Hub API, 2026-12-07   |
 | Mailpit                           | v1.34.1        | axllent/mailpit:v1.34.1                      | sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d | Docker Hub API, 2026-12-03   |
 | OpenTelemetry Collector (contrib) | 0.166.0        | otel/opentelemetry-collector-contrib:0.166.0 | sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f | Docker Hub API, 2026-12-03   |
 | Prometheus                        | v3.16.0        | prom/prometheus:v3.16.0                      | sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06 | Docker Hub API, 2026-12-03   |

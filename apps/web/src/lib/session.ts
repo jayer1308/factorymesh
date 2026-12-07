@@ -49,6 +49,9 @@ export function useSelectTenant() {
       void queryClient.invalidateQueries({ queryKey: ["quotes"] });
       void queryClient.invalidateQueries({ queryKey: ["orders"] });
       void queryClient.invalidateQueries({ queryKey: ["demands"] });
+      void queryClient.invalidateQueries({ queryKey: ["prs"] });
+      void queryClient.invalidateQueries({ queryKey: ["pos"] });
+      void queryClient.invalidateQueries({ queryKey: ["qc-audit"] });
     },
   });
 }
@@ -109,6 +112,48 @@ export function canAdminSales(me: AuthMeResponse | undefined): boolean {
   }
   const role = selectedRole(me);
   return role === "company_admin";
+}
+
+/**
+ * M3 purchasing roles (coordinator contract, M3): the `purchasing`
+ * role + company_admin create PRs and receive/cancel POs; approving a
+ * PR is company_admin + `approver`; incoming QC (inspections, decide,
+ * disposition) is the `quality` role + company_admin; executive and
+ * every other role are read-only. platform_admin keeps full access
+ * (M1 model). NOTE: no purchasing/quality/approver demo user exists
+ * in the realm yet (7 users only, M1 contract), so in practice
+ * company_admin (owner-t1) drives these flows until W1 adds them.
+ */
+export function canCreatePurchasing(me: AuthMeResponse | undefined): boolean {
+  if (me?.isPlatformAdmin) {
+    return true;
+  }
+  const role = selectedRole(me);
+  return role === "purchasing" || role === "company_admin";
+}
+
+export function canApprovePurchasing(me: AuthMeResponse | undefined): boolean {
+  if (me?.isPlatformAdmin) {
+    return true;
+  }
+  const role = selectedRole(me);
+  return role === "company_admin" || role === "approver";
+}
+
+export function canReceivePurchasing(me: AuthMeResponse | undefined): boolean {
+  if (me?.isPlatformAdmin) {
+    return true;
+  }
+  const role = selectedRole(me);
+  return role === "purchasing" || role === "warehouse" || role === "company_admin";
+}
+
+export function canInspectQc(me: AuthMeResponse | undefined): boolean {
+  if (me?.isPlatformAdmin) {
+    return true;
+  }
+  const role = selectedRole(me);
+  return role === "quality" || role === "company_admin";
 }
 
 export function selectedTenantName(me: AuthMeResponse | undefined): string | undefined {

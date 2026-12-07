@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
 import { Queue } from "bullmq";
 import type { Pool } from "pg";
+import { queueForEventType } from "@factorymesh/contracts";
 import { PG_POOL } from "./platform.service";
 
 export const EVENTS_QUEUE = "factorymesh-events";
@@ -12,12 +13,22 @@ const RELAY_INTERVAL_MS = 2000;
  * A publish failure leaves the row unpublished for the next tick — the
  * relay never loses an event and never crashes the service when Redis
  * is down (it logs once until Redis recovers).
+ *
+ * Routing: each event type goes to its handling service's queue
+ * (queueForEventType, contracts). The BFF's own events
+ * (`platform.member.*`) go to the dedicated BFF queue: the BFF
+ * handles just two rare types, so its worker is idle ~always — on a
+ * shared queue it wins the race for every re-queued (forwarded) job
+ * and starves the handling worker (observed 07/12: an
+ * `orders.order.confirmed` event bounced 50 times, the BFF forwarded
+ * 38 of them, hit the hop cap and was lost). The same livelock can
+ * hit any idle worker, so ALL types are routed, not just the BFF's.
  */
 @Injectable()
 export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(OutboxRelayService.name);
   private timer: NodeJS.Timeout | null = null;
-  private queue: Queue | null = null;
+  private queues = new Map<string, Queue>();
   private redisDownLogged = false;
   private running = false;
 
@@ -39,10 +50,10 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       clearInterval(this.timer);
       this.timer = null;
     }
-    if (this.queue) {
-      await this.queue.close().catch(() => undefined);
-      this.queue = null;
+    for (const queue of this.queues.values()) {
+      await queue.close().catch(() => undefined);
     }
+    this.queues.clear();
   }
 
   /** One relay tick: publish every unpublished row, oldest first. */
@@ -59,7 +70,6 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       let published = 0;
       for (const row of rows) {
         try {
-          const queue = this.getQueue();
           const payload =
             typeof row.payload === "string" ? JSON.parse(row.payload as string) : row.payload;
           // The job name is the event type, and it lives in the event_type
@@ -67,6 +77,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
           // it from the payload always fell back to "platform.event" and the
           // BFF consumer rejected every real event as an unknown type.
           const jobName = (row.event_type as string) || payload?.eventType || "platform.event";
+          const queue = this.getQueueFor(jobName);
           await queue.add(jobName, payload, {
             jobId: row.event_id as string,
           });
@@ -92,18 +103,25 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private getQueue(): Queue {
-    if (!this.queue) {
+  /** Each event type goes to its handling service's queue (contracts). */
+  private getQueueFor(jobName: string): Queue {
+    return this.getQueue(queueForEventType(jobName));
+  }
+
+  private getQueue(queueName: string): Queue {
+    let queue = this.queues.get(queueName);
+    if (!queue) {
       const url = process.env.REDIS_URL ?? "redis://localhost:6379";
-      this.queue = new Queue(EVENTS_QUEUE, { connection: parseRedisUrl(url) });
-      this.queue.on("error", (err: Error) => {
+      queue = new Queue(queueName, { connection: parseRedisUrl(url) });
+      queue.on("error", (err: Error) => {
         if (!this.redisDownLogged) {
           this.logger.warn(`BullMQ queue error: ${err.message}`);
           this.redisDownLogged = true;
         }
       });
+      this.queues.set(queueName, queue);
     }
-    return this.queue;
+    return queue;
   }
 }
 

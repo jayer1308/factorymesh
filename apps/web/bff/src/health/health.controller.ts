@@ -17,6 +17,7 @@ const SERVICE_TARGETS: ServiceTarget[] = [
     defaultUrl: "http://localhost:3003",
   },
   { name: "finance", envVar: "FINANCE_URL", defaultUrl: "http://localhost:3004" },
+  { name: "purchasing", envVar: "PURCHASING_URL", defaultUrl: "http://localhost:3009" },
   { name: "telemetry", envVar: "TELEMETRY_URL", defaultUrl: "http://localhost:3005" },
 ];
 

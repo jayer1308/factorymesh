@@ -8,6 +8,7 @@ afterEach(() => {
   delete process.env.INVENTORY_URL;
   delete process.env.MANUFACTURING_URL;
   delete process.env.FINANCE_URL;
+  delete process.env.PURCHASING_URL;
   delete process.env.TELEMETRY_URL;
 });
 
@@ -21,7 +22,7 @@ describe("HealthController", () => {
     });
   });
 
-  it("aggregates ok/unreachable across the 6 services in parallel", async () => {
+  it("aggregates ok/unreachable across the 7 services in parallel", async () => {
     const controller = new HealthController();
     vi.stubGlobal(
       "fetch",
@@ -39,13 +40,14 @@ describe("HealthController", () => {
       }),
     );
     const result = await controller.getServicesHealth();
-    expect(result.services).toHaveLength(6);
+    expect(result.services).toHaveLength(7);
     expect(result.services.map((s) => s.name)).toEqual([
       "platform",
       "orders",
       "inventory",
       "manufacturing",
       "finance",
+      "purchasing",
       "telemetry",
     ]);
     const byName = Object.fromEntries(result.services.map((s) => [s.name, s]));

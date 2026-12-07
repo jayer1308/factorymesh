@@ -4,20 +4,34 @@ import { createClient } from "redis";
 import type { RedisClient } from "../session-store.js";
 import { RedisConnection, createNodeRedisClient } from "bullmq";
 import {
+  BFF_EVENTS_QUEUE,
+  BFF_EVENT_TYPES,
   EventEnvelopeSchema,
   FORWARD_DELAY_MS,
   KNOWN_EVENT_TYPES,
   MAX_FORWARD_HOPS,
+  queueForEventType,
 } from "@factorymesh/contracts";
 
 /**
- * BullMQ consumer for the `factorymesh-events` queue.
+ * BullMQ consumer for the BFF's own queue (`factorymesh-bff-events`).
  *
  * The platform relay publishes one BullMQ job per event; the JOB NAME
  * is the event type (e.g. `platform.member.revoked`) and the job data
  * is the contracts EventEnvelope. On `platform.member.revoked` the
  * consumer destroys every session of that user (via the Redis
  * `user-sessions:<userId>` index) so the revocation bites immediately.
+ *
+ * The BFF listens on its OWN queue, not the shared `factorymesh-events`
+ * queue: it handles just two rare event types, so its worker is idle
+ * ~always, and on the shared queue an idle worker wins the race for
+ * every re-queued (forwarded) job — it grabs the job, forwards it, and
+ * grabs it again, starving the handling worker (observed 07/12: an
+ * `orders.order.confirmed` event bounced 50 times, the BFF forwarded
+ * 38 of them, hit the hop cap and was lost, stalling the order saga).
+ * A foreign event that ever lands here is forwarded directly to its
+ * handler's queue (queueForEventType) — never to the shared queue,
+ * which no longer has any consumer.
  *
  * Safety rules (CHK-4):
  *  - dedup via Redis SET `processed-events` (eventId, 24h TTL);
@@ -26,17 +40,19 @@ import {
  *    logged and THROWN (BullMQ moves it to the failed set) with NO
  *    state change and WITHOUT being marked processed.
  *  - a KNOWN event type this service does not handle is FORWARDED
- *    (re-queued with a fresh jobId, hop counter bumped, 2s delay),
- *    never failed: BullMQ delivers each job to exactly one worker on
- *    the shared queue, so an M2 saga event landing here must reach its
+ *    directly to its handling service's queue (queueForEventType),
+ *    never failed: a foreign event landing here must reach its
  *    handler. Truly unknown types still go to the failed set.
  */
 
-export const EVENTS_QUEUE = "factorymesh-events";
+/** Queue this consumer listens on: only the BFF's own events. */
+export const EVENTS_QUEUE = BFF_EVENTS_QUEUE;
+/** Shared queue a foreign event is forwarded to (its handler lives there). */
+export const SHARED_EVENTS_QUEUE = "factorymesh-events";
 export const PROCESSED_EVENTS_KEY = "processed-events";
 export const PROCESSED_EVENTS_TTL_SECONDS = 24 * 60 * 60;
 
-export const SUPPORTED_EVENT_TYPES = ["platform.member.revoked", "platform.member.role_changed"];
+export const SUPPORTED_EVENT_TYPES = BFF_EVENT_TYPES;
 export const SUPPORTED_EVENT_VERSIONS = [1];
 
 export interface ConsumerRedis {
@@ -129,7 +145,7 @@ export async function processFactoryMeshEvent(
     throw new Error("Event payload type does not match job name");
   }
   if (
-    !SUPPORTED_EVENT_TYPES.includes(jobName) &&
+    !(SUPPORTED_EVENT_TYPES as readonly string[]).includes(jobName) &&
     !(KNOWN_EVENT_TYPES as readonly string[]).includes(jobName)
   ) {
     logger.error(`[events] unknown event type ${jobName} for ${envelope.eventId}`);
@@ -138,7 +154,7 @@ export async function processFactoryMeshEvent(
 
   // A known event for another service: forward it, do not fail it and
   // do not mark it processed (the handling worker marks it).
-  if (!SUPPORTED_EVENT_TYPES.includes(jobName)) {
+  if (!(SUPPORTED_EVENT_TYPES as readonly string[]).includes(jobName)) {
     if (forwardHops >= MAX_FORWARD_HOPS) {
       logger.error(
         `[events] ${envelope.eventId} (${jobName}) forwarded ${forwardHops} times, giving up`,
@@ -218,7 +234,19 @@ export async function startEventsConsumer(options: StartConsumerOptions): Promis
     };
     clientFactoryInstalled = true;
   }
-  const queue = new Queue(EVENTS_QUEUE, { connection: createNodeRedisClient(client) });
+  // Foreign events are forwarded directly to their handler's queue
+  // (queueForEventType) — never back onto this queue (they would loop
+  // here forever with no handler to claim them) and never onto the
+  // shared queue, which has no consumer anymore.
+  const queues = new Map<string, Queue>();
+  const getQueue = (queueName: string): Queue => {
+    let queue = queues.get(queueName);
+    if (!queue) {
+      queue = new Queue(queueName, { connection: createNodeRedisClient(client) });
+      queues.set(queueName, queue);
+    }
+    return queue;
+  };
   const worker = new Worker(
     EVENTS_QUEUE,
     async (job) => {
@@ -230,7 +258,10 @@ export async function startEventsConsumer(options: StartConsumerOptions): Promis
             typeof jobData === "object" && jobData !== null
               ? { ...(jobData as Record<string, unknown>), _forwardHops: hops }
               : jobData;
-          await queue.add(jobName, data, { jobId: randomUUID(), delay: FORWARD_DELAY_MS });
+          await getQueue(queueForEventType(jobName)).add(jobName, data, {
+            jobId: randomUUID(),
+            delay: FORWARD_DELAY_MS,
+          });
         },
         logger,
       });

@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// FactoryMesh M1+M2 — deterministic demo seed.
+// FactoryMesh M1+M2+M3 — deterministic demo seed.
 //
 // Seeds the org/catalog slice of the assignment §10 demo profile (M1:
 // 3 tenants, org tree, memberships, partners, items incl. FM-01 and the
 // FM-01 BOM v1) plus the M2 sales slice (quotes, orders in varied states,
 // FM-01 stock 120 on hand in KHO-01, a live reservation, a contention
-// fixture of 10 FM-02 units). Plain node + `pg`, no other dependencies.
+// fixture of 10 FM-02 units) plus the M3 purchasing slice (PRs, POs and
+// receipts for FM-01). Plain node + `pg`, no other dependencies.
 // Deterministic + idempotent: every row is looked up by its unique key
 // first and only inserted when missing (or updated in place without
 // touching its id), so the script is safe to run multiple times AND safe
@@ -20,6 +21,7 @@
 //   ORDERS_DATABASE_URL        postgres://orders_user:orders-demo@localhost:5432/orders_db
 //   INVENTORY_DATABASE_URL     postgres://inventory_user:inventory-demo@localhost:5432/inventory_db
 //   MANUFACTURING_DATABASE_URL postgres://manufacturing_user:manufacturing-demo@localhost:5432/manufacturing_db
+//   PURCHASING_DATABASE_URL    postgres://purchasing_user:purchasing-demo@localhost:5432/purchasing_db
 //
 // Demo-only credentials and data. Never put real secrets here.
 //
@@ -177,6 +179,13 @@ const DATABASES = [
       "postgres://manufacturing_user:manufacturing-demo@localhost:5432/manufacturing_db",
     ),
   },
+  {
+    key: "purchasing",
+    url: dbUrl(
+      "PURCHASING_DATABASE_URL",
+      "postgres://purchasing_user:purchasing-demo@localhost:5432/purchasing_db",
+    ),
+  },
 ];
 
 function usage() {
@@ -185,18 +194,19 @@ function usage() {
       "\n" +
       "Seeds the deterministic M1 demo data (3 tenants, org tree, memberships,\n" +
       "partners, items incl. FM-01, FM-01 BOM v1) plus the M2 sales slice\n" +
-      "(quotes, orders, FM-01 stock 120 on hand in KHO-01). Idempotent:\n" +
+      "(quotes, orders, FM-01 stock 120 on hand in KHO-01) plus the M3\n" +
+      "purchasing slice (PRs, POs and receipts for FM-01). Idempotent:\n" +
       "safe to re-run.\n" +
       "\n" +
       "  --dry-run   Validate arguments/env and print what would be seeded,\n" +
       "              without connecting to any database.\n" +
       "  --only=a,b  Seed only the named databases (platform, orders,\n" +
-      "              inventory, manufacturing). Default: all four.\n" +
+      "              inventory, manufacturing, purchasing). Default: all five.\n" +
       "  --help      Show this help.\n" +
       "\n" +
       "Database URLs come from PLATFORM_DATABASE_URL, ORDERS_DATABASE_URL,\n" +
-      "INVENTORY_DATABASE_URL and MANUFACTURING_DATABASE_URL (defaults match\n" +
-      "the compose demo passwords).",
+      "INVENTORY_DATABASE_URL, MANUFACTURING_DATABASE_URL and\n" +
+      "PURCHASING_DATABASE_URL (defaults match the compose demo passwords).",
   );
 }
 
@@ -209,7 +219,7 @@ function parseArgs(argv) {
         .slice("--only=".length)
         .split(",")
         .map((s) => s.trim());
-      const known = ["platform", "orders", "inventory", "manufacturing"];
+      const known = ["platform", "orders", "inventory", "manufacturing", "purchasing"];
       for (const key of opts.only) {
         if (!known.includes(key)) {
           console.error(`Unknown database in --only: ${key} (expected one of ${known.join(", ")})`);
@@ -299,6 +309,91 @@ function salesPlan() {
     reserved,
   }));
   return { quotes, orders, stock };
+}
+
+// ---------------------------------------------------------------------------
+// M3 purchasing slice (coordinator contract — frozen).
+//
+// PRs: [tenantId, code, supplierCode, status, requestedByKey, lines:
+//   [itemCode, qty, unitPrice]]. POs: [tenantId, code, prCode,
+//   supplierCode, status, lines: [itemCode, qtyOrdered, qtyReceived,
+//   qtyQcPassed, qtyQcFailed, qtyCancelled, unitPrice]]. Receipts:
+//   [tenantId, code, poCode, warehouseCode, status, lines: [itemCode,
+//   qtyReceived, qtyQcPassed, qtyQcFailed, qcResult]].
+//
+// Table/column names are exactly the purchasing migration's
+// (services/purchasing/drizzle/0001_init.sql): purchase_requisitions,
+// pr_lines, purchase_orders, po_lines, receipts, receipt_lines.
+// Supplier ids resolve from the orders DB partners table (NCC-01/02
+// are the supplier master data); item ids from the inventory DB;
+// warehouse ids from the platform DB — same cross-DB lookup pattern
+// as seedSalesOrders / seedManufacturing.
+//
+// NOTE on stock: the seeded receipt (RC-001, 20 FM-01 QC-passed) does
+// NOT adjust inventory stock rows. The M2 stock fixture (FM-01 120 on
+// hand / 22 reserved in KHO-01) stays authoritative; the purchasing
+// slice is a record of the flow (PR approved -> PO partially received
+// -> receipt inspected), not a second stock ledger. The m3-seed suite
+// asserts the PR/PO quantities via the API, never stock totals.
+// ---------------------------------------------------------------------------
+const PURCHASE_REQUISITIONS = [
+  [T1, "PR-001", "NCC-01", "approved", "ownerT1", [["FM-01", 50, 1400000]]],
+  [T1, "PR-002", "NCC-02", "draft", "ownerT1", [["FM-02", 10, 900000]]],
+  [T2, "PR-001", "NCC-01", "draft", "ownerT2", [["FM-01", 5, 1400000]]],
+];
+const PURCHASE_ORDERS = [
+  [T1, "PO-001", "PR-001", "NCC-01", "partially_received", [["FM-01", 50, 20, 20, 0, 0, 1400000]]],
+];
+const RECEIPTS = [[T1, "RC-001", "PO-001", "KHO-01", "inspected", [["FM-01", 20, 20, 0, "pass"]]]];
+
+/** Structured purchasing plan (pure: shared by dry-run, the seeders and unit tests). */
+function purchasingPlan() {
+  const prs = PURCHASE_REQUISITIONS.map(
+    ([tenantId, code, supplierCode, status, requestedByKey, lines]) => ({
+      tenantId,
+      code,
+      supplierCode,
+      status,
+      requestedByKey,
+      lines: lines.map(([itemCode, qty, unitPrice]) => ({ itemCode, qty, unitPrice })),
+      totalAmount: lines.reduce((sum, [, qty, unitPrice]) => sum + qty * unitPrice, 0),
+    }),
+  );
+  const pos = PURCHASE_ORDERS.map(([tenantId, code, prCode, supplierCode, status, lines]) => ({
+    tenantId,
+    code,
+    prCode,
+    supplierCode,
+    status,
+    lines: lines.map(([itemCode, ordered, received, qcPassed, qcFailed, cancelled, unitPrice]) => ({
+      itemCode,
+      ordered,
+      received,
+      qcPassed,
+      qcFailed,
+      cancelled,
+      unitPrice,
+    })),
+    totalAmount: lines.reduce(
+      (sum, [, ordered, , , , , unitPrice]) => sum + ordered * unitPrice,
+      0,
+    ),
+  }));
+  const receipts = RECEIPTS.map(([tenantId, code, poCode, warehouseCode, status, lines]) => ({
+    tenantId,
+    code,
+    poCode,
+    warehouseCode,
+    status,
+    lines: lines.map(([itemCode, received, qcPassed, qcFailed, qcResult]) => ({
+      itemCode,
+      received,
+      qcPassed,
+      qcFailed,
+      qcResult,
+    })),
+  }));
+  return { prs, pos, receipts };
 }
 
 // Planned rows (shared by dry-run output and the real seed).
@@ -856,6 +951,285 @@ async function seedSalesInventory(client, Client) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// M3 purchasing seeders.
+// ---------------------------------------------------------------------------
+
+// Columns the seed needs, per purchasing table (purchasing 0001_init.sql).
+const PURCHASING_COLUMNS = {
+  purchase_requisitions: [
+    "id",
+    "tenant_id",
+    "supplier_id",
+    "code",
+    "status",
+    "requested_by",
+    "approved_by",
+    "total_amount",
+  ],
+  pr_lines: ["id", "pr_id", "item_id", "item_code", "qty", "unit_price", "line_total"],
+  purchase_orders: ["id", "tenant_id", "pr_id", "supplier_id", "code", "status", "total_amount"],
+  po_lines: [
+    "id",
+    "po_id",
+    "pr_line_id",
+    "item_id",
+    "item_code",
+    "qty_ordered",
+    "qty_received",
+    "qty_qc_passed",
+    "qty_qc_failed",
+    "qty_cancelled",
+    "unit_price",
+    "line_total",
+  ],
+  receipts: ["id", "tenant_id", "po_id", "code", "status"],
+  receipt_lines: [
+    "id",
+    "receipt_id",
+    "po_line_id",
+    "item_id",
+    "warehouse_id",
+    "qty_received",
+    "qty_qc_passed",
+    "qty_qc_failed",
+    "qty_disposed",
+    "qc_result",
+    "disposition",
+    "decided_by",
+    "reason",
+  ],
+};
+
+async function seedPurchasing(client, Client) {
+  const state = await assertSalesTables(client, PURCHASING_COLUMNS);
+  if (state === "absent") {
+    console.log("  purchasing: tables not present (pre-M3 DB) — skipping purchasing slice");
+    return "skipped";
+  }
+  // Supplier ids live in the ORDERS database (partners), item ids in
+  // the INVENTORY database, warehouse ids in the PLATFORM database
+  // (same cross-DB lookup pattern as seedManufacturing).
+  const ordersUrl = DATABASES.find((d) => d.key === "orders")?.url;
+  const inventoryUrl = DATABASES.find((d) => d.key === "inventory")?.url;
+  const platformUrl = DATABASES.find((d) => d.key === "platform")?.url;
+  if (!ordersUrl || !inventoryUrl || !platformUrl) {
+    throw new Error("seed orders/inventory/platform database URL missing");
+  }
+  const ord = new Client({ connectionString: ordersUrl });
+  const inv = new Client({ connectionString: inventoryUrl });
+  const plat = new Client({ connectionString: platformUrl });
+  await ord.connect();
+  await inv.connect();
+  await plat.connect();
+  const supplierIds = new Map();
+  const itemIds = new Map();
+  let kho01Id;
+  try {
+    for (const [tenantId, code] of [
+      [T1, "NCC-01"],
+      [T1, "NCC-02"],
+      [T2, "NCC-01"],
+    ]) {
+      supplierIds.set(`${tenantId}:${code}`, await partnerId(ord, tenantId, code));
+    }
+    for (const code of ["FM-01", "FM-02"]) {
+      itemIds.set(code, await itemId(inv, T1, code));
+    }
+    kho01Id = await warehouseId(plat, T1, "KHO-01");
+  } finally {
+    await ord.end();
+    await inv.end();
+    await plat.end();
+  }
+  const planned = purchasingPlan();
+  const prIds = new Map(); // `${tenantId}:${code}` -> actual id
+  const prLineIds = new Map(); // `${prId}:${itemCode}` -> actual id
+  for (const pr of planned.prs) {
+    const supplier = supplierIds.get(`${pr.tenantId}:${pr.supplierCode}`);
+    const requestedBy = USERS[pr.requestedByKey];
+    const approvedBy = pr.status === "draft" ? null : USERS.ownerT1;
+    const id = await upsertRow(client, {
+      keySql: "SELECT id FROM purchase_requisitions WHERE tenant_id = $1 AND code = $2",
+      keyParams: [pr.tenantId, pr.code],
+      insertSql:
+        "INSERT INTO purchase_requisitions (id, tenant_id, supplier_id, code, status, requested_by, approved_by, total_amount) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+      insertParams: [
+        deterministicUuid(`pr:${pr.tenantId}:${pr.code}`),
+        pr.tenantId,
+        supplier,
+        pr.code,
+        pr.status,
+        requestedBy,
+        approvedBy,
+        pr.totalAmount,
+      ],
+      updateSql:
+        "UPDATE purchase_requisitions SET supplier_id = $1, status = $2, requested_by = $3, approved_by = $4, total_amount = $5 WHERE id = $6",
+      updateParams: [supplier, pr.status, requestedBy, approvedBy, pr.totalAmount],
+    });
+    prIds.set(`${pr.tenantId}:${pr.code}`, id);
+    for (const line of pr.lines) {
+      const lineId = await upsertRow(client, {
+        keySql: "SELECT id FROM pr_lines WHERE pr_id = $1 AND item_id = $2",
+        keyParams: [id, itemIds.get(line.itemCode)],
+        insertSql:
+          "INSERT INTO pr_lines (id, pr_id, item_id, item_code, qty, unit_price, line_total) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        insertParams: [
+          deterministicUuid(`pr-line:${id}:${line.itemCode}`),
+          id,
+          itemIds.get(line.itemCode),
+          line.itemCode,
+          line.qty,
+          line.unitPrice,
+          line.qty * line.unitPrice,
+        ],
+        updateSql: "UPDATE pr_lines SET qty = $1, unit_price = $2, line_total = $3 WHERE id = $4",
+        updateParams: [line.qty, line.unitPrice, line.qty * line.unitPrice],
+      });
+      prLineIds.set(`${id}:${line.itemCode}`, lineId);
+    }
+  }
+  const poIds = new Map(); // `${tenantId}:${code}` -> actual id
+  const poLineIds = new Map(); // `${poId}:${itemCode}` -> actual id
+  for (const po of planned.pos) {
+    const supplier = supplierIds.get(`${po.tenantId}:${po.supplierCode}`);
+    const prId = prIds.get(`${po.tenantId}:${po.prCode}`);
+    const id = await upsertRow(client, {
+      keySql: "SELECT id FROM purchase_orders WHERE tenant_id = $1 AND code = $2",
+      keyParams: [po.tenantId, po.code],
+      insertSql:
+        "INSERT INTO purchase_orders (id, tenant_id, pr_id, supplier_id, code, status, total_amount) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+      insertParams: [
+        deterministicUuid(`po:${po.tenantId}:${po.code}`),
+        po.tenantId,
+        prId,
+        supplier,
+        po.code,
+        po.status,
+        po.totalAmount,
+      ],
+      updateSql:
+        "UPDATE purchase_orders SET pr_id = $1, supplier_id = $2, status = $3, total_amount = $4 WHERE id = $5",
+      updateParams: [prId, supplier, po.status, po.totalAmount],
+    });
+    poIds.set(`${po.tenantId}:${po.code}`, id);
+    for (const line of po.lines) {
+      const lineId = await upsertRow(client, {
+        keySql: "SELECT id FROM po_lines WHERE po_id = $1 AND item_id = $2",
+        keyParams: [id, itemIds.get(line.itemCode)],
+        insertSql:
+          "INSERT INTO po_lines (id, po_id, pr_line_id, item_id, item_code, qty_ordered, qty_received, qty_qc_passed, qty_qc_failed, qty_cancelled, unit_price, line_total) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        insertParams: [
+          deterministicUuid(`po-line:${id}:${line.itemCode}`),
+          id,
+          prLineIds.get(`${prId}:${line.itemCode}`) ?? null,
+          itemIds.get(line.itemCode),
+          line.itemCode,
+          line.ordered,
+          line.received,
+          line.qcPassed,
+          line.qcFailed,
+          line.cancelled,
+          line.unitPrice,
+          line.ordered * line.unitPrice,
+        ],
+        updateSql:
+          "UPDATE po_lines SET qty_ordered = $1, qty_received = $2, qty_qc_passed = $3, qty_qc_failed = $4, qty_cancelled = $5, unit_price = $6, line_total = $7 WHERE id = $8",
+        updateParams: [
+          line.ordered,
+          line.received,
+          line.qcPassed,
+          line.qcFailed,
+          line.cancelled,
+          line.unitPrice,
+          line.ordered * line.unitPrice,
+        ],
+      });
+      poLineIds.set(`${id}:${line.itemCode}`, lineId);
+    }
+  }
+  for (const receipt of planned.receipts) {
+    const poId = poIds.get(`${receipt.tenantId}:${receipt.poCode}`);
+    const id = await upsertRow(client, {
+      keySql: "SELECT id FROM receipts WHERE tenant_id = $1 AND code = $2",
+      keyParams: [receipt.tenantId, receipt.code],
+      insertSql:
+        "INSERT INTO receipts (id, tenant_id, po_id, code, status) VALUES ($1, $2, $3, $4, $5)",
+      insertParams: [
+        deterministicUuid(`receipt:${receipt.tenantId}:${receipt.code}`),
+        receipt.tenantId,
+        poId,
+        receipt.code,
+        receipt.status,
+      ],
+      updateSql: "UPDATE receipts SET po_id = $1, status = $2 WHERE id = $3",
+      updateParams: [poId, receipt.status],
+    });
+    for (const line of receipt.lines) {
+      await upsertRow(client, {
+        keySql: "SELECT id FROM receipt_lines WHERE receipt_id = $1 AND item_id = $2",
+        keyParams: [id, itemIds.get(line.itemCode)],
+        insertSql:
+          "INSERT INTO receipt_lines (id, receipt_id, po_line_id, item_id, warehouse_id, qty_received, qty_qc_passed, qty_qc_failed, qty_disposed, qc_result, disposition, decided_by, reason) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, NULL, NULL, NULL)",
+        insertParams: [
+          deterministicUuid(`receipt-line:${id}:${line.itemCode}`),
+          id,
+          poLineIds.get(`${poId}:${line.itemCode}`),
+          itemIds.get(line.itemCode),
+          kho01Id,
+          line.received,
+          line.qcPassed,
+          line.qcFailed,
+          line.qcResult,
+        ],
+        updateSql:
+          "UPDATE receipt_lines SET qty_received = $1, qty_qc_passed = $2, qty_qc_failed = $3, qc_result = $4 WHERE id = $5",
+        updateParams: [line.received, line.qcPassed, line.qcFailed, line.qcResult],
+      });
+    }
+  }
+  return "seeded";
+}
+
+// Presence-based verification for the seeded purchasing slice (same
+// rule as verifySalesCounts: assert the SEEDED rows exist, never exact
+// table totals).
+async function verifyPurchasingCounts(client) {
+  const count = async (sql, params = []) => {
+    const res = await client.query(sql, params);
+    return Number(res.rows[0].count);
+  };
+  const mustBe = (actual, expected, what) => {
+    if (actual !== expected) {
+      throw new Error(`seed verification failed: expected ${expected} ${what}, got ${actual}`);
+    }
+  };
+  const state = await assertSalesTables(client, PURCHASING_COLUMNS);
+  if (state === "absent") return;
+  const prs = await count(
+    "SELECT COUNT(*) AS count FROM purchase_requisitions WHERE tenant_id = $1 AND code IN ('PR-001','PR-002')",
+    [T1],
+  );
+  const pos = await count(
+    "SELECT COUNT(*) AS count FROM purchase_orders WHERE tenant_id = $1 AND code = 'PO-001'",
+    [T1],
+  );
+  const receipts = await count(
+    "SELECT COUNT(*) AS count FROM receipts WHERE tenant_id = $1 AND code = 'RC-001'",
+    [T1],
+  );
+  const poLines = await count(
+    "SELECT COUNT(*) AS count FROM po_lines l JOIN purchase_orders o ON o.id = l.po_id WHERE o.tenant_id = $1 AND o.code = 'PO-001'",
+    [T1],
+  );
+  console.log(`  purchasing: prs=${prs} pos=${pos} receipts=${receipts} po_lines=${poLines}`);
+  mustBe(prs, 2, "seeded T1 PRs");
+  mustBe(pos, 1, "seeded T1 POs");
+  mustBe(receipts, 1, "seeded T1 receipts");
+  mustBe(poLines, 1, "seeded T1 PO lines");
+}
+
 // Presence-based verification for the seeded sales slice (same rule as
 // verifyCounts: assert the SEEDED rows exist, never exact table totals).
 async function verifySalesCounts(client, key) {
@@ -1026,6 +1400,16 @@ async function main() {
       `  sales stock: FM-01/KHO-01 on_hand=120 reserved=22; FM-02/KHO-01 on_hand=10 reserved=0 (contention fixture)`,
     );
     console.log("  sales reservations: 2 active (DH-001 x10, DH-002 x12)");
+    const purchasing = purchasingPlan();
+    console.log(
+      `  purchasing PRs: ${purchasing.prs.length} (T1 PR-001 approved, PR-002 draft; T2 PR-001 draft)`,
+    );
+    console.log(
+      `  purchasing POs: ${purchasing.pos.length} (T1 PO-001 partially_received, FM-01 50 ordered / 20 received / 20 QC-passed)`,
+    );
+    console.log(
+      `  purchasing receipts: ${purchasing.receipts.length} (T1 RC-001 inspected, FM-01 x20 into KHO-01)`,
+    );
     for (const db of DATABASES) {
       const masked = db.url.replace(/:\/\/[^@]+@/, "://***@");
       console.log(`  ${db.key}: ${masked}`);
@@ -1039,6 +1423,7 @@ async function main() {
     orders: seedOrders,
     inventory: (client) => seedInventory(client, planned),
     manufacturing: (client) => seedManufacturing(client, Client),
+    purchasing: (client) => seedPurchasing(client, Client),
   };
   let Client;
   try {
@@ -1047,12 +1432,24 @@ async function main() {
     console.error("Cannot load the 'pg' package. Run `pnpm install --frozen-lockfile` first.");
     process.exit(1);
   }
+  let purchasingSlice = "seeded";
   for (const db of DATABASES) {
     if (opts.only && !opts.only.includes(db.key)) continue;
     const client = new Client({ connectionString: db.url });
     try {
       await client.connect();
     } catch (err) {
+      // The purchasing database only exists on an M3 stack (W1's
+      // compose + migrations). On a pre-M3 stack the seed must keep
+      // working for the other slices, so a failed purchasing connect
+      // is a warning, not a failure.
+      if (db.key === "purchasing") {
+        console.log(
+          `  purchasing: database unreachable (${db.url.replace(/:\/\/[^@]+@/, "://***@")}) — skipping purchasing slice (pre-M3 stack?)`,
+        );
+        purchasingSlice = "skipped";
+        continue;
+      }
       console.error(
         `Cannot connect to ${db.key} database (${db.url.replace(/:\/\/[^@]+@/, "://***@")}): ${err.message}`,
       );
@@ -1060,7 +1457,10 @@ async function main() {
       process.exit(1);
     }
     try {
-      await seeders[db.key](client);
+      const seederResult = await seeders[db.key](client);
+      if (db.key === "purchasing" && seederResult === "skipped") {
+        purchasingSlice = "skipped";
+      }
       await verifyCounts(client, db.key);
       if (db.key === "orders") {
         await seedSalesOrders(client, Client);
@@ -1070,6 +1470,9 @@ async function main() {
         await seedSalesInventory(client, Client);
         await verifySalesCounts(client, "inventory");
       }
+      if (db.key === "purchasing") {
+        await verifyPurchasingCounts(client);
+      }
     } catch (err) {
       console.error(`Seeding ${db.key} failed: ${err.message}`);
       process.exit(1);
@@ -1078,13 +1481,13 @@ async function main() {
     }
   }
   console.log(
-    "PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present, sales slice seeded)",
+    `PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present, sales slice seeded, purchasing slice ${purchasingSlice})`,
   );
 }
 
 // Exported for unit tests (scripts/seed-demo.test.mjs). Importing this
 // module must NOT run the seed — main() only runs when invoked directly.
-export { deterministicUuid, plan, salesPlan };
+export { deterministicUuid, plan, purchasingPlan, salesPlan };
 
 const invokedAsMain =
   process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);

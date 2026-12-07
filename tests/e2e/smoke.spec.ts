@@ -1,8 +1,16 @@
 import { expect, test } from "@playwright/test";
 
-const SERVICE_NAMES = ["platform", "orders", "inventory", "manufacturing", "finance", "telemetry"];
+const SERVICE_NAMES = [
+  "platform",
+  "orders",
+  "inventory",
+  "manufacturing",
+  "finance",
+  "purchasing",
+  "telemetry",
+];
 
-test("health page lists all 6 services with a status", async ({ page }) => {
+test("health page lists all 7 services with a status", async ({ page }) => {
   const apiResponse = page.waitForResponse(
     (response) =>
       response.url().includes("/api/services/health") && response.request().method() === "GET",
@@ -20,7 +28,7 @@ test("health page lists all 6 services with a status", async ({ page }) => {
 
   // Each row shows a status (Hoạt động or Không kết nối được).
   const statusCells = await page.locator("tbody tr td:nth-child(2)").allTextContents();
-  expect(statusCells).toHaveLength(6);
+  expect(statusCells).toHaveLength(7);
   for (const text of statusCells) {
     expect(["Hoạt động", "Không kết nối được"]).toContain(text.trim());
   }
@@ -29,5 +37,5 @@ test("health page lists all 6 services with a status", async ({ page }) => {
   const response = await apiResponse;
   expect(response.status()).toBe(200);
   const body = await response.json();
-  expect(body.services).toHaveLength(6);
+  expect(body.services).toHaveLength(7);
 });

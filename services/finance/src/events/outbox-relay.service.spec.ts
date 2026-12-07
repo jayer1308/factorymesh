@@ -3,9 +3,14 @@ import { OutboxRelayService } from "./outbox-relay.service";
 
 const mockAdd = vi.fn().mockResolvedValue({ id: "1" });
 const mockClose = vi.fn().mockResolvedValue(undefined);
+/** Queue names the relay constructed (in creation order). */
+const createdQueueNames: string[] = [];
 
 vi.mock("bullmq", () => ({
   Queue: class {
+    constructor(name: string) {
+      createdQueueNames.push(name);
+    }
     on = vi.fn();
     add = mockAdd;
     close = mockClose;
@@ -65,6 +70,36 @@ describe("OutboxRelayService.relayOnce (finance)", () => {
     const relay = new OutboxRelayService(pool as never);
     expect(await relay.relayOnce()).toBe(0);
     expect(mockAdd).not.toHaveBeenCalled();
+    await relay.onModuleDestroy();
+  });
+
+  it("routes finance.payment.paid to the orders queue", async () => {
+    // Per-service routing (contracts queueForEventType): a shared queue
+    // lets an idle worker win the race for every forwarded job and
+    // starve the handler (observed 07/12: a saga event bounced 50
+    // times and was lost). Payment outcomes belong to orders.
+    createdQueueNames.length = 0;
+    mockAdd.mockClear();
+    const { pool } = makePool([
+      { id: "row-1", event_id: "evt-1", event_type: "finance.payment.paid", payload: ENVELOPE },
+    ]);
+    const relay = new OutboxRelayService(pool as never);
+    expect(await relay.relayOnce()).toBe(1);
+    expect(createdQueueNames).toEqual(["factorymesh-orders-events"]);
+    expect(mockAdd).toHaveBeenCalledWith("finance.payment.paid", ENVELOPE, { jobId: "evt-1" });
+    await relay.onModuleDestroy();
+  });
+
+  it("routes finance.payment.failed to the orders queue", async () => {
+    createdQueueNames.length = 0;
+    mockAdd.mockClear();
+    const { pool } = makePool([
+      { id: "row-2", event_id: "evt-2", event_type: "finance.payment.failed", payload: ENVELOPE },
+    ]);
+    const relay = new OutboxRelayService(pool as never);
+    expect(await relay.relayOnce()).toBe(1);
+    expect(createdQueueNames).toEqual(["factorymesh-orders-events"]);
+    expect(mockAdd).toHaveBeenCalledWith("finance.payment.failed", ENVELOPE, { jobId: "evt-2" });
     await relay.onModuleDestroy();
   });
 });

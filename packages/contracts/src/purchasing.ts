@@ -1,0 +1,309 @@
+import { z } from "zod";
+import { QcDispositionSchema } from "./inventory.js";
+
+/**
+ * Purchasing contracts (M3, FactoryMesh brief R-1..R-5).
+ *
+ * Ownership: the Purchasing service owns purchase requisitions (PRs),
+ * purchase orders (POs) and receipts. Manufacturing & Quality owns the
+ * incoming QC inspection (it calls the receipt QC/disposition endpoints
+ * below); Inventory owns stock movements and usable stock — a receipt
+ * lands in QC-hold there (see QcHoldRequestSchema in inventory.ts) and
+ * only becomes usable stock on a QC pass.
+ *
+ * Every record carries its tenant; PO codes are unique per tenant.
+ * Money amounts are numbers (NUMERIC in the DB, mapped to JS numbers
+ * on read); quantities are integers >= 0.
+ */
+
+// --- purchase requisitions ----------------------------------------------
+
+/** PR statuses (M3 state machine). */
+export const PrStatusSchema = z.enum(["draft", "approved", "converted"]);
+export type PrStatus = z.infer<typeof PrStatusSchema>;
+
+/**
+ * Allowed PR transitions. `approve` is draft -> approved; creating a PO
+ * moves approved -> converted. Anything else -> 400 PR_STATE_INVALID.
+ */
+export const PR_TRANSITIONS: Record<PrStatus, readonly PrStatus[]> = {
+  draft: ["approved"],
+  approved: ["converted"],
+  converted: [],
+};
+
+/** True when `to` is a legal transition from `from`. */
+export function isLegalPrTransition(from: PrStatus, to: PrStatus): boolean {
+  return (PR_TRANSITIONS[from] ?? []).includes(to);
+}
+
+export const PrLineSchema = z.object({
+  id: z.string().uuid(),
+  prId: z.string().uuid(),
+  itemId: z.string().uuid(),
+  itemCode: z.string().min(1).optional(),
+  qty: z.number().int().positive(),
+  unitPrice: z.number().nonnegative(),
+  lineTotal: z.number().nonnegative(),
+});
+export type PrLine = z.infer<typeof PrLineSchema>;
+
+export const PurchaseRequisitionSchema = z.object({
+  id: z.string().uuid(),
+  tenantId: z.string().uuid(),
+  supplierId: z.string().uuid(),
+  code: z.string().min(1),
+  status: PrStatusSchema,
+  requestedBy: z.string().min(1),
+  approvedBy: z.string().min(1).nullable(),
+  totalAmount: z.number().nonnegative(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+  lines: z.array(PrLineSchema),
+});
+export type PurchaseRequisition = z.infer<typeof PurchaseRequisitionSchema>;
+
+export const CreatePrLineSchema = z.object({
+  itemId: z.string().uuid(),
+  itemCode: z.string().min(1).optional(),
+  qty: z.number().int().positive(),
+  unitPrice: z.number().nonnegative(),
+});
+export type CreatePrLine = z.infer<typeof CreatePrLineSchema>;
+
+export const CreatePrSchema = z.object({
+  supplierId: z.string().uuid(),
+  requestedBy: z.string().min(1),
+  lines: z.array(CreatePrLineSchema).min(1),
+});
+export type CreatePr = z.infer<typeof CreatePrSchema>;
+
+export const ApprovePrSchema = z.object({
+  approvedBy: z.string().min(1),
+});
+export type ApprovePr = z.infer<typeof ApprovePrSchema>;
+
+// --- purchase orders -----------------------------------------------------
+
+/** PO statuses (M3 state machine). */
+export const PoStatusSchema = z.enum(["open", "partially_received", "fully_received", "cancelled"]);
+export type PoStatus = z.infer<typeof PoStatusSchema>;
+
+/**
+ * One PO line. qtyReceived/qtyQcPassed/qcFailed/qtyCancelled are
+ * maintained by the Purchasing service from its receipts; the stock
+ * itself lives in Inventory (QC-hold until a pass).
+ */
+export const PoLineSchema = z
+  .object({
+    id: z.string().uuid(),
+    poId: z.string().uuid(),
+    prLineId: z.string().uuid().nullable(),
+    itemId: z.string().uuid(),
+    itemCode: z.string().min(1).optional(),
+    qtyOrdered: z.number().int().positive(),
+    qtyReceived: z.number().int().nonnegative(),
+    qtyQcPassed: z.number().int().nonnegative(),
+    qtyQcFailed: z.number().int().nonnegative(),
+    qtyCancelled: z.number().int().nonnegative(),
+    unitPrice: z.number().nonnegative(),
+    lineTotal: z.number().nonnegative(),
+  })
+  .refine((v) => v.qtyReceived + v.qtyCancelled <= v.qtyOrdered, {
+    message: "received + cancelled must not exceed ordered",
+  })
+  .refine((v) => v.qtyQcPassed + v.qtyQcFailed <= v.qtyReceived, {
+    message: "QC-passed + QC-failed must not exceed received",
+  });
+export type PoLine = z.infer<typeof PoLineSchema>;
+
+/** Remaining quantity that may still be received for a line. */
+export function remainingToReceive(line: {
+  qtyOrdered: number;
+  qtyReceived: number;
+  qtyCancelled: number;
+}): number {
+  return line.qtyOrdered - line.qtyReceived - line.qtyCancelled;
+}
+
+export const PurchaseOrderSchema = z.object({
+  id: z.string().uuid(),
+  tenantId: z.string().uuid(),
+  prId: z.string().uuid(),
+  supplierId: z.string().uuid(),
+  code: z.string().min(1),
+  status: PoStatusSchema,
+  totalAmount: z.number().nonnegative(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+  lines: z.array(PoLineSchema),
+});
+export type PurchaseOrder = z.infer<typeof PurchaseOrderSchema>;
+
+export const CreatePoSchema = z.object({
+  prId: z.string().uuid(),
+});
+export type CreatePo = z.infer<typeof CreatePoSchema>;
+
+export const ReceivePoLineSchema = z.object({
+  itemId: z.string().uuid(),
+  qty: z.number().int().positive(),
+  warehouseId: z.string().uuid(),
+});
+export type ReceivePoLine = z.infer<typeof ReceivePoLineSchema>;
+
+export const ReceivePoSchema = z.object({
+  lines: z.array(ReceivePoLineSchema).min(1),
+});
+export type ReceivePo = z.infer<typeof ReceivePoSchema>;
+
+export const CancelPoLineSchema = z.object({
+  itemId: z.string().uuid(),
+  qty: z.number().int().positive(),
+});
+export type CancelPoLine = z.infer<typeof CancelPoLineSchema>;
+
+export const CancelPoSchema = z.object({
+  lines: z.array(CancelPoLineSchema).min(1),
+});
+export type CancelPo = z.infer<typeof CancelPoSchema>;
+
+// --- receipts + incoming QC ----------------------------------------------
+
+/** Receipt statuses (M3). */
+export const ReceiptStatusSchema = z.enum(["pending_qc", "partially_inspected", "inspected"]);
+export type ReceiptStatus = z.infer<typeof ReceiptStatusSchema>;
+
+/** QC outcome of one receipt line. */
+export const ReceiptLineQcResultSchema = z.enum(["pending", "pass", "fail"]);
+export type ReceiptLineQcResult = z.infer<typeof ReceiptLineQcResultSchema>;
+
+/** One received line, in QC-hold until its QC outcome is decided. */
+export const ReceiptLineSchema = z.object({
+  id: z.string().uuid(),
+  receiptId: z.string().uuid(),
+  poLineId: z.string().uuid(),
+  itemId: z.string().uuid(),
+  warehouseId: z.string().uuid(),
+  qtyReceived: z.number().int().positive(),
+  qtyQcPassed: z.number().int().nonnegative(),
+  qtyQcFailed: z.number().int().nonnegative(),
+  qtyDisposed: z.number().int().nonnegative(),
+  qcResult: ReceiptLineQcResultSchema,
+  /** return-to-supplier or scrap; set only after a fail + disposition. */
+  disposition: QcDispositionSchema.nullable(),
+  /** Who decided the QC outcome / disposition (from the request body). */
+  decidedBy: z.string().min(1).nullable(),
+  reason: z.string().min(1).nullable(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type ReceiptLine = z.infer<typeof ReceiptLineSchema>;
+
+export const ReceiptSchema = z.object({
+  id: z.string().uuid(),
+  tenantId: z.string().uuid(),
+  poId: z.string().uuid(),
+  code: z.string().min(1),
+  status: ReceiptStatusSchema,
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+  lines: z.array(ReceiptLineSchema),
+});
+export type Receipt = z.infer<typeof ReceiptSchema>;
+
+export const QcReceiptLineSchema = z.object({
+  receiptLineId: z.string().uuid(),
+  result: z.enum(["pass", "fail"]),
+  reason: z.string().min(1).max(500).optional(),
+});
+export type QcReceiptLine = z.infer<typeof QcReceiptLineSchema>;
+
+/**
+ * POST /receipts/:id/qc body. Applies to the whole received quantity
+ * of each named line (one QC decision per receipt line; split a
+ * receipt into two lines to decide part return / part scrap).
+ */
+export const QcReceiptSchema = z.object({
+  lines: z.array(QcReceiptLineSchema).min(1),
+  decidedBy: z.string().min(1),
+});
+export type QcReceipt = z.infer<typeof QcReceiptSchema>;
+
+export const DispositionReceiptLineSchema = z.object({
+  receiptLineId: z.string().uuid(),
+  disposition: QcDispositionSchema,
+  reason: z.string().min(1).max(500),
+});
+export type DispositionReceiptLine = z.infer<typeof DispositionReceiptLineSchema>;
+
+/**
+ * POST /receipts/:id/disposition body. Applies to the whole failed
+ * quantity of each named line; the line must have failed QC first.
+ */
+export const DispositionReceiptSchema = z.object({
+  lines: z.array(DispositionReceiptLineSchema).min(1),
+  decidedBy: z.string().min(1),
+});
+export type DispositionReceipt = z.infer<typeof DispositionReceiptSchema>;
+
+// --- event payloads (envelope = contracts EventEnvelopeSchema) ----------
+
+/** purchasing.receipt.created v1 (published by the Purchasing service). */
+export const ReceiptCreatedPayloadSchema = z.object({
+  tenantId: z.string().uuid(),
+  poId: z.string().uuid(),
+  receiptId: z.string().uuid(),
+  correlationId: z.string().min(1),
+  lines: z
+    .array(
+      z.object({
+        receiptLineId: z.string().uuid(),
+        itemId: z.string().uuid(),
+        warehouseId: z.string().uuid(),
+        qty: z.number().int().positive(),
+      }),
+    )
+    .min(1),
+});
+export type ReceiptCreatedPayload = z.infer<typeof ReceiptCreatedPayloadSchema>;
+
+/** purchasing.receipt.qc_passed v1 (one event per QC call with a pass). */
+export const ReceiptQcPassedPayloadSchema = z.object({
+  tenantId: z.string().uuid(),
+  poId: z.string().uuid(),
+  receiptId: z.string().uuid(),
+  correlationId: z.string().min(1),
+  decidedBy: z.string().min(1),
+  lines: z
+    .array(
+      z.object({
+        receiptLineId: z.string().uuid(),
+        itemId: z.string().uuid(),
+        qty: z.number().int().positive(),
+      }),
+    )
+    .min(1),
+});
+export type ReceiptQcPassedPayload = z.infer<typeof ReceiptQcPassedPayloadSchema>;
+
+/** purchasing.receipt.disposed v1 (return / scrap decision applied). */
+export const ReceiptDisposedPayloadSchema = z.object({
+  tenantId: z.string().uuid(),
+  poId: z.string().uuid(),
+  receiptId: z.string().uuid(),
+  correlationId: z.string().min(1),
+  decidedBy: z.string().min(1),
+  lines: z
+    .array(
+      z.object({
+        receiptLineId: z.string().uuid(),
+        itemId: z.string().uuid(),
+        qty: z.number().int().positive(),
+        disposition: QcDispositionSchema,
+        reason: z.string().min(1),
+      }),
+    )
+    .min(1),
+});
+export type ReceiptDisposedPayload = z.infer<typeof ReceiptDisposedPayloadSchema>;

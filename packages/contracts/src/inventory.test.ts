@@ -3,6 +3,10 @@ import {
   ConsumeReservationSchema,
   CreateReservationSchema,
   OrderConfirmedPayloadSchema,
+  QcDisposeRequestSchema,
+  QcHoldReceiptSchema,
+  QcHoldRequestSchema,
+  QcReleaseRequestSchema,
   ReservationCreatedPayloadSchema,
   ReservationFailedPayloadSchema,
   ReservationReleasedPayloadSchema,
@@ -83,9 +87,12 @@ describe("inventory contracts", () => {
       warehouseId: WH,
       onHand: 120,
       reserved: 20,
+      qcHold: 15,
       available: 100,
     });
     expect(parsed.available).toBe(100);
+    // QC-hold is not usable: available counts onHand only, never qcHold.
+    expect(parsed.qcHold).toBe(15);
     expect(StockLevelSchema.safeParse({ ...parsed, available: -1 }).success).toBe(false);
   });
 
@@ -101,7 +108,17 @@ describe("inventory contracts", () => {
       correlationId: "corr-1",
       occurredAt: "2026-12-04T09:30:00.000Z",
     };
-    for (const kind of ["receive", "reserve", "release", "ship", "adjust", "expire"]) {
+    for (const kind of [
+      "receive",
+      "reserve",
+      "release",
+      "ship",
+      "adjust",
+      "expire",
+      "qc_hold",
+      "qc_release",
+      "qc_dispose",
+    ]) {
       expect(StockMovementSchema.parse({ ...base, kind }).kind).toBe(kind);
     }
     expect(StockMovementSchema.safeParse({ ...base, kind: "shipped" }).success).toBe(false);
@@ -161,5 +178,41 @@ describe("inventory contracts", () => {
         reason: "expired",
       }).reason,
     ).toBe("expired");
+  });
+
+  it("accepts QC-hold requests and rejects a bad disposition", () => {
+    const hold = { receiptLineId: LINE, itemId: ITEM, warehouseId: WH, qty: 10 };
+    expect(QcHoldRequestSchema.parse(hold).qty).toBe(10);
+    expect(QcHoldRequestSchema.safeParse({ ...hold, qty: 0 }).success).toBe(false);
+    expect(QcReleaseRequestSchema.parse({ receiptLineId: LINE, qty: 4 }).qty).toBe(4);
+    expect(
+      QcDisposeRequestSchema.parse({ receiptLineId: LINE, qty: 6, disposition: "scrap" })
+        .disposition,
+    ).toBe("scrap");
+    expect(
+      QcDisposeRequestSchema.safeParse({ receiptLineId: LINE, qty: 6, disposition: "keep" })
+        .success,
+    ).toBe(false);
+  });
+
+  it("rejects a QC-hold receipt whose outflows exceed the receipt", () => {
+    const base = {
+      id: RES,
+      tenantId: T1,
+      receiptLineId: LINE,
+      itemId: ITEM,
+      warehouseId: WH,
+      qtyReceived: 10,
+      qtyReleased: 0,
+      qtyReturned: 0,
+      qtyScrapped: 0,
+      status: "held",
+      createdAt: "2026-12-07T09:00:00.000Z",
+      updatedAt: "2026-12-07T09:00:00.000Z",
+    };
+    expect(QcHoldReceiptSchema.parse(base).status).toBe("held");
+    expect(QcHoldReceiptSchema.safeParse({ ...base, qtyReleased: 6, qtyScrapped: 5 }).success).toBe(
+      false,
+    );
   });
 });

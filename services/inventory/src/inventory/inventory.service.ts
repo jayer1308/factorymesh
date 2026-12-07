@@ -3,11 +3,16 @@ import { HttpException, HttpStatus, Inject, Injectable, Logger } from "@nestjs/c
 import {
   ConsumeReservationSchema,
   CreateReservationSchema,
+  QcDisposeRequestSchema,
+  QcHoldRequestSchema,
+  QcReleaseRequestSchema,
   ReservationCreatedPayloadSchema,
   ReservationFailedPayloadSchema,
   ReservationReleasedPayloadSchema,
   StockShippedPayloadSchema,
   type OrderConfirmedLine,
+  type QcHoldReceipt,
+  type QcHoldStatus,
   type Reservation,
   type StockLevel,
   type StockMovement,
@@ -51,14 +56,51 @@ function mapReservation(row: Row): Reservation {
 function mapStockLevel(row: Row): StockLevel {
   const onHand = toInt(row["on_hand"]);
   const reserved = toInt(row["reserved"]);
+  // qc_hold defaults to 0 for rows read without the column (e.g. the
+  // pre-M3 fake-DB specs); on real rows the migration backfills 0.
   return {
     tenantId: row["tenant_id"] as string,
     itemId: row["item_id"] as string,
     warehouseId: row["warehouse_id"] as string,
     onHand,
     reserved,
+    qcHold: toInt(row["qc_hold"] ?? 0),
+    // Usable only: QC-hold units are not in onHand, so they are not in
+    // available either. A receipt still in hold leaves this unchanged.
     available: onHand - reserved,
   };
+}
+
+/** One qc_hold_receipts row -> contract shape. */
+function mapQcHoldReceipt(row: Row): QcHoldReceipt {
+  return {
+    id: row["id"] as string,
+    tenantId: row["tenant_id"] as string,
+    receiptLineId: row["receipt_line_id"] as string,
+    itemId: row["item_id"] as string,
+    warehouseId: row["warehouse_id"] as string,
+    qtyReceived: toInt(row["qty_received"]),
+    qtyReleased: toInt(row["qty_released"]),
+    qtyReturned: toInt(row["qty_returned"]),
+    qtyScrapped: toInt(row["qty_scrapped"]),
+    status: row["status"] as QcHoldStatus,
+    createdAt: toIso(row["created_at"]),
+    updatedAt: toIso(row["updated_at"]),
+  };
+}
+
+/** Units of a hold receipt still sitting in QC-hold. */
+function qcHoldRemaining(receipt: QcHoldReceipt): number {
+  return receipt.qtyReceived - receipt.qtyReleased - receipt.qtyReturned - receipt.qtyScrapped;
+}
+
+/** Status after a release/dispose moves qty out of the hold. */
+function qcHoldStatusAfter(receipt: QcHoldReceipt): QcHoldStatus {
+  if (qcHoldRemaining(receipt) === 0) return "closed";
+  if (receipt.qtyReleased > 0 || receipt.qtyReturned > 0 || receipt.qtyScrapped > 0) {
+    return "partial";
+  }
+  return "held";
 }
 
 function mapMovement(row: Row): StockMovement {
@@ -92,6 +134,21 @@ function reservationNotActive(message: string): HttpException {
   return new HttpException({ code: "RESERVATION_NOT_ACTIVE", message }, HttpStatus.CONFLICT);
 }
 
+function qcHoldNotFound(receiptLineId: string): HttpException {
+  return new HttpException(
+    { code: "QC_HOLD_NOT_FOUND", message: `no QC-hold receipt for line ${receiptLineId}` },
+    HttpStatus.NOT_FOUND,
+  );
+}
+
+function qcHoldInsufficient(message: string): HttpException {
+  return new HttpException({ code: "QC_HOLD_INSUFFICIENT", message }, HttpStatus.CONFLICT);
+}
+
+function qcHoldConflict(message: string): HttpException {
+  return new HttpException({ code: "QC_HOLD_CONFLICT", message }, HttpStatus.CONFLICT);
+}
+
 function isUuid(value: string): boolean {
   return UUID_RE.test(value);
 }
@@ -114,7 +171,9 @@ export type ReserveForOrderResult =
 
 const RESERVATION_COLUMNS =
   "id, tenant_id, item_id, warehouse_id, order_id, order_line_id, qty, consumed_qty, status, expires_at, correlation_id, created_at";
-const STOCK_COLUMNS = "tenant_id, item_id, warehouse_id, on_hand, reserved";
+const STOCK_COLUMNS = "tenant_id, item_id, warehouse_id, on_hand, reserved, qc_hold";
+const QC_HOLD_COLUMNS =
+  "id, tenant_id, receipt_line_id, item_id, warehouse_id, qty_received, qty_released, qty_returned, qty_scrapped, status, created_at, updated_at";
 const MOVEMENT_COLUMNS =
   "id, tenant_id, item_id, warehouse_id, kind, qty, ref_type, ref_id, correlation_id, occurred_at";
 
@@ -169,6 +228,13 @@ export class InventoryService {
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
 
     return this.withTx(async (client) => {
+      // QC-hold guard (M3, R-2 / AC-3): this UPDATE draws ONLY on usable
+      // stock. on_hand counts usable units only; QC-hold units live in
+      // the separate qc_hold column and are never part of
+      // (on_hand - reserved). A receipt still in QC-hold therefore
+      // cannot be reserved: with on_hand 0 the UPDATE matches no row
+      // and the caller gets 409 INSUFFICIENT_STOCK, with usable stock
+      // unchanged. Do not add qc_hold to this condition.
       const updated = await client.query<Row>(
         `UPDATE stock SET reserved = reserved + $4, updated_at = now()
           WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
@@ -365,7 +431,17 @@ export class InventoryService {
       conditions.push(`warehouse_id = $${params.length}`);
     }
     if (filters.kind !== undefined) {
-      const kinds = ["receive", "reserve", "release", "ship", "adjust", "expire"];
+      const kinds = [
+        "receive",
+        "reserve",
+        "release",
+        "ship",
+        "adjust",
+        "expire",
+        "qc_hold",
+        "qc_release",
+        "qc_dispose",
+      ];
       if (!kinds.includes(filters.kind)) throw validationFailed("unknown movement kind");
       params.push(filters.kind);
       conditions.push(`kind = $${params.length}`);
@@ -378,6 +454,284 @@ export class InventoryService {
       params,
     );
     return result.rows.map(mapMovement);
+  }
+
+  // ------------------------------------------------------------- QC-hold
+
+  /**
+   * Record a receipt into QC-hold (M3, R-2): the received qty goes to
+   * stock.qc_hold, NOT to on_hand, so it is unusable until QC passes.
+   * Idempotent on receiptLineId: a replay with the same item /
+   * warehouse / qty returns the existing receipt and changes nothing
+   * (no double-count, no second movement); a replay with different
+   * values is 409 QC_HOLD_CONFLICT. A concurrent duplicate insert
+   * (unique-violation race) is re-read and returned the same way.
+   * Writes the qc_hold movement (+qty, ref receipt_line) in the same TX.
+   */
+  async qcHoldReceipt(tenantId: string, body: unknown): Promise<QcHoldReceipt> {
+    const parsed = QcHoldRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationFailed(parsed.error.issues[0]?.message ?? "invalid QC-hold request");
+    }
+    const input = parsed.data;
+    const correlationId = input.correlationId ?? randomUUID();
+    try {
+      return await this.withTx(async (client) => {
+        const existing = await this.lockQcHoldReceipt(client, tenantId, input.receiptLineId);
+        if (existing) {
+          const receipt = mapQcHoldReceipt(existing);
+          if (
+            receipt.itemId !== input.itemId ||
+            receipt.warehouseId !== input.warehouseId ||
+            receipt.qtyReceived !== input.qty
+          ) {
+            throw qcHoldConflict(
+              `receipt line ${input.receiptLineId} already held with different item, warehouse or qty`,
+            );
+          }
+          return receipt;
+        }
+        // Upsert the stock row: qc_hold grows, on_hand is untouched —
+        // a receipt still in hold leaves usable stock unchanged.
+        const stock = await client.query<Row>(
+          `INSERT INTO stock (tenant_id, item_id, warehouse_id, on_hand, reserved, qc_hold)
+           VALUES ($1, $2, $3, 0, 0, $4)
+           ON CONFLICT (tenant_id, item_id, warehouse_id)
+           DO UPDATE SET qc_hold = stock.qc_hold + EXCLUDED.qc_hold, updated_at = now()
+           RETURNING ${STOCK_COLUMNS}`,
+          [tenantId, input.itemId, input.warehouseId, input.qty],
+        );
+        if ((stock.rowCount ?? 0) === 0) {
+          throw new HttpException(
+            { code: "STOCK_UPDATE_FAILED", message: "stock row could not be updated" },
+            HttpStatus.INTERNAL_SERVER_ERROR,
+          );
+        }
+        const inserted = await client.query<Row>(
+          `INSERT INTO qc_hold_receipts
+             (tenant_id, receipt_line_id, item_id, warehouse_id, qty_received)
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING ${QC_HOLD_COLUMNS}`,
+          [tenantId, input.receiptLineId, input.itemId, input.warehouseId, input.qty],
+        );
+        const receipt = mapQcHoldReceipt(inserted.rows[0] as Row);
+        await this.insertMovement(client, {
+          tenantId,
+          itemId: input.itemId,
+          warehouseId: input.warehouseId,
+          kind: "qc_hold",
+          qty: input.qty,
+          refType: "receipt_line",
+          refId: input.receiptLineId,
+          correlationId,
+        });
+        return receipt;
+      });
+    } catch (err: unknown) {
+      // Unique-violation race: another request committed the same
+      // receipt line first. Re-read it (outside the rolled-back TX)
+      // and return it when it matches, exactly like a plain replay.
+      if ((err as { code?: unknown })?.code === "23505") {
+        const found = await this.pool.query<Row>(
+          `SELECT ${QC_HOLD_COLUMNS} FROM qc_hold_receipts
+            WHERE tenant_id = $1 AND receipt_line_id = $2`,
+          [tenantId, input.receiptLineId],
+        );
+        const row = found.rows[0];
+        if (row) {
+          const receipt = mapQcHoldReceipt(row);
+          if (
+            receipt.itemId === input.itemId &&
+            receipt.warehouseId === input.warehouseId &&
+            receipt.qtyReceived === input.qty
+          ) {
+            return receipt;
+          }
+          throw qcHoldConflict(
+            `receipt line ${input.receiptLineId} already held with different item, warehouse or qty`,
+          );
+        }
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * QC pass (M3, R-1): move qty from hold to usable stock — qc_hold
+   * down, on_hand up by the same qty, in ONE conditional UPDATE so the
+   * hold can never go negative. Over-release (qty above the remaining
+   * hold) is 409 QC_HOLD_INSUFFICIENT with no stock change. Writes the
+   * qc_release movement (+qty, ref receipt_line) in the same TX.
+   */
+  async qcReleaseReceipt(tenantId: string, body: unknown): Promise<QcHoldReceipt> {
+    const parsed = QcReleaseRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationFailed(parsed.error.issues[0]?.message ?? "invalid QC-release request");
+    }
+    const input = parsed.data;
+    const correlationId = input.correlationId ?? randomUUID();
+    return this.withTx(async (client) => {
+      const row = await this.lockQcHoldReceipt(client, tenantId, input.receiptLineId);
+      if (!row) throw qcHoldNotFound(input.receiptLineId);
+      const receipt = mapQcHoldReceipt(row);
+      const remaining = qcHoldRemaining(receipt);
+      if (input.qty > remaining) {
+        throw qcHoldInsufficient(
+          `cannot release ${input.qty} units: only ${remaining} still in QC-hold for receipt line ${input.receiptLineId}`,
+        );
+      }
+      const updated = await client.query<Row>(
+        `UPDATE stock SET qc_hold = qc_hold - $4, on_hand = on_hand + $4, updated_at = now()
+          WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3 AND qc_hold >= $4
+          RETURNING ${STOCK_COLUMNS}`,
+        [tenantId, receipt.itemId, receipt.warehouseId, input.qty],
+      );
+      if ((updated.rowCount ?? 0) === 0) {
+        // Unreachable while the ledger and the CHECK hold, but fail
+        // closed rather than releasing phantom stock.
+        throw qcHoldInsufficient("QC-hold stock cannot cover the release");
+      }
+      const after: QcHoldReceipt = {
+        ...receipt,
+        qtyReleased: receipt.qtyReleased + input.qty,
+      };
+      const saved = await client.query<Row>(
+        `UPDATE qc_hold_receipts SET qty_released = $2, status = $3, updated_at = now()
+          WHERE id = $1 RETURNING ${QC_HOLD_COLUMNS}`,
+        [receipt.id, after.qtyReleased, qcHoldStatusAfter(after)],
+      );
+      await this.insertMovement(client, {
+        tenantId,
+        itemId: receipt.itemId,
+        warehouseId: receipt.warehouseId,
+        kind: "qc_release",
+        qty: input.qty,
+        refType: "receipt_line",
+        refId: input.receiptLineId,
+        correlationId,
+      });
+      return mapQcHoldReceipt(saved.rows[0] as Row);
+    });
+  }
+
+  /**
+   * QC rejection disposition (M3, R-3): move qty from hold OUT of stock
+   * — qc_hold down, on_hand untouched. Returned/scrapped units never
+   * re-enter usable or QC-hold stock: the ledger only ever decreases
+   * the hold, and the qty_returned / qty_scrapped split records which
+   * disposition each unit got (the audited who/what/why decision itself
+   * lives in Manufacturing & Quality). Over-dispose is 409
+   * QC_HOLD_INSUFFICIENT with no stock change. Writes the qc_dispose
+   * movement (-qty, ref receipt_line) in the same TX.
+   */
+  async qcDisposeReceipt(tenantId: string, body: unknown): Promise<QcHoldReceipt> {
+    const parsed = QcDisposeRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationFailed(parsed.error.issues[0]?.message ?? "invalid QC-dispose request");
+    }
+    const input = parsed.data;
+    const correlationId = input.correlationId ?? randomUUID();
+    return this.withTx(async (client) => {
+      const row = await this.lockQcHoldReceipt(client, tenantId, input.receiptLineId);
+      if (!row) throw qcHoldNotFound(input.receiptLineId);
+      const receipt = mapQcHoldReceipt(row);
+      const remaining = qcHoldRemaining(receipt);
+      if (input.qty > remaining) {
+        throw qcHoldInsufficient(
+          `cannot dispose ${input.qty} units: only ${remaining} still in QC-hold for receipt line ${input.receiptLineId}`,
+        );
+      }
+      const updated = await client.query<Row>(
+        `UPDATE stock SET qc_hold = qc_hold - $4, updated_at = now()
+          WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3 AND qc_hold >= $4
+          RETURNING ${STOCK_COLUMNS}`,
+        [tenantId, receipt.itemId, receipt.warehouseId, input.qty],
+      );
+      if ((updated.rowCount ?? 0) === 0) {
+        throw qcHoldInsufficient("QC-hold stock cannot cover the disposal");
+      }
+      const after: QcHoldReceipt =
+        input.disposition === "return"
+          ? { ...receipt, qtyReturned: receipt.qtyReturned + input.qty }
+          : { ...receipt, qtyScrapped: receipt.qtyScrapped + input.qty };
+      const saved = await client.query<Row>(
+        input.disposition === "return"
+          ? `UPDATE qc_hold_receipts SET qty_returned = $2, status = $3, updated_at = now()
+              WHERE id = $1 RETURNING ${QC_HOLD_COLUMNS}`
+          : `UPDATE qc_hold_receipts SET qty_scrapped = $2, status = $3, updated_at = now()
+              WHERE id = $1 RETURNING ${QC_HOLD_COLUMNS}`,
+        [
+          receipt.id,
+          input.disposition === "return" ? after.qtyReturned : after.qtyScrapped,
+          qcHoldStatusAfter(after),
+        ],
+      );
+      await this.insertMovement(client, {
+        tenantId,
+        itemId: receipt.itemId,
+        warehouseId: receipt.warehouseId,
+        kind: "qc_dispose",
+        qty: -input.qty,
+        refType: "receipt_line",
+        refId: input.receiptLineId,
+        correlationId,
+      });
+      return mapQcHoldReceipt(saved.rows[0] as Row);
+    });
+  }
+
+  /** List QC-hold receipts, newest first, optionally filtered. */
+  async listQcHolds(
+    tenantId: string,
+    filters: { receiptLineId?: string; itemId?: string; warehouseId?: string; status?: string },
+  ): Promise<QcHoldReceipt[]> {
+    const conditions: string[] = ["tenant_id = $1"];
+    const params: unknown[] = [tenantId];
+    if (filters.receiptLineId !== undefined) {
+      if (!isUuid(filters.receiptLineId)) throw validationFailed("receiptLineId must be a uuid");
+      params.push(filters.receiptLineId);
+      conditions.push(`receipt_line_id = $${params.length}`);
+    }
+    if (filters.itemId !== undefined) {
+      if (!isUuid(filters.itemId)) throw validationFailed("itemId must be a uuid");
+      params.push(filters.itemId);
+      conditions.push(`item_id = $${params.length}`);
+    }
+    if (filters.warehouseId !== undefined) {
+      if (!isUuid(filters.warehouseId)) throw validationFailed("warehouseId must be a uuid");
+      params.push(filters.warehouseId);
+      conditions.push(`warehouse_id = $${params.length}`);
+    }
+    if (filters.status !== undefined) {
+      const statuses = ["held", "partial", "closed"];
+      if (!statuses.includes(filters.status)) throw validationFailed("unknown QC-hold status");
+      params.push(filters.status);
+      conditions.push(`status = $${params.length}`);
+    }
+    const result = await this.pool.query<Row>(
+      `SELECT ${QC_HOLD_COLUMNS} FROM qc_hold_receipts
+        WHERE ${conditions.join(" AND ")}
+        ORDER BY created_at DESC, id DESC LIMIT 500`,
+      params,
+    );
+    return result.rows.map(mapQcHoldReceipt);
+  }
+
+  /**
+   * Lock one qc_hold_receipts row for a write path. Returns undefined
+   * when the receipt line has no hold (the caller turns that into 404).
+   */
+  private async lockQcHoldReceipt(
+    client: PoolClient,
+    tenantId: string,
+    receiptLineId: string,
+  ): Promise<Row | undefined> {
+    const found = await client.query<Row>(
+      `SELECT ${QC_HOLD_COLUMNS} FROM qc_hold_receipts
+        WHERE tenant_id = $1 AND receipt_line_id = $2 FOR UPDATE`,
+      [tenantId, receiptLineId],
+    );
+    return found.rows[0];
   }
 
   // ------------------------------------------------------- saga consumer
@@ -414,6 +768,10 @@ export class InventoryService {
             failed = true;
             continue;
           }
+          // QC-hold guard (M3, R-2 / AC-3): same as the REST reserve —
+          // this UPDATE draws only on usable on_hand, never on qc_hold,
+          // so a line whose stock is still in QC-hold shorts here and
+          // the whole order rolls back with no reservation surviving.
           const updated = await client.query<Row>(
             `UPDATE stock SET reserved = reserved + $4, updated_at = now()
               WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
