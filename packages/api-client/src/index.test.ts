@@ -11,11 +11,13 @@ import {
   getAuthMe,
   getCsrfToken,
   getHealth,
+  getReceipt,
   getServicesHealth,
   listItems,
   listOrgUnits,
   listPos,
   listQcAudit,
+  listReceipts,
   receivePo,
   selectTenant,
 } from "./index.js";
@@ -448,6 +450,28 @@ describe("api-client M3 purchasing + QC", () => {
     expect(fetchMock).toHaveBeenNthCalledWith(
       2,
       `/api/v1/tenants/${T1}/qc/audit`,
+      expect.anything(),
+    );
+  });
+
+  it("listReceipts scopes by PO and getReceipt fetches one receipt", async () => {
+    const fetchMock = stubJson([]);
+    await listReceipts("", T1, "po-1");
+    await listReceipts("", T1);
+    await getReceipt("", T1, "rc-1");
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      `/api/v1/tenants/${T1}/receipts?poId=po-1`,
+      expect.anything(),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      `/api/v1/tenants/${T1}/receipts`,
+      expect.anything(),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      `/api/v1/tenants/${T1}/receipts/rc-1`,
       expect.anything(),
     );
   });

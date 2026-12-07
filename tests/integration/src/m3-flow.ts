@@ -363,6 +363,20 @@ export async function createApprovedPo(
   return { pr: approved, po };
 }
 
+/** Receipts of a PO (GET /receipts?poId=). */
+export async function listReceipts(
+  tenantId: string,
+  auth: Auth,
+  poId?: string,
+): Promise<Record<string, unknown>[]> {
+  const query = poId ? `?poId=${encodeURIComponent(poId)}` : "";
+  const res = await request(PURCHASING_URL)
+    .get(`/api/v1/tenants/${tenantId}/receipts${query}`)
+    .set(auth);
+  expectStatus(res, 200);
+  return asList(res.body);
+}
+
 /* Incoming QC (manufacturing) ------------------------------------------- */
 
 export async function createQcInspection(

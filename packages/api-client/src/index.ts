@@ -1205,6 +1205,27 @@ export async function cancelPo(
   });
 }
 
+/* Receipts ------------------------------------------------------------ */
+
+/** GET /api/v1/tenants/:tenantId/receipts (optionally ?poId= to scope to one PO) */
+export async function listReceipts(
+  baseUrl: string,
+  tenantId: string,
+  poId?: string,
+): Promise<Receipt[]> {
+  const query = poId ? `?poId=${encodeURIComponent(poId)}` : "";
+  return requestJson<Receipt[]>(baseUrl, `/api/v1/tenants/${tenantId}/receipts${query}`);
+}
+
+/** GET /api/v1/tenants/:tenantId/receipts/:receiptId */
+export async function getReceipt(
+  baseUrl: string,
+  tenantId: string,
+  receiptId: string,
+): Promise<Receipt> {
+  return requestJson<Receipt>(baseUrl, `/api/v1/tenants/${tenantId}/receipts/${receiptId}`);
+}
+
 /* Incoming QC (manufacturing) ----------------------------------------- */
 
 /** POST /api/v1/tenants/:tenantId/qc/inspections { receiptId, inspectorId } */

@@ -2,11 +2,9 @@
 //
 // Read-only assertions over the API: the seeded T1 PRs (PR-001
 // approved, PR-002 draft) and PO (PO-001 partially received, FM-01
-// ordered 50 / received 20 / QC-passed 20) exist, and FM-01 has a
-// supplier (NCC-01) on record. Receipts have no list endpoint in the
-// M3 contract, so the seeded receipt row (RC-001) is asserted by the
-// seed script's own DB verification (verifyPurchasingCounts) and,
-// through the API, by the PO line quantities it produced.
+// ordered 50 / received 20 / QC-passed 20) exist, the seeded receipt
+// RC-001 exists for PO-001 (inspected, FM-01 x20 QC-passed), and
+// FM-01 has a supplier (NCC-01) on record.
 //
 // Run order: presence-based (looked up by code), so this suite is
 // order-independent against the other M3 suites, which create their
@@ -15,12 +13,15 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { asList, bearer, expectStatus, ORDERS_URL, request, T1 } from "./helpers.js";
 import {
   getPo,
+  listReceipts,
   poIdOf,
   poLineQty,
   poLines,
   poStatus,
   prStatus,
   PURCHASING_URL,
+  receiptLines,
+  receiptStatus,
   resolveT1Purchasing,
   type Auth,
 } from "./m3-flow.js";
@@ -70,6 +71,27 @@ describe("m3-seed", () => {
       expect(poLineQty(line, "qcPassed")).toBe(20);
       expect(poLineQty(line, "qcFailed")).toBe(0);
       expect(poLineQty(line, "cancelled")).toBe(0);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "seeded receipt RC-001 exists for PO-001, inspected with FM-01 x20 QC-passed",
+    async () => {
+      const res = await request(PURCHASING_URL).get(`/api/v1/tenants/${T1}/pos`).set(ownerAuth);
+      expectStatus(res, 200);
+      const po001 = asList(res.body).find((p) => String(p.code) === "PO-001");
+      expect(po001).toBeDefined();
+      const receipts = await listReceipts(T1, ownerAuth, poIdOf(po001 as Record<string, unknown>));
+      const rc001 = receipts.find((r) => String(r.code) === "RC-001");
+      expect(rc001).toBeDefined();
+      expect(receiptStatus(rc001 as Record<string, unknown>)).toBe("inspected");
+      const lines = receiptLines(rc001 as Record<string, unknown>);
+      expect(lines).toHaveLength(1);
+      expect(String(lines[0].itemId)).toBe(fm01Id);
+      expect(Number(lines[0].qtyReceived)).toBe(20);
+      expect(Number(lines[0].qtyQcPassed)).toBe(20);
+      expect(String(lines[0].qcResult)).toBe("pass");
     },
     TIMEOUT,
   );

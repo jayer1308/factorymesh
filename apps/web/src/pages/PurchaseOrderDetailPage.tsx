@@ -12,6 +12,7 @@ import {
   getPo,
   listItems,
   listOrgUnits,
+  listReceipts,
   receivePo,
   type QcDisposition,
   type QcInspection,
@@ -125,7 +126,7 @@ function PoDetail({
   const csrf = useCsrf();
   const online = useOnlineStatus();
   const queryClient = useQueryClient();
-  const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const [selectedReceiptId, setSelectedReceiptId] = useState<string | null>(null);
   const [inspection, setInspection] = useState<QcInspection | null>(null);
 
   const {
@@ -137,6 +138,15 @@ function PoDetail({
     queryFn: () => getPo("", tenantId, poId),
     retry: false,
   });
+  // Receipts of this PO (GET /receipts?poId=): the QC work items. The
+  // selected receipt defaults to the latest receive in this session,
+  // else the first receipt on record — so QC survives a page refresh.
+  const { data: receipts = [] } = useQuery({
+    queryKey: ["receipts", tenantId, poId],
+    queryFn: () => listReceipts("", tenantId, poId),
+    retry: false,
+  });
+  const receipt = receipts.find((r) => r.id === selectedReceiptId) ?? receipts[0] ?? null;
   const { data: items = [] } = useQuery({
     queryKey: ["items", tenantId],
     queryFn: () => listItems("", tenantId),
@@ -155,6 +165,7 @@ function PoDetail({
   const refreshPo = () => {
     void queryClient.invalidateQueries({ queryKey: ["pos", tenantId, poId] });
     void queryClient.invalidateQueries({ queryKey: ["pos", tenantId] });
+    void queryClient.invalidateQueries({ queryKey: ["receipts", tenantId, poId] });
   };
 
   const receiveForm = useForm<ReceiveForm>({
@@ -165,11 +176,10 @@ function PoDetail({
     networkMode: "always",
     mutationFn: (values: ReceiveForm) => receivePo("", tenantId, poId, { lines: [values] }, csrf!),
     onSuccess: (created) => {
-      // The receipt returned here is the QC work item: its lines go
-      // into QC-hold until an inspection decides them (see QcSection).
-      // No GET /receipts endpoint exists in the M3 contract, so the
-      // page keeps the receipt from this receive in local state.
-      setReceipt(created);
+      // The new receipt becomes the selected QC work item; receipts
+      // are also loaded from the API (GET /receipts?poId=), so QC
+      // survives a page refresh.
+      setSelectedReceiptId(created.id);
       setInspection(null);
       receiveForm.reset({ itemId: "", qty: 1, warehouseId: "" });
       refreshPo();
@@ -357,6 +367,32 @@ function PoDetail({
             )}
           </form>
         </section>
+      )}
+
+      {receipts.length > 1 && (
+        <label className="mt-8 block text-sm">
+          <span className="text-slate-700">Phiếu nhận hàng để kiểm tra</span>
+          <select
+            className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1"
+            data-testid="qc-receipt"
+            value={receipt?.id ?? ""}
+            onChange={(event) => {
+              setSelectedReceiptId(event.target.value);
+              setInspection(null);
+            }}
+          >
+            {receipts.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.code} —{" "}
+                {r.status === "pending_qc"
+                  ? "Chờ kiểm tra"
+                  : r.status === "partially_inspected"
+                    ? "Đã kiểm tra một phần"
+                    : "Đã kiểm tra xong"}
+              </option>
+            ))}
+          </select>
+        </label>
       )}
 
       {receipt && (
