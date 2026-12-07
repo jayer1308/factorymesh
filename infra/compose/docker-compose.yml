@@ -40,6 +40,7 @@ services:
       FINANCE_DB_PASSWORD: ${FINANCE_DB_PASSWORD:-finance-demo}
       TELEMETRY_DB_PASSWORD: ${TELEMETRY_DB_PASSWORD:-telemetry-demo}
       PLATFORM_DB_PASSWORD: ${PLATFORM_DB_PASSWORD:-platform-demo}
+      PURCHASING_DB_PASSWORD: ${PURCHASING_DB_PASSWORD:-purchasing-demo}
     command: postgres -c shared_buffers=64MB -c max_connections=50
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -125,6 +126,29 @@ services:
     # NOTE: the service image must provide wget (used by this healthcheck).
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:3001/health >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  purchasing:
+    <<: *host-service
+    build:
+      <<: *service-build
+      context: ../..
+      dockerfile: services/purchasing/Dockerfile
+    profiles: ["core"]
+    environment:
+      DATABASE_URL: postgres://purchasing_user:${PURCHASING_DB_PASSWORD:-purchasing-demo}@localhost:5432/purchasing_db
+      REDIS_URL: redis://localhost:6379
+      INVENTORY_URL: http://localhost:3002
+      PORT: "3009"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # NOTE: the service image must provide wget (used by this healthcheck).
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3009/health >/dev/null"]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -247,6 +271,7 @@ services:
       FINANCE_URL: http://localhost:3004
       TELEMETRY_URL: http://localhost:3005
       PLATFORM_URL: http://localhost:3008
+      PURCHASING_URL: http://localhost:3009
       KEYCLOAK_URL: http://localhost:8080
       REDIS_URL: redis://localhost:6379
       SESSION_SECRET: ${SESSION_SECRET:-fm-demo-session-secret}
@@ -265,6 +290,8 @@ services:
       finance:
         condition: service_healthy
       telemetry:
+        condition: service_healthy
+      purchasing:
         condition: service_healthy
     # NOTE: the web image must provide wget (used by this healthcheck).
     healthcheck:
