@@ -62,7 +62,7 @@ test("owner creates + approves a PR, creates a PO, receives and QC-passes it in 
 }) => {
   await loginAs(page, OWNER_T1);
   await page.goto("/purchasing");
-  await expect(page.getByRole("heading", { name: "Mua hàng" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Mua hàng", exact: true })).toBeVisible();
 
   // Seeded T1 data is visible (PR-001 approved, PR-002 draft).
   await expect(page.getByText("PR-001", { exact: true }).first()).toBeVisible();
