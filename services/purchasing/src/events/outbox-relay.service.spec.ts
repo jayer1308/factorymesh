@@ -3,9 +3,14 @@ import { OutboxRelayService } from "./outbox-relay.service";
 
 const mockAdd = vi.fn().mockResolvedValue({ id: "1" });
 const mockClose = vi.fn().mockResolvedValue(undefined);
+/** Queue names the relay constructed (in creation order). */
+const createdQueueNames: string[] = [];
 
 vi.mock("bullmq", () => ({
   Queue: class {
+    constructor(name: string) {
+      createdQueueNames.push(name);
+    }
     on = vi.fn();
     add = mockAdd;
     close = mockClose;
@@ -90,6 +95,31 @@ describe("OutboxRelayService.relayOnce (purchasing)", () => {
     const relay = new OutboxRelayService(pool as never);
     expect(await relay.relayOnce()).toBe(0);
     expect(mockAdd).not.toHaveBeenCalled();
+    await relay.onModuleDestroy();
+  });
+
+  it("routes purchasing receipt events to the shared queue (no handler yet)", async () => {
+    // Purchasing receipt events have no consumer yet (the platform
+    // consumer for them is future work), so queueForEventType falls
+    // back to the shared queue — they sit unconsumed there rather
+    // than being silently dropped. The outbox row is still stamped
+    // published (the audit trail lives in the outbox table).
+    createdQueueNames.length = 0;
+    mockAdd.mockClear();
+    const { pool } = makePool([
+      {
+        id: "row-2",
+        event_id: "evt-2",
+        event_type: "purchasing.receipt.qc_passed",
+        payload: ENVELOPE,
+      },
+    ]);
+    const relay = new OutboxRelayService(pool as never);
+    expect(await relay.relayOnce()).toBe(1);
+    expect(createdQueueNames).toEqual(["factorymesh-events"]);
+    expect(mockAdd).toHaveBeenCalledWith("purchasing.receipt.qc_passed", ENVELOPE, {
+      jobId: "evt-2",
+    });
     await relay.onModuleDestroy();
   });
 });

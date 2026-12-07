@@ -1,7 +1,7 @@
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
 import { Queue } from "bullmq";
 import type { Pool } from "pg";
-import { BFF_EVENTS_QUEUE, BFF_EVENT_TYPES } from "@factorymesh/contracts";
+import { queueForEventType } from "@factorymesh/contracts";
 import { PG_POOL } from "./platform.service";
 
 export const EVENTS_QUEUE = "factorymesh-events";
@@ -14,14 +14,15 @@ const RELAY_INTERVAL_MS = 2000;
  * relay never loses an event and never crashes the service when Redis
  * is down (it logs once until Redis recovers).
  *
- * Routing: the BFF's own events (`platform.member.*`) go to the
- * dedicated BFF queue (see BFF_EVENTS_QUEUE in contracts) instead of
- * the shared queue. The BFF handles just two rare types, so its worker
- * is idle ~always — on the shared queue it wins the race for every
- * re-queued (forwarded) job and starves the handling worker (observed
- * 07/12: an `orders.order.confirmed` event bounced 50 times, the BFF
- * forwarded 38 of them, hit the hop cap and was lost). Everything else
- * goes to the shared queue as before.
+ * Routing: each event type goes to its handling service's queue
+ * (queueForEventType, contracts). The BFF's own events
+ * (`platform.member.*`) go to the dedicated BFF queue: the BFF
+ * handles just two rare types, so its worker is idle ~always — on a
+ * shared queue it wins the race for every re-queued (forwarded) job
+ * and starves the handling worker (observed 07/12: an
+ * `orders.order.confirmed` event bounced 50 times, the BFF forwarded
+ * 38 of them, hit the hop cap and was lost). The same livelock can
+ * hit any idle worker, so ALL types are routed, not just the BFF's.
  */
 @Injectable()
 export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
@@ -102,12 +103,9 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /** BFF events go to the BFF queue; everything else to the shared queue. */
+  /** Each event type goes to its handling service's queue (contracts). */
   private getQueueFor(jobName: string): Queue {
-    const queueName = (BFF_EVENT_TYPES as readonly string[]).includes(jobName)
-      ? BFF_EVENTS_QUEUE
-      : EVENTS_QUEUE;
-    return this.getQueue(queueName);
+    return this.getQueue(queueForEventType(jobName));
   }
 
   private getQueue(queueName: string): Queue {

@@ -36,18 +36,18 @@ export type SagaState = z.infer<typeof SagaStateSchema>;
 export const DEFAULT_SAGA_STEP_TIMEOUT_MS = 30000;
 
 /**
- * Every event type any FactoryMesh service may publish. Consumers
- * FORWARD a known type they do not handle (never fail it): BullMQ
- * delivers each job to exactly one worker on the shared
- * `factorymesh-events` queue, so an event for another service can land
- * on this worker — throwing it would silently lose the event and stall
- * the saga. Truly unknown types still go to the failed set.
- * Exactly one service handles each type (see the per-service
- * SUPPORTED_EVENT_TYPES): orders.order.confirmed -> inventory,
- * inventory.reservation.* -> orders (stock.shipped is a no-op there),
- * finance.payment.requested -> finance, finance.payment.* -> orders,
- * orders.saga.compensate -> inventory, platform.* -> BFF (via the BFF
- * queue, not the shared queue — see BFF_EVENTS_QUEUE below).
+ * Every event type any FactoryMesh service may publish. Each type has
+ * exactly one handling service (see the per-service
+ * SUPPORTED_EVENT_TYPES and EVENT_QUEUE_ROUTES): orders.order.confirmed
+ * -> inventory, inventory.reservation.* -> orders (stock.shipped is a
+ * no-op there), finance.payment.requested -> finance,
+ * finance.payment.* -> orders, orders.saga.compensate -> inventory,
+ * platform.* -> BFF. Delivery is by routing (the relay publishes each
+ * type to its handler's queue), not by shared-queue forwarding:
+ * a consumer that receives a KNOWN type it does not handle FORWARDS
+ * it — directly to the handler's queue (queueForEventType), never back
+ * onto a shared queue — so a misrouted event still arrives. Truly
+ * unknown types still go to the failed set.
  */
 export const KNOWN_EVENT_TYPES = [
   "orders.order.confirmed",
@@ -85,27 +85,90 @@ export const BFF_EVENTS_QUEUE = "factorymesh-bff-events";
 /** Event types delivered to the BFF (subset of KNOWN_EVENT_TYPES). */
 export const BFF_EVENT_TYPES = ["platform.member.revoked", "platform.member.role_changed"] as const;
 
+/**
+ * Shared queue — fallback for event types with no dedicated handler
+ * queue (e.g. purchasing/manufacturing audit events, consumed by
+ * nobody yet). Nothing listens on it for saga traffic anymore; a
+ * type routed here sits unconsumed until a consumer subscribes (the
+ * future platform consumer for `manufacturing.qc.*` /
+ * `purchasing.receipt.*`), so keep the fallback list short and add a
+ * handler queue instead of relying on it.
+ */
+export const SHARED_EVENTS_QUEUE = "factorymesh-events";
+
+/** Queue carrying only the orders service's events. */
+export const ORDERS_EVENTS_QUEUE = "factorymesh-orders-events";
+/** Queue carrying only the inventory service's events. */
+export const INVENTORY_EVENTS_QUEUE = "factorymesh-inventory-events";
+/** Queue carrying only the finance service's events. */
+export const FINANCE_EVENTS_QUEUE = "factorymesh-finance-events";
+
+/**
+ * Per-service event routing (replaces the shared-queue forwarding
+ * livelock).
+ *
+ * The BFF queue (above) fixed one idle worker, but the livelock is
+ * structural: ANY idle worker can starve the handler. During the
+ * saga reserve step, finance has no payment event yet and orders has
+ * no reservation/payment event yet, so both sit idle while
+ * `orders.order.confirmed` bounces between them — the same 50-hop
+ * loss re-appeared in CI run 47780013624 (m2-sales revision test
+ * timed out waiting for "reserved"; the first two tests in the same
+ * file passed, so the flow works and the loss is intermittent).
+ * Routing each event type straight to its handling service's queue
+ * removes the race entirely: a consumer only ever receives events it
+ * handles, so forwarding never triggers in normal operation. The
+ * forward path is kept as a safety net for a misrouted event, but it
+ * now delivers directly to the handler's queue (via queueForEventType)
+ * instead of back onto a shared queue, so it cannot be re-grabbed by
+ * a non-handler. Event loss is fatal to a saga (the sweeper FAILS a
+ * timed-out step, it never retries it), so delivery must not depend
+ * on winning a race.
+ */
+export const EVENT_QUEUE_ROUTES: Readonly<Record<string, string>> = {
+  "orders.order.confirmed": INVENTORY_EVENTS_QUEUE,
+  "orders.saga.compensate": INVENTORY_EVENTS_QUEUE,
+  "inventory.reservation.created": ORDERS_EVENTS_QUEUE,
+  "inventory.reservation.failed": ORDERS_EVENTS_QUEUE,
+  "inventory.reservation.released": ORDERS_EVENTS_QUEUE,
+  "inventory.stock.shipped": ORDERS_EVENTS_QUEUE,
+  "finance.payment.requested": FINANCE_EVENTS_QUEUE,
+  "finance.payment.paid": ORDERS_EVENTS_QUEUE,
+  "finance.payment.failed": ORDERS_EVENTS_QUEUE,
+  "platform.member.revoked": BFF_EVENTS_QUEUE,
+  "platform.member.role_changed": BFF_EVENTS_QUEUE,
+};
+
+/**
+ * Queue an event type is delivered on: its handling service's queue
+ * (EVENT_QUEUE_ROUTES), or the shared queue when the type has no
+ * handler yet. Every KNOWN_EVENT_TYPES entry must be in the table —
+ * a known type falling back to the shared queue would have no
+ * consumer and would sit unconsumed.
+ */
+export function queueForEventType(eventType: string): string {
+  return EVENT_QUEUE_ROUTES[eventType] ?? SHARED_EVENTS_QUEUE;
+}
+
 /** Give up forwarding after this many hops (no handling worker found). */
 export const MAX_FORWARD_HOPS = 50;
 
 /**
  * Delay before a forwarded job is re-delivered (another worker may take it).
  *
- * Kept SHORT (200ms) on purpose: the queue is shared by every service, so
- * a foreign event bounces between workers until the handling worker gets
- * it. At 2000ms a 28-hop bounce cost ~60s and outran the 30s saga step
- * timeout (observed live 04/12: the reservation landed after the sweeper
- * had already failed the saga). At 200ms even a 50-hop worst case costs
- * ~10s, well inside the timeout, and the delay is still long enough to
- * avoid a hot loop (BullMQ's own processing overhead dominates).
+ * Forwarding is now only a safety net for a misrouted event (normal
+ * delivery is direct routing to the handler's queue — see
+ * EVENT_QUEUE_ROUTES), so the delay is almost never paid. It is kept
+ * short (200ms) so that even a misrouted event still lands well
+ * inside the 30s saga step timeout, and long enough to avoid a hot
+ * loop (BullMQ's own processing overhead dominates).
  *
- * NOTE: that ~10s bound assumes each hop costs only the delay. Under
- * load on a 2-core runner a hop also costs worker pickup + processing,
- * so a 50-hop bounce can take ~14s wall-clock — and, worse, the event
- * is LOST at the hop cap (observed 07/12, see BFF_EVENTS_QUEUE). The
- * delay alone does not bound delivery; the BFF queue separation is
- * what keeps the hop count low by removing the idle worker from the
- * shared queue.
+ * NOTE: the delay alone does not bound delivery — under load on a
+ * 2-core runner a hop also costs worker pickup + processing, so a
+ * 50-hop bounce can take ~14s wall-clock, and the event is LOST at
+ * the hop cap (observed 07/12, see BFF_EVENTS_QUEUE). Per-service
+ * routing is what keeps the hop count at zero in normal operation;
+ * the delay only spaces out the safety-net hops.
  */
 export const FORWARD_DELAY_MS = 200;
 

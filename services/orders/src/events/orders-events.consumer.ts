@@ -12,7 +12,9 @@ import {
   InventoryStockShippedPayloadSchema,
   KNOWN_EVENT_TYPES,
   MAX_FORWARD_HOPS,
+  ORDERS_EVENTS_QUEUE,
   ReservationCreatedPayloadSchema,
+  queueForEventType,
   type FinancePaymentFailedPayload,
   type FinancePaymentPaidPayload,
   type InventoryReservationCreatedPayload,
@@ -25,7 +27,8 @@ import type { Pool } from "pg";
 import type { SalesService } from "../sales/sales.service";
 
 /**
- * BullMQ consumer for the orders service (queue `factorymesh-events`).
+ * BullMQ consumer for the orders service (its own queue
+ * `factorymesh-orders-events`).
  *
  * Handles the saga steps driven by other services' events:
  *  - inventory.reservation.created -> attach reservation, then publish
@@ -45,13 +48,14 @@ import type { SalesService } from "../sales/sales.service";
  *    logged and THROWN (BullMQ moves it to the failed set) with NO
  *    state change and WITHOUT being marked processed.
  *  - a KNOWN event type this service does not handle is FORWARDED
- *    (re-queued with a fresh jobId, hop counter bumped, 2s delay),
- *    never failed: BullMQ delivers each job to exactly one worker on
- *    the shared queue, so a foreign event landing here must reach its
- *    handler. Truly unknown types still go to the failed set.
+ *    directly to its handling service's queue (queueForEventType),
+ *    never failed and never back onto a shared queue: on a shared
+ *    queue an idle worker can re-grab a forwarded job and starve the
+ *    handler (observed 07/12: a saga event bounced 50 times and was
+ *    lost). Truly unknown types still go to the failed set.
  */
 
-export const EVENTS_QUEUE = "factorymesh-events";
+export const EVENTS_QUEUE = ORDERS_EVENTS_QUEUE;
 export const PROCESSED_EVENTS_KEY = "processed-events";
 export const PROCESSED_EVENTS_TTL_SECONDS = 24 * 60 * 60;
 
@@ -309,7 +313,21 @@ export async function startOrdersEventsConsumer(
     };
     clientFactoryInstalled = true;
   }
-  const queue = new Queue(EVENTS_QUEUE, { connection: createNodeRedisClient(client) });
+  // This service listens on its OWN queue; the relay routes each event
+  // type to its handler's queue, so this worker only ever receives
+  // events it handles. A foreign event (misrouted) is forwarded
+  // directly to its handler's queue (queueForEventType) — never back
+  // onto a shared queue, where an idle worker could re-grab it and
+  // starve the handler (the 50-hop loss observed 07/12).
+  const queues = new Map<string, Queue>();
+  const getQueue = (queueName: string): Queue => {
+    let queue = queues.get(queueName);
+    if (!queue) {
+      queue = new Queue(queueName, { connection: createNodeRedisClient(client) });
+      queues.set(queueName, queue);
+    }
+    return queue;
+  };
   const worker = new Worker(
     EVENTS_QUEUE,
     async (job) => {
@@ -322,7 +340,10 @@ export async function startOrdersEventsConsumer(
             typeof jobData === "object" && jobData !== null
               ? { ...(jobData as Record<string, unknown>), _forwardHops: hops }
               : jobData;
-          await queue.add(jobName, data, { jobId: randomUUID(), delay: FORWARD_DELAY_MS });
+          await getQueue(queueForEventType(jobName)).add(jobName, data, {
+            jobId: randomUUID(),
+            delay: FORWARD_DELAY_MS,
+          });
         },
         logger,
       });

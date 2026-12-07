@@ -165,6 +165,17 @@ test("owner creates + approves a PR, creates a PO, receives and QC-passes it in 
     .locator('[data-testid="decide-form"]')
     .getByRole("button", { name: "Ghi quyết định QC" })
     .click();
+  // The PO line row renders each quantity in its own <td>; the row's
+  // textContent concatenates the cells with NO whitespace between them
+  // ("...FM-01)52200"), so a regex over the whole row with \s+ between
+  // the numbers never matches. Assert each quantity in its own column
+  // instead — same values, pinned to the right column (ordered 5,
+  // received 2, QC-passed 2, QC-failed 0, cancelled 0).
   const lineRow = page.locator('[data-testid^="po-line-"]').first();
-  await expect(lineRow).toContainText(/5\s+2\s+2\s+0\s+0/, { timeout: 15000 });
+  await expect(lineRow.locator("td").nth(0)).toContainText("FM-01");
+  await expect(lineRow.locator("td").nth(1)).toHaveText("5");
+  await expect(lineRow.locator("td").nth(2)).toHaveText("2", { timeout: 15000 });
+  await expect(lineRow.locator("td").nth(3)).toHaveText("2", { timeout: 15000 });
+  await expect(lineRow.locator("td").nth(4)).toHaveText("0");
+  await expect(lineRow.locator("td").nth(5)).toHaveText("0");
 });

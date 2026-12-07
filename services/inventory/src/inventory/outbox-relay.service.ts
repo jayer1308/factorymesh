@@ -1,17 +1,21 @@
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
 import { Queue } from "bullmq";
 import type { Pool } from "pg";
+import { queueForEventType } from "@factorymesh/contracts";
 import { PG_POOL } from "../items/items.service";
 
 export const EVENTS_QUEUE = "factorymesh-events";
 const RELAY_INTERVAL_MS = 2000;
 
 /**
- * Outbox relay: every 2s, publishes unpublished outbox rows to the
- * BullMQ `factorymesh-events` queue (Redis) and stamps published_at.
- * A publish failure leaves the row unpublished for the next tick — the
- * relay never loses an event and never crashes the service when Redis
- * is down (it logs once until Redis recovers).
+ * Outbox relay: every 2s, publishes unpublished outbox rows to BullMQ
+ * (Redis) and stamps published_at. A publish failure leaves the row
+ * unpublished for the next tick — the relay never loses an event and
+ * never crashes the service when Redis is down (it logs once until
+ * Redis recovers). Each event type goes to its handling service's
+ * queue (queueForEventType, contracts) — a shared queue lets an idle
+ * worker win the race for every forwarded job and starve the handler
+ * (observed 07/12: a saga event bounced 50 times and was lost).
  *
  * The job name is the event_type COLUMN (platform pattern, M1 relay
  * bug): the envelope payload carries no eventType field, so reading
@@ -22,7 +26,7 @@ const RELAY_INTERVAL_MS = 2000;
 export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(OutboxRelayService.name);
   private timer: NodeJS.Timeout | null = null;
-  private queue: Queue | null = null;
+  private queues = new Map<string, Queue>();
   private redisDownLogged = false;
   private running = false;
 
@@ -44,10 +48,10 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       clearInterval(this.timer);
       this.timer = null;
     }
-    if (this.queue) {
-      await this.queue.close().catch(() => undefined);
-      this.queue = null;
+    for (const queue of this.queues.values()) {
+      await queue.close().catch(() => undefined);
     }
+    this.queues.clear();
   }
 
   /** One relay tick: publish every unpublished row, oldest first. */
@@ -64,10 +68,10 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       let published = 0;
       for (const row of rows) {
         try {
-          const queue = this.getQueue();
           const payload =
             typeof row.payload === "string" ? JSON.parse(row.payload as string) : row.payload;
           const jobName = (row.event_type as string) || payload?.eventType || "inventory.event";
+          const queue = this.getQueueFor(jobName);
           await queue.add(jobName, payload, {
             jobId: row.event_id as string,
           });
@@ -101,18 +105,25 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private getQueue(): Queue {
-    if (!this.queue) {
+  /** Each event type goes to its handling service's queue (contracts). */
+  private getQueueFor(jobName: string): Queue {
+    return this.getQueue(queueForEventType(jobName));
+  }
+
+  private getQueue(queueName: string): Queue {
+    let queue = this.queues.get(queueName);
+    if (!queue) {
       const url = process.env.REDIS_URL ?? "redis://localhost:6379";
-      this.queue = new Queue(EVENTS_QUEUE, { connection: parseRedisUrl(url) });
-      this.queue.on("error", (err: Error) => {
+      queue = new Queue(queueName, { connection: parseRedisUrl(url) });
+      queue.on("error", (err: Error) => {
         if (!this.redisDownLogged) {
           this.logger.warn(`BullMQ queue error: ${err.message}`);
           this.redisDownLogged = true;
         }
       });
+      this.queues.set(queueName, queue);
     }
-    return this.queue;
+    return queue;
   }
 }
 

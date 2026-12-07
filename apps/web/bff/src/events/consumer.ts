@@ -10,6 +10,7 @@ import {
   FORWARD_DELAY_MS,
   KNOWN_EVENT_TYPES,
   MAX_FORWARD_HOPS,
+  queueForEventType,
 } from "@factorymesh/contracts";
 
 /**
@@ -28,8 +29,9 @@ import {
  * grabs it again, starving the handling worker (observed 07/12: an
  * `orders.order.confirmed` event bounced 50 times, the BFF forwarded
  * 38 of them, hit the hop cap and was lost, stalling the order saga).
- * A foreign event that ever lands here is forwarded to the SHARED
- * queue, where its handler lives.
+ * A foreign event that ever lands here is forwarded directly to its
+ * handler's queue (queueForEventType) — never to the shared queue,
+ * which no longer has any consumer.
  *
  * Safety rules (CHK-4):
  *  - dedup via Redis SET `processed-events` (eventId, 24h TTL);
@@ -38,9 +40,8 @@ import {
  *    logged and THROWN (BullMQ moves it to the failed set) with NO
  *    state change and WITHOUT being marked processed.
  *  - a KNOWN event type this service does not handle is FORWARDED
- *    (re-queued with a fresh jobId, hop counter bumped, 2s delay),
- *    never failed: BullMQ delivers each job to exactly one worker on
- *    the shared queue, so an M2 saga event landing here must reach its
+ *    directly to its handling service's queue (queueForEventType),
+ *    never failed: a foreign event landing here must reach its
  *    handler. Truly unknown types still go to the failed set.
  */
 
@@ -233,10 +234,19 @@ export async function startEventsConsumer(options: StartConsumerOptions): Promis
     };
     clientFactoryInstalled = true;
   }
-  // Foreign events are forwarded to the SHARED queue (their handler
-  // lives there) — never back onto this queue, or they would loop
-  // here forever with no handler to claim them.
-  const sharedQueue = new Queue(SHARED_EVENTS_QUEUE, { connection: createNodeRedisClient(client) });
+  // Foreign events are forwarded directly to their handler's queue
+  // (queueForEventType) — never back onto this queue (they would loop
+  // here forever with no handler to claim them) and never onto the
+  // shared queue, which has no consumer anymore.
+  const queues = new Map<string, Queue>();
+  const getQueue = (queueName: string): Queue => {
+    let queue = queues.get(queueName);
+    if (!queue) {
+      queue = new Queue(queueName, { connection: createNodeRedisClient(client) });
+      queues.set(queueName, queue);
+    }
+    return queue;
+  };
   const worker = new Worker(
     EVENTS_QUEUE,
     async (job) => {
@@ -248,7 +258,10 @@ export async function startEventsConsumer(options: StartConsumerOptions): Promis
             typeof jobData === "object" && jobData !== null
               ? { ...(jobData as Record<string, unknown>), _forwardHops: hops }
               : jobData;
-          await sharedQueue.add(jobName, data, { jobId: randomUUID(), delay: FORWARD_DELAY_MS });
+          await getQueue(queueForEventType(jobName)).add(jobName, data, {
+            jobId: randomUUID(),
+            delay: FORWARD_DELAY_MS,
+          });
         },
         logger,
       });
