@@ -463,9 +463,7 @@ describe("PurchasingService — PR → PO → receive → QC → usable stock", 
       },
     });
     // Non-conversion audit rows carry no details.
-    expect(audit.find((a) => a.action === "purchasing.pr.created")).not.toHaveProperty(
-      "details",
-    );
+    expect(audit.find((a) => a.action === "purchasing.pr.created")).not.toHaveProperty("details");
     // Unknown document-line unit is refused by validation.
     const unknown = service.createPr(
       T1,
