@@ -10,6 +10,15 @@
 -- 0001_init.sql (scripts/migrate.ts reapplies every drizzle/*.sql in
 -- filename order on each run).
 
+-- Line position: document lines keep the order they were entered in.
+-- Line ids are random UUIDs, so ORDER BY id scrambled multi-line
+-- documents. Nullable, no backfill: lines written before this column
+-- keep NULL and read back in id order exactly as before (R-2); new
+-- lines record their entry position.
+ALTER TABLE pr_lines ADD COLUMN IF NOT EXISTS position integer;
+ALTER TABLE po_lines ADD COLUMN IF NOT EXISTS position integer;
+ALTER TABLE receipt_lines ADD COLUMN IF NOT EXISTS position integer;
+
 ALTER TABLE pr_lines
   ADD COLUMN IF NOT EXISTS uom text,
   ADD COLUMN IF NOT EXISTS conversion_factor integer,

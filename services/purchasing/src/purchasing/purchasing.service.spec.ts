@@ -623,4 +623,61 @@ describe("PurchasingService — PR → PO → receive → QC → usable stock", 
     expect(db.poLines.every((r) => r["uom"] === null)).toBe(true);
     expect(db.receiptLines.every((r) => r["uom"] === null)).toBe(true);
   });
+
+  it("PR -> PO -> receipt keep entered line order even when line ids sort backwards", async () => {
+    // Same regression class as orders quote_lines: line ids are random
+    // UUIDs, so ordering by id scrambled multi-line documents. Reverse
+    // the stored ids to simulate the unlucky draw at each step.
+    const pr = await service.createPr(
+      T1,
+      {
+        supplierId: SUPPLIER,
+        requestedBy: "u-purch",
+        lines: [
+          { itemId: ITEM_A, qty: 10, unitPrice: 100 },
+          { itemId: ITEM_B, qty: 5, unitPrice: 50 },
+        ],
+      },
+      PURCHASER,
+    );
+    expect(db.prLines.map((r) => r["position"])).toEqual([0, 1]);
+    const prIds = db.prLines.map((r) => r["id"]).reverse();
+    db.prLines.forEach((r, i) => {
+      r["id"] = prIds[i];
+    });
+    const approved = await service.approvePr(T1, pr.id, { approvedBy: "u-admin" }, ADMIN);
+    expect(approved.lines.map((l) => l.itemId)).toEqual([ITEM_A, ITEM_B]);
+    const po = await service.createPo(T1, { prId: pr.id }, PURCHASER);
+    expect(po.lines.map((l) => [l.itemId, l.qtyOrdered])).toEqual([
+      [ITEM_A, 10],
+      [ITEM_B, 5],
+    ]);
+    expect(db.poLines.map((r) => r["position"])).toEqual([0, 1]);
+    const poIds = db.poLines.map((r) => r["id"]).reverse();
+    db.poLines.forEach((r, i) => {
+      r["id"] = poIds[i];
+    });
+    const fetchedPo = await service.getPo(T1, po.id);
+    expect(fetchedPo.lines.map((l) => l.itemId)).toEqual([ITEM_A, ITEM_B]);
+    const receipt = await service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [
+          { itemId: ITEM_B, qty: 5, warehouseId: WH },
+          { itemId: ITEM_A, qty: 10, warehouseId: WH },
+        ],
+      },
+      PURCHASER,
+      "token",
+    );
+    expect(receipt.lines.map((l) => l.itemId)).toEqual([ITEM_B, ITEM_A]);
+    expect(db.receiptLines.map((r) => r["position"])).toEqual([0, 1]);
+    const receiptIds = db.receiptLines.map((r) => r["id"]).reverse();
+    db.receiptLines.forEach((r, i) => {
+      r["id"] = receiptIds[i];
+    });
+    const fetchedReceipt = await service.getReceipt(T1, receipt.id);
+    expect(fetchedReceipt.lines.map((l) => l.itemId)).toEqual([ITEM_B, ITEM_A]);
+  });
 });

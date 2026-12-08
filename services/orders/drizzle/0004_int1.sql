@@ -16,6 +16,12 @@
 -- Idempotent: scripts/migrate.ts re-applies every drizzle/*.sql file in
 -- order on each run, so every statement here must be safe to re-run.
 
+-- Line position: document lines keep the order they were entered in.
+-- quote_lines.id is a random UUID, so ORDER BY id scrambled multi-line
+-- quotes (and orders derived from them). Nullable, no backfill: lines
+-- written before this column keep NULL and read back in id order exactly
+-- as before (R-2); new lines record their entry position.
+ALTER TABLE quote_lines ADD COLUMN IF NOT EXISTS position integer;
 ALTER TABLE quote_lines ADD COLUMN IF NOT EXISTS uom text;
 ALTER TABLE quote_lines ADD COLUMN IF NOT EXISTS conversion_factor integer;
 ALTER TABLE quote_lines ADD COLUMN IF NOT EXISTS uom_qty integer;

@@ -258,4 +258,38 @@ describe("SalesService — box-of-10 unit (GOAL-005)", () => {
       }),
     ).rejects.toMatchObject({ response: { code: "VALIDATION_FAILED" } });
   });
+
+  it("quote -> order keeps entered line order even when line ids sort backwards", async () => {
+    // Regression (CI run 48092498378): quote_lines had no position and
+    // reads ordered by the random UUID id, so an order derived from a
+    // quote could list its lines scrambled. Simulate the unlucky UUID
+    // draw by reversing the stored ids after creation.
+    const quote = await service.createQuote(
+      T1,
+      {
+        lines: [
+          { itemId: ITEM_A, qty: 6, unitPrice: 100 },
+          { itemId: ITEM_B, qty: 2, unitPrice: 50 },
+        ],
+      },
+      ACTOR,
+    );
+    expect(db.quoteLines.map((r) => r["position"])).toEqual([0, 1]);
+    const ids = db.quoteLines.map((r) => r["id"]).reverse();
+    db.quoteLines.forEach((r, i) => {
+      r["id"] = ids[i];
+    });
+    const fetched = await service.getQuote(T1, quote.id);
+    expect(fetched.lines.map((l) => [l.itemId, l.qty])).toEqual([
+      [ITEM_A, 6],
+      [ITEM_B, 2],
+    ]);
+    const order = await service.createOrder(T1, { quoteId: quote.id }, ACTOR);
+    expect(order.lines.map((l) => [l.itemId, l.qtyOrdered])).toEqual([
+      [ITEM_A, 6],
+      [ITEM_B, 2],
+    ]);
+    const fetchedOrder = await service.getOrder(T1, order.id);
+    expect(fetchedOrder.lines.map((l) => l.itemId)).toEqual([ITEM_A, ITEM_B]);
+  });
 });

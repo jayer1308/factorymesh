@@ -99,13 +99,14 @@ export function fakePool(db: FakeDb): Pool {
         quote_id: p0,
         item_id: p1,
         item_code: p2,
-        qty: p3,
-        unit_price: p4,
-        line_total: p5,
-        uom: p6 ?? null,
-        conversion_factor: p7 ?? null,
-        uom_qty: p8 ?? null,
-        base_qty: p9 ?? null,
+        position: p3 ?? null,
+        qty: p4,
+        unit_price: p5,
+        line_total: p6,
+        uom: p7 ?? null,
+        conversion_factor: p8 ?? null,
+        uom_qty: p9 ?? null,
+        base_qty: p10 ?? null,
       };
       db.quoteLines.push(row);
       return { rows: [row], rowCount: 1 };
@@ -123,7 +124,12 @@ export function fakePool(db: FakeDb): Pool {
     if (normalized.startsWith("SELECT * FROM quote_lines WHERE quote_id = $1")) {
       const rows = db.quoteLines
         .filter((r) => r["quote_id"] === p0)
-        .sort((a, b) => String(a["id"]).localeCompare(String(b["id"])));
+        .sort(
+          (a, b) =>
+            (a["position"] == null ? Number.MAX_SAFE_INTEGER : Number(a["position"])) -
+              (b["position"] == null ? Number.MAX_SAFE_INTEGER : Number(b["position"])) ||
+            String(a["id"]).localeCompare(String(b["id"])),
+        );
       return { rows, rowCount: rows.length };
     }
     if (normalized.startsWith("UPDATE quotes SET status = 'confirmed'")) {

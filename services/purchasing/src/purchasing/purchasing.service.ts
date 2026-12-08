@@ -452,7 +452,7 @@ export class PurchasingService {
     const out: PurchaseRequisition[] = [];
     for (const row of rows) {
       const lines = await this.pool.query<Row>(
-        `SELECT * FROM pr_lines WHERE pr_id = $1 ORDER BY id ASC`,
+        `SELECT * FROM pr_lines WHERE pr_id = $1 ORDER BY position ASC NULLS LAST, id ASC`,
         [row["id"]],
       );
       out.push(mapPr(row, lines.rows));
@@ -485,20 +485,21 @@ export class PurchasingService {
       const row = rows[0];
       if (!row) throw notFound("purchase requisition");
       const lineRows: Row[] = [];
-      for (const line of input.lines) {
+      for (const [index, line] of input.lines.entries()) {
         // Box-of-10 line: qty is boxes and unitPrice is per box, so
         // line_total stays input qty x unitPrice while the stored qty
         // is the base quantity (boxes x 10) with the conversion
         // recorded alongside. Base lines store NULL conversion columns.
         const resolved = resolveLineQuantity({ qty: line.qty, uom: line.uom });
         const inserted = await client.query<Row>(
-          `INSERT INTO pr_lines (pr_id, item_id, item_code, qty, unit_price, line_total,
+          `INSERT INTO pr_lines (pr_id, item_id, item_code, position, qty, unit_price, line_total,
                                  uom, conversion_factor, uom_qty, base_qty)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
           [
             row["id"],
             line.itemId,
             line.itemCode ?? null,
+            index,
             resolved.baseQty,
             line.unitPrice,
             line.qty * line.unitPrice,
@@ -539,7 +540,7 @@ export class PurchasingService {
     const row = rows[0];
     if (!row) throw notFound("purchase requisition");
     const lines = await this.pool.query<Row>(
-      `SELECT * FROM pr_lines WHERE pr_id = $1 ORDER BY id ASC`,
+      `SELECT * FROM pr_lines WHERE pr_id = $1 ORDER BY position ASC NULLS LAST, id ASC`,
       [prId],
     );
     return mapPr(row, lines.rows);
@@ -577,7 +578,7 @@ export class PurchasingService {
       const updatedRow = updated.rows[0];
       if (!updatedRow) throw notFound("purchase requisition");
       const lines = await client.query<Row>(
-        `SELECT * FROM pr_lines WHERE pr_id = $1 ORDER BY id ASC`,
+        `SELECT * FROM pr_lines WHERE pr_id = $1 ORDER BY position ASC NULLS LAST, id ASC`,
         [prId],
       );
       await this.insertAudit(client, {
@@ -608,7 +609,7 @@ export class PurchasingService {
     const row = rows[0];
     if (!row) throw notFound("purchase order");
     const lines = await client.query<Row>(
-      `SELECT * FROM po_lines WHERE po_id = $1 ORDER BY id ASC`,
+      `SELECT * FROM po_lines WHERE po_id = $1 ORDER BY position ASC NULLS LAST, id ASC`,
       [poId],
     );
     return { row, lines: lines.rows };
@@ -622,7 +623,7 @@ export class PurchasingService {
     const out: PurchaseOrder[] = [];
     for (const row of rows) {
       const lines = await this.pool.query<Row>(
-        `SELECT * FROM po_lines WHERE po_id = $1 ORDER BY id ASC`,
+        `SELECT * FROM po_lines WHERE po_id = $1 ORDER BY position ASC NULLS LAST, id ASC`,
         [row["id"]],
       );
       out.push(mapPo(row, lines.rows));
@@ -650,7 +651,7 @@ export class PurchasingService {
         );
       }
       const prLines = await client.query<Row>(
-        `SELECT * FROM pr_lines WHERE pr_id = $1 ORDER BY id ASC`,
+        `SELECT * FROM pr_lines WHERE pr_id = $1 ORDER BY position ASC NULLS LAST, id ASC`,
         [parsed.data.prId],
       );
       if (prLines.rows.length === 0) {
@@ -668,19 +669,20 @@ export class PurchasingService {
       const poRow = poRows[0];
       if (!poRow) throw notFound("purchase order");
       const lineRows: Row[] = [];
-      for (const prLine of prLines.rows) {
+      for (const [index, prLine] of prLines.rows.entries()) {
         // qty_ordered is the PR line's base quantity; the recorded
         // box-of-10 conversion (NULLs on base lines) copies across so
         // the PO line states the same explicit conversion.
         const inserted = await client.query<Row>(
-          `INSERT INTO po_lines (po_id, pr_line_id, item_id, item_code, qty_ordered, unit_price, line_total,
+          `INSERT INTO po_lines (po_id, pr_line_id, item_id, item_code, position, qty_ordered, unit_price, line_total,
                                  uom, conversion_factor, uom_qty, base_qty)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
           [
             poRow["id"],
             prLine["id"],
             prLine["item_id"],
             prLine["item_code"] ?? null,
+            index,
             prLine["qty"],
             prLine["unit_price"],
             prLine["line_total"],
@@ -811,16 +813,17 @@ export class PurchasingService {
       const receiptRow = receiptRows[0];
       if (!receiptRow) throw notFound("receipt");
       const receiptLineRows: Row[] = [];
-      for (const { poLine, qty, warehouseId, resolved } of matched) {
+      for (const [index, { poLine, qty, warehouseId, resolved }] of matched.entries()) {
         const inserted = await client.query<Row>(
-          `INSERT INTO receipt_lines (receipt_id, po_line_id, item_id, warehouse_id, qty_received,
+          `INSERT INTO receipt_lines (receipt_id, po_line_id, item_id, warehouse_id, position, qty_received,
                                       uom, conversion_factor, uom_qty, base_qty)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
           [
             receiptRow["id"],
             poLine["id"],
             poLine["item_id"],
             warehouseId,
+            index,
             qty,
             resolved.uom ?? null,
             resolved.conversionFactor ?? null,
@@ -1027,7 +1030,7 @@ export class PurchasingService {
     const row = rows[0];
     if (!row) throw notFound("receipt");
     const lines = await client.query<Row>(
-      `SELECT * FROM receipt_lines WHERE receipt_id = $1 ORDER BY id ASC`,
+      `SELECT * FROM receipt_lines WHERE receipt_id = $1 ORDER BY position ASC NULLS LAST, id ASC`,
       [receiptId],
     );
     return { row, lines: lines.rows };
@@ -1047,7 +1050,7 @@ export class PurchasingService {
     const out: Receipt[] = [];
     for (const row of rows) {
       const lines = await this.pool.query<Row>(
-        `SELECT * FROM receipt_lines WHERE receipt_id = $1 ORDER BY id ASC`,
+        `SELECT * FROM receipt_lines WHERE receipt_id = $1 ORDER BY position ASC NULLS LAST, id ASC`,
         [row["id"]],
       );
       out.push(mapReceipt(row, lines.rows));

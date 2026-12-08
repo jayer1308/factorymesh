@@ -412,7 +412,7 @@ export class SalesService {
     const out: Quote[] = [];
     for (const row of rows) {
       const lines = await this.pool.query<Row>(
-        `SELECT * FROM quote_lines WHERE quote_id = $1 ORDER BY id ASC`,
+        `SELECT * FROM quote_lines WHERE quote_id = $1 ORDER BY position ASC NULLS LAST, id ASC`,
         [row["id"]],
       );
       out.push(mapQuote(row, lines.rows));
@@ -437,19 +437,20 @@ export class SalesService {
       const row = rows[0];
       if (!row) throw notFound("quote");
       const lineRows: Row[] = [];
-      for (const line of input.lines) {
+      for (const [index, line] of input.lines.entries()) {
         // qty is stored in base units; unitPrice is per stated unit
         // (per box on a box-of-10 line), so line_total uses input qty.
         const resolved = resolveLineQuantity(line);
         const inserted = await client.query<Row>(
           `INSERT INTO quote_lines
-             (quote_id, item_id, item_code, qty, unit_price, line_total,
+             (quote_id, item_id, item_code, position, qty, unit_price, line_total,
               uom, conversion_factor, uom_qty, base_qty)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
           [
             row["id"],
             line.itemId,
             line.itemCode ?? null,
+            index,
             resolved.baseQty,
             line.unitPrice,
             line.qty * line.unitPrice,
@@ -483,7 +484,7 @@ export class SalesService {
     const row = rows[0];
     if (!row) throw notFound("quote");
     const lines = await this.pool.query<Row>(
-      `SELECT * FROM quote_lines WHERE quote_id = $1 ORDER BY id ASC`,
+      `SELECT * FROM quote_lines WHERE quote_id = $1 ORDER BY position ASC NULLS LAST, id ASC`,
       [quoteId],
     );
     return mapQuote(row, lines.rows);
@@ -506,7 +507,7 @@ export class SalesService {
         [quoteId],
       );
       const lines = await client.query<Row>(
-        `SELECT * FROM quote_lines WHERE quote_id = $1 ORDER BY id ASC`,
+        `SELECT * FROM quote_lines WHERE quote_id = $1 ORDER BY position ASC NULLS LAST, id ASC`,
         [quoteId],
       );
       const updatedRow = updated.rows[0];
@@ -609,7 +610,7 @@ export class SalesService {
       }
       if (fromQuoteOnly && quoteRow) {
         const quoteLines = await client.query<Row>(
-          `SELECT * FROM quote_lines WHERE quote_id = $1 ORDER BY id ASC`,
+          `SELECT * FROM quote_lines WHERE quote_id = $1 ORDER BY position ASC NULLS LAST, id ASC`,
           [quoteId],
         );
         if (quoteLines.rows.length === 0) throw validationFailed("quote has no lines");
