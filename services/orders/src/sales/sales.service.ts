@@ -9,6 +9,7 @@ import {
   InventoryReservationReleasedPayloadSchema,
   isLegalOrderTransition,
   remainingToShip,
+  resolveLineQuantity,
   ReservationCreatedPayloadSchema,
   SagaCompensatePayloadSchema,
   ShipOrderSchema,
@@ -20,8 +21,10 @@ import {
   type InventoryReservationCreatedPayload,
   type InventoryReservationFailedPayload,
   type InventoryReservationReleasedPayload,
+  type AuditEntry,
   type OrderRevision,
   type Quote,
+  type ResolvedLineQuantity,
   type ReservationCreatedPayload,
   type SalesOrder,
 } from "@factorymesh/contracts";
@@ -83,6 +86,17 @@ export async function defaultInventoryClient(
   };
 }
 
+/** Actor of a write: the authenticated user (guard) + their role. */
+export interface Actor {
+  userId: string;
+  role: string;
+}
+
+const SYSTEM_ACTOR: Actor = { userId: "system", role: "system" };
+
+/** Audit entry as returned by GET /audit: platform shape + details. */
+export type SalesAuditEntry = AuditEntry & { details: Record<string, unknown> | null };
+
 type Row = QueryResultRow;
 
 const toIso = (v: Date | string): string => (v instanceof Date ? v.toISOString() : String(v));
@@ -116,8 +130,42 @@ function optString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+/**
+ * Box-of-10 conversion fields for a stored line row (GOAL-005). Present
+ * only when the row's uom is non-null; base-unit and pre-GOAL-005 rows
+ * (all four columns NULL) map to no fields at all, so their JSON is
+ * unchanged.
+ */
+function conversionFields(row: Row): {
+  uom?: "box-of-10";
+  conversionFactor?: 10;
+  uomQty?: number;
+  baseQty?: number;
+} {
+  if (row["uom"] !== "box-of-10") return {};
+  return {
+    uom: "box-of-10",
+    conversionFactor: toNum(row["conversion_factor"]) as 10,
+    uomQty: toNum(row["uom_qty"]),
+    baseQty: toNum(row["base_qty"]),
+  };
+}
+
+/**
+ * Column values for a resolved line quantity, in SQL parameter order
+ * (uom, conversion_factor, uom_qty, base_qty). Base-unit lines persist
+ * four NULLs; base_qty is recorded only on box lines.
+ */
+function conversionColumns(resolved: ResolvedLineQuantity): [unknown, unknown, unknown, unknown] {
+  if (!resolved.uom) return [null, null, null, null];
+  return [resolved.uom, resolved.conversionFactor, resolved.uomQty, resolved.baseQty];
+}
+
 function mapQuote(row: Row, lines: Row[]): Quote {
-  const total = lines.reduce((sum, l) => sum + toNum(l["qty"]) * toNum(l["unit_price"]), 0);
+  // Fallback total is the sum of line totals: on a box line qty is the
+  // base quantity while unit_price is per box, so qty * unit_price
+  // would overstate it.
+  const total = lines.reduce((sum, l) => sum + toNum(l["line_total"]), 0);
   const quote: Quote = {
     id: row["id"] as string,
     tenantId: row["tenant_id"] as string,
@@ -134,6 +182,7 @@ function mapQuote(row: Row, lines: Row[]): Quote {
       qty: toNum(l["qty"]),
       unitPrice: toNum(l["unit_price"]),
       lineTotal: toNum(l["line_total"]),
+      ...conversionFields(l),
       ...(optString(l["item_code"]) ? { itemCode: l["item_code"] as string } : {}),
     })),
   };
@@ -154,6 +203,7 @@ function mapOrderLine(row: Row): SalesOrder["lines"][number] {
     qtyCancelled: toNum(row["qty_cancelled"]),
     unitPrice: toNum(row["unit_price"]),
     lineTotal: toNum(row["line_total"]),
+    ...conversionFields(row),
   };
   const itemCode = optString(row["item_code"]);
   if (itemCode) line.itemCode = itemCode;
@@ -204,6 +254,24 @@ function mapDemand(row: Row): Demand {
   return demand;
 }
 
+function mapAudit(row: Row): SalesAuditEntry {
+  const details = row["details"];
+  return {
+    id: row["id"] as string,
+    tenantId: row["tenant_id"] as string,
+    actorUserId: row["actor_user_id"] as string,
+    actorRole: row["actor_role"] as string,
+    action: row["action"] as string,
+    resourceType: row["resource_type"] as string,
+    resourceId: (row["resource_id"] as string | null) ?? null,
+    reason: (row["reason"] as string | null) ?? null,
+    correlationId: (row["correlation_id"] as string | null) ?? null,
+    details:
+      typeof details === "object" && details !== null ? (details as Record<string, unknown>) : null,
+    occurredAt: toIso(row["occurred_at"] as Date),
+  };
+}
+
 function mapRevision(row: Row): OrderRevision {
   const lines = (row["lines"] as unknown[]).map((l) => {
     const rec = l as Record<string, unknown>;
@@ -218,6 +286,16 @@ function mapRevision(row: Row): OrderRevision {
       qtyCancelled: Number(rec["qtyCancelled"]),
       unitPrice: Number(rec["unitPrice"]),
       lineTotal: Number(rec["lineTotal"]),
+      // Box-of-10 conversion fields ride along in the snapshot JSON;
+      // snapshots taken before GOAL-005 simply have none.
+      ...(rec["uom"] === "box-of-10"
+        ? {
+            uom: "box-of-10" as const,
+            conversionFactor: Number(rec["conversionFactor"]) as 10,
+            uomQty: Number(rec["uomQty"]),
+            baseQty: Number(rec["baseQty"]),
+          }
+        : {}),
       ...(typeof rec["itemCode"] === "string" ? { itemCode: rec["itemCode"] } : {}),
       ...(typeof rec["reservationId"] === "string" ? { reservationId: rec["reservationId"] } : {}),
     } as SalesOrder["lines"][number];
@@ -263,6 +341,67 @@ export class SalesService {
     private readonly inventoryClient: InventoryClient = defaultInventoryClient,
   ) {}
 
+  // -- audit -------------------------------------------------------------
+
+  /**
+   * Record a box-of-10 conversion in audit_log, in the SAME transaction
+   * as the document write (GOAL-005): every created/revised box line
+   * leaves an explicit, retrievable conversion record. Base-unit lines
+   * convert nothing and write no row.
+   */
+  private async insertConversionAudit(
+    client: PoolClient,
+    entry: {
+      tenantId: string;
+      actor: Actor;
+      resourceType: "quote" | "sales_order";
+      resourceId: string;
+      itemId: string;
+      lineId?: string;
+      resolved: ResolvedLineQuantity;
+    },
+  ): Promise<void> {
+    if (!entry.resolved.uom) return;
+    const details = {
+      itemId: entry.itemId,
+      ...(entry.lineId ? { lineId: entry.lineId } : {}),
+      uom: entry.resolved.uom,
+      conversionFactor: entry.resolved.conversionFactor,
+      uomQty: entry.resolved.uomQty,
+      baseQty: entry.resolved.baseQty,
+    };
+    await client.query(
+      `INSERT INTO audit_log
+         (tenant_id, actor_user_id, actor_role, action, resource_type,
+          resource_id, reason, correlation_id, details)
+       VALUES ($1, $2, $3, 'unit_conversion.recorded', $4, $5, NULL, NULL, $6)`,
+      [
+        entry.tenantId,
+        entry.actor.userId,
+        entry.actor.role,
+        entry.resourceType,
+        entry.resourceId,
+        JSON.stringify(details),
+      ],
+    );
+  }
+
+  async listAudit(tenantId: string, resourceId?: string, limit = 100): Promise<SalesAuditEntry[]> {
+    const { rows } =
+      resourceId === undefined
+        ? await this.pool.query<Row>(
+            `SELECT * FROM audit_log WHERE tenant_id = $1
+              ORDER BY occurred_at DESC, id DESC LIMIT $2`,
+            [tenantId, limit],
+          )
+        : await this.pool.query<Row>(
+            `SELECT * FROM audit_log WHERE tenant_id = $1 AND resource_id = $2
+              ORDER BY occurred_at DESC, id DESC LIMIT $3`,
+            [tenantId, resourceId, limit],
+          );
+    return rows.map(mapAudit);
+  }
+
   // -- quotes ------------------------------------------------------------
 
   async listQuotes(tenantId: string): Promise<Quote[]> {
@@ -281,7 +420,7 @@ export class SalesService {
     return out;
   }
 
-  async createQuote(tenantId: string, body: unknown): Promise<Quote> {
+  async createQuote(tenantId: string, body: unknown, actor: Actor = SYSTEM_ACTOR): Promise<Quote> {
     const parsed = CreateQuoteSchema.safeParse(body);
     if (!parsed.success) {
       throw validationFailed(parsed.error.issues[0]?.message ?? "invalid quote");
@@ -299,19 +438,37 @@ export class SalesService {
       if (!row) throw notFound("quote");
       const lineRows: Row[] = [];
       for (const line of input.lines) {
+        // qty is stored in base units; unitPrice is per stated unit
+        // (per box on a box-of-10 line), so line_total uses input qty.
+        const resolved = resolveLineQuantity(line);
         const inserted = await client.query<Row>(
-          `INSERT INTO quote_lines (quote_id, item_id, item_code, qty, unit_price, line_total)
-           VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+          `INSERT INTO quote_lines
+             (quote_id, item_id, item_code, qty, unit_price, line_total,
+              uom, conversion_factor, uom_qty, base_qty)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
           [
             row["id"],
             line.itemId,
             line.itemCode ?? null,
-            line.qty,
+            resolved.baseQty,
             line.unitPrice,
             line.qty * line.unitPrice,
+            ...conversionColumns(resolved),
           ],
         );
-        if (inserted.rows[0]) lineRows.push(inserted.rows[0]);
+        const lineRow = inserted.rows[0];
+        if (lineRow) {
+          lineRows.push(lineRow);
+          await this.insertConversionAudit(client, {
+            tenantId,
+            actor,
+            resourceType: "quote",
+            resourceId: row["id"] as string,
+            itemId: line.itemId,
+            lineId: lineRow["id"] as string,
+            resolved,
+          });
+        }
       }
       return mapQuote(row, lineRows);
     });
@@ -380,53 +537,163 @@ export class SalesService {
     return out;
   }
 
-  async createOrder(tenantId: string, body: unknown): Promise<SalesOrder> {
-    const parsed = CreateOrderSchema.safeParse(body);
-    if (!parsed.success) {
-      throw validationFailed(parsed.error.issues[0]?.message ?? "invalid order");
+  /**
+   * Create an order, either directly from explicit lines or from a
+   * quote. Explicit lines are resolved through resolveLineQuantity
+   * (box-of-10 lines store the base quantity plus the recorded
+   * conversion). A body of { quoteId } with no lines derives the order
+   * lines from the quote, copying each quote line verbatim — quantity,
+   * price, line total and the conversion fields — so a box line on the
+   * quote stays a box line on the order, never re-converted.
+   */
+  async createOrder(
+    tenantId: string,
+    body: unknown,
+    actor: Actor = SYSTEM_ACTOR,
+  ): Promise<SalesOrder> {
+    const raw = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+    const fromQuoteOnly =
+      typeof raw["quoteId"] === "string" &&
+      (raw["lines"] === undefined || (Array.isArray(raw["lines"]) && raw["lines"].length === 0));
+    let quoteId: string | undefined;
+    let partnerId: string | undefined;
+    let code: string | undefined;
+    let currency: string | undefined;
+    let explicitLines: {
+      itemId: string;
+      itemCode?: string;
+      qty: number;
+      uom?: "box-of-10";
+      unitPrice: number;
+    }[] = [];
+    if (fromQuoteOnly) {
+      quoteId = raw["quoteId"] as string;
+      partnerId = typeof raw["partnerId"] === "string" ? raw["partnerId"] : undefined;
+      code = typeof raw["code"] === "string" ? raw["code"] : undefined;
+      currency = typeof raw["currency"] === "string" ? raw["currency"] : undefined;
+    } else {
+      const parsed = CreateOrderSchema.safeParse(body);
+      if (!parsed.success) {
+        throw validationFailed(parsed.error.issues[0]?.message ?? "invalid order");
+      }
+      quoteId = parsed.data.quoteId;
+      partnerId = parsed.data.partnerId;
+      code = parsed.data.code;
+      currency = parsed.data.currency;
+      explicitLines = parsed.data.lines;
     }
-    const input = parsed.data;
-    if (input.quoteId) {
-      const quote = await this.pool.query(
-        `SELECT id FROM quotes WHERE tenant_id = $1 AND id = $2`,
-        [tenantId, input.quoteId],
-      );
-      if ((quote.rowCount ?? 0) === 0) throw notFound("quote");
-    }
-    const code = input.code ?? randomCode("SO");
-    const total = input.lines.reduce((sum, l) => sum + l.qty * l.unitPrice, 0);
+    const orderCode = code ?? randomCode("SO");
     return withTx(this.pool, async (client) => {
+      // Normalize both sources to prepared lines before inserting, so
+      // the order total is known up front. qtyOrdered is always the
+      // base quantity; lineTotal uses the stated quantity (per box on
+      // box lines).
+      interface PreparedLine {
+        itemId: string;
+        itemCode: string | null;
+        qtyOrdered: number;
+        unitPrice: number;
+        lineTotal: number;
+        columns: [unknown, unknown, unknown, unknown];
+        resolved: ResolvedLineQuantity;
+      }
+      const prepared: PreparedLine[] = [];
+      let quoteRow: Row | undefined;
+      if (quoteId) {
+        const quote = await client.query<Row>(
+          `SELECT * FROM quotes WHERE tenant_id = $1 AND id = $2`,
+          [tenantId, quoteId],
+        );
+        quoteRow = quote.rows[0];
+        if (!quoteRow) throw notFound("quote");
+      }
+      if (fromQuoteOnly && quoteRow) {
+        const quoteLines = await client.query<Row>(
+          `SELECT * FROM quote_lines WHERE quote_id = $1 ORDER BY id ASC`,
+          [quoteId],
+        );
+        if (quoteLines.rows.length === 0) throw validationFailed("quote has no lines");
+        for (const l of quoteLines.rows) {
+          const isBox = l["uom"] === "box-of-10";
+          prepared.push({
+            itemId: l["item_id"] as string,
+            itemCode: optString(l["item_code"]) ?? null,
+            qtyOrdered: toNum(l["qty"]),
+            unitPrice: toNum(l["unit_price"]),
+            lineTotal: toNum(l["line_total"]),
+            columns: isBox
+              ? [l["uom"], l["conversion_factor"], l["uom_qty"], l["base_qty"]]
+              : [null, null, null, null],
+            resolved: isBox
+              ? {
+                  baseQty: toNum(l["base_qty"]),
+                  uom: "box-of-10",
+                  conversionFactor: 10,
+                  uomQty: toNum(l["uom_qty"]),
+                }
+              : { baseQty: toNum(l["qty"]) },
+          });
+        }
+      } else {
+        for (const line of explicitLines) {
+          const resolved = resolveLineQuantity(line);
+          prepared.push({
+            itemId: line.itemId,
+            itemCode: line.itemCode ?? null,
+            qtyOrdered: resolved.baseQty,
+            unitPrice: line.unitPrice,
+            lineTotal: line.qty * line.unitPrice,
+            columns: conversionColumns(resolved),
+            resolved,
+          });
+        }
+      }
+      const total = prepared.reduce((sum, l) => sum + l.lineTotal, 0);
       const { rows } = await client.query<Row>(
         `INSERT INTO sales_orders (tenant_id, partner_id, quote_id, code, currency, total_amount)
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
         [
           tenantId,
-          input.partnerId ?? null,
-          input.quoteId ?? null,
-          code,
-          input.currency ?? "VND",
+          partnerId ?? (fromQuoteOnly ? (optUuid(quoteRow?.["partner_id"]) ?? null) : null),
+          quoteId ?? null,
+          orderCode,
+          currency ?? (fromQuoteOnly ? String(quoteRow?.["currency"] ?? "VND") : "VND"),
           total,
         ],
       );
       const row = rows[0];
       if (!row) throw notFound("order");
       const lineRows: Row[] = [];
-      for (const [index, line] of input.lines.entries()) {
+      for (const [index, line] of prepared.entries()) {
         const inserted = await client.query<Row>(
           `INSERT INTO order_lines
-             (order_id, item_id, item_code, position, qty_ordered, unit_price, line_total)
-           VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+             (order_id, item_id, item_code, position, qty_ordered, unit_price, line_total,
+              uom, conversion_factor, uom_qty, base_qty)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
           [
             row["id"],
             line.itemId,
-            line.itemCode ?? null,
+            line.itemCode,
             index,
-            line.qty,
+            line.qtyOrdered,
             line.unitPrice,
-            line.qty * line.unitPrice,
+            line.lineTotal,
+            ...line.columns,
           ],
         );
-        if (inserted.rows[0]) lineRows.push(inserted.rows[0]);
+        const lineRow = inserted.rows[0];
+        if (lineRow) {
+          lineRows.push(lineRow);
+          await this.insertConversionAudit(client, {
+            tenantId,
+            actor,
+            resourceType: "sales_order",
+            resourceId: row["id"] as string,
+            itemId: line.itemId,
+            lineId: lineRow["id"] as string,
+            resolved: line.resolved,
+          });
+        }
       }
       // Revision 1 snapshot: the order as created.
       await client.query(
@@ -516,7 +783,12 @@ export class SalesService {
    * totals / reserved / remaining. Old revisions stay untouched.
    * company_admin only (enforced by the controller's role decorator).
    */
-  async reviseOrder(tenantId: string, orderId: string, body: unknown): Promise<SalesOrder> {
+  async reviseOrder(
+    tenantId: string,
+    orderId: string,
+    body: unknown,
+    actor: Actor = SYSTEM_ACTOR,
+  ): Promise<SalesOrder> {
     const parsed = UpdateOrderSchema.safeParse(body);
     if (!parsed.success) {
       throw validationFailed(parsed.error.issues[0]?.message ?? "invalid revision");
@@ -533,15 +805,20 @@ export class SalesService {
       const newLines: Row[] = [];
       let position = 0;
       for (const inputLine of input.lines) {
+        // Resolve first: every quantity comparison and stored quantity
+        // below is in base units; line_total uses the stated quantity
+        // (unitPrice is per box on a box-of-10 line).
+        const resolved = resolveLineQuantity(inputLine);
+        const lineTotal = inputLine.qty * inputLine.unitPrice;
         if (inputLine.lineId) {
           const existing = byId.get(inputLine.lineId);
           if (!existing) throw notFound("order line");
           seen.add(inputLine.lineId);
           const shipped = toNum(existing["qty_shipped"]);
           const cancelled = toNum(existing["qty_cancelled"]);
-          if (inputLine.qty < shipped + cancelled) {
+          if (resolved.baseQty < shipped + cancelled) {
             throw validationFailed(
-              `line ${inputLine.lineId}: qty ${inputLine.qty} is below shipped+cancelled (${shipped + cancelled})`,
+              `line ${inputLine.lineId}: qty ${resolved.baseQty} is below shipped+cancelled (${shipped + cancelled})`,
             );
           }
           // Reserved quantity is recomputed from the current revision
@@ -550,40 +827,66 @@ export class SalesService {
           // the excess is released. (The inventory hold itself is not
           // re-reserved here — a later ship is still bounded by the
           // inventory reservation; see repair notes.)
-          const reserved = inputLine.qty - shipped - cancelled;
+          const reserved = resolved.baseQty - shipped - cancelled;
           const updated = await client.query<Row>(
             `UPDATE order_lines
                 SET item_id = $1, item_code = $2, position = $3, qty_ordered = $4,
-                    qty_reserved = $5, unit_price = $6, line_total = $7
-              WHERE id = $8 RETURNING *`,
+                    qty_reserved = $5, unit_price = $6, line_total = $7,
+                    uom = $8, conversion_factor = $9, uom_qty = $10, base_qty = $11
+              WHERE id = $12 RETURNING *`,
             [
               inputLine.itemId,
               inputLine.itemCode ?? null,
               position,
-              inputLine.qty,
+              resolved.baseQty,
               reserved,
               inputLine.unitPrice,
-              inputLine.qty * inputLine.unitPrice,
+              lineTotal,
+              ...conversionColumns(resolved),
               inputLine.lineId,
             ],
           );
-          if (updated.rows[0]) newLines.push(updated.rows[0]);
+          if (updated.rows[0]) {
+            newLines.push(updated.rows[0]);
+            await this.insertConversionAudit(client, {
+              tenantId,
+              actor,
+              resourceType: "sales_order",
+              resourceId: orderId,
+              itemId: inputLine.itemId,
+              lineId: inputLine.lineId,
+              resolved,
+            });
+          }
         } else {
           const inserted = await client.query<Row>(
             `INSERT INTO order_lines
-               (order_id, item_id, item_code, position, qty_ordered, unit_price, line_total)
-             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+               (order_id, item_id, item_code, position, qty_ordered, unit_price, line_total,
+                uom, conversion_factor, uom_qty, base_qty)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
             [
               orderId,
               inputLine.itemId,
               inputLine.itemCode ?? null,
               position,
-              inputLine.qty,
+              resolved.baseQty,
               inputLine.unitPrice,
-              inputLine.qty * inputLine.unitPrice,
+              lineTotal,
+              ...conversionColumns(resolved),
             ],
           );
-          if (inserted.rows[0]) newLines.push(inserted.rows[0]);
+          if (inserted.rows[0]) {
+            newLines.push(inserted.rows[0]);
+            await this.insertConversionAudit(client, {
+              tenantId,
+              actor,
+              resourceType: "sales_order",
+              resourceId: orderId,
+              itemId: inputLine.itemId,
+              lineId: inserted.rows[0]["id"] as string,
+              resolved,
+            });
+          }
         }
         position += 1;
       }
@@ -596,10 +899,7 @@ export class SalesService {
         }
         await client.query(`DELETE FROM order_lines WHERE id = $1`, [existing["id"]]);
       }
-      const total = newLines.reduce(
-        (sum, l) => sum + toNum(l["qty_ordered"]) * toNum(l["unit_price"]),
-        0,
-      );
+      const total = newLines.reduce((sum, l) => sum + toNum(l["line_total"]), 0);
       const newRevision = toNum(row["current_revision"]) + 1;
       const updated = await client.query<Row>(
         `UPDATE sales_orders
