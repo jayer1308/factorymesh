@@ -9,7 +9,9 @@ import {
   QcReceiptSchema,
   ReceivePoSchema,
   remainingToReceive,
+  resolveLineQuantity,
   type AuditEntry,
+  type ResolvedLineQuantity,
   type PoLine,
   type PurchaseOrder,
   type PurchaseRequisition,
@@ -58,6 +60,27 @@ export type InventoryClient = (
   call: InventoryQcCall,
   bearerToken: string,
 ) => Promise<InventoryQcResult>;
+
+/**
+ * Details recorded on a `unit_conversion.recorded` audit row (GOAL-005):
+ * the explicit box-of-10 conversion applied to one document line.
+ */
+export interface UnitConversionDetails {
+  itemId: string;
+  uom: "box-of-10";
+  conversionFactor: 10;
+  uomQty: number;
+  baseQty: number;
+}
+
+/**
+ * Audit entry as listed by Purchasing: the shared AuditEntry shape plus
+ * structured `details`, present only on rows that recorded them
+ * (unit conversions); omitted otherwise.
+ */
+export interface PurchasingAuditEntry extends AuditEntry {
+  details?: UnitConversionDetails;
+}
 
 const INVENTORY_URL = (): string => process.env.INVENTORY_URL ?? "http://localhost:3002";
 
@@ -142,6 +165,28 @@ function optString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+/**
+ * Attach the recorded box-of-10 conversion to a mapped line. The four
+ * fields appear only when the stored uom is non-null; base-unit lines
+ * (including every pre-GOAL-005 document) carry none of them.
+ */
+function withConversion<
+  T extends {
+    uom?: "box-of-10";
+    conversionFactor?: 10;
+    uomQty?: number;
+    baseQty?: number;
+  },
+>(line: T, row: Row): T {
+  if (row["uom"] != null) {
+    line.uom = row["uom"] as "box-of-10";
+    line.conversionFactor = toNum(row["conversion_factor"]) as 10;
+    line.uomQty = toNum(row["uom_qty"]);
+    line.baseQty = toNum(row["base_qty"]);
+  }
+  return line;
+}
+
 function mapPrLine(row: Row): PurchaseRequisition["lines"][number] {
   const line: PurchaseRequisition["lines"][number] = {
     id: row["id"] as string,
@@ -153,7 +198,7 @@ function mapPrLine(row: Row): PurchaseRequisition["lines"][number] {
   };
   const itemCode = optString(row["item_code"]);
   if (itemCode) line.itemCode = itemCode;
-  return line;
+  return withConversion(line, row);
 }
 
 function mapPr(row: Row, lines: Row[]): PurchaseRequisition {
@@ -188,7 +233,7 @@ function mapPoLine(row: Row): PoLine {
   };
   const itemCode = optString(row["item_code"]);
   if (itemCode) line.itemCode = itemCode;
-  return line;
+  return withConversion(line, row);
 }
 
 function mapPo(row: Row, lines: Row[]): PurchaseOrder {
@@ -207,7 +252,7 @@ function mapPo(row: Row, lines: Row[]): PurchaseOrder {
 }
 
 function mapReceiptLine(row: Row): Receipt["lines"][number] {
-  return {
+  const line: Receipt["lines"][number] = {
     id: row["id"] as string,
     receiptId: row["receipt_id"] as string,
     poLineId: row["po_line_id"] as string,
@@ -224,6 +269,7 @@ function mapReceiptLine(row: Row): Receipt["lines"][number] {
     createdAt: toIso(row["created_at"] as Date),
     updatedAt: toIso(row["updated_at"] as Date),
   };
+  return withConversion(line, row);
 }
 
 function mapReceipt(row: Row, lines: Row[]): Receipt {
@@ -239,8 +285,8 @@ function mapReceipt(row: Row, lines: Row[]): Receipt {
   };
 }
 
-function mapAudit(row: Row): AuditEntry {
-  return {
+function mapAudit(row: Row): PurchasingAuditEntry {
+  const entry: PurchasingAuditEntry = {
     id: row["id"] as string,
     tenantId: row["tenant_id"] as string,
     actorUserId: row["actor_user_id"] as string,
@@ -252,6 +298,14 @@ function mapAudit(row: Row): AuditEntry {
     correlationId: (row["correlation_id"] as string | null) ?? null,
     occurredAt: toIso(row["occurred_at"] as Date),
   };
+  const details = row["details"];
+  if (details != null) {
+    entry.details =
+      typeof details === "string"
+        ? (JSON.parse(details) as UnitConversionDetails)
+        : (details as UnitConversionDetails);
+  }
+  return entry;
 }
 
 async function withTx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>): Promise<T> {
@@ -310,13 +364,14 @@ export class PurchasingService {
       resourceId: string;
       reason?: string | null;
       correlationId?: string | null;
+      details?: UnitConversionDetails | null;
     },
   ): Promise<void> {
     await client.query(
       `INSERT INTO audit_log
          (tenant_id, actor_user_id, actor_role, action, resource_type,
-          resource_id, reason, correlation_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          resource_id, reason, correlation_id, details)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [
         entry.tenantId,
         entry.actor.userId,
@@ -326,11 +381,52 @@ export class PurchasingService {
         entry.resourceId,
         entry.reason ?? null,
         entry.correlationId ?? null,
+        entry.details ? JSON.stringify(entry.details) : null,
       ],
     );
   }
 
-  async listAudit(tenantId: string, resourceId?: string, limit = 100): Promise<AuditEntry[]> {
+  /**
+   * Record one box-of-10 conversion in the audit log, in the same
+   * transaction as the document that carries it (GOAL-005). No-op for
+   * base-unit lines (resolved quantity without a uom).
+   */
+  private async insertConversionAudit(
+    client: PoolClient,
+    entry: {
+      tenantId: string;
+      actor: Actor;
+      resourceType: "purchase_requisition" | "purchase_order" | "receipt";
+      resourceId: string;
+      itemId: string;
+      resolved: ResolvedLineQuantity;
+      correlationId: string;
+    },
+  ): Promise<void> {
+    const { resolved } = entry;
+    if (!resolved.uom || !resolved.conversionFactor || resolved.uomQty === undefined) return;
+    await this.insertAudit(client, {
+      tenantId: entry.tenantId,
+      actor: entry.actor,
+      action: "unit_conversion.recorded",
+      resourceType: entry.resourceType,
+      resourceId: entry.resourceId,
+      correlationId: entry.correlationId,
+      details: {
+        itemId: entry.itemId,
+        uom: resolved.uom,
+        conversionFactor: resolved.conversionFactor,
+        uomQty: resolved.uomQty,
+        baseQty: resolved.baseQty,
+      },
+    });
+  }
+
+  async listAudit(
+    tenantId: string,
+    resourceId?: string,
+    limit = 100,
+  ): Promise<PurchasingAuditEntry[]> {
     const { rows } =
       resourceId === undefined
         ? await this.pool.query<Row>(
@@ -390,19 +486,38 @@ export class PurchasingService {
       if (!row) throw notFound("purchase requisition");
       const lineRows: Row[] = [];
       for (const line of input.lines) {
+        // Box-of-10 line: qty is boxes and unitPrice is per box, so
+        // line_total stays input qty x unitPrice while the stored qty
+        // is the base quantity (boxes x 10) with the conversion
+        // recorded alongside. Base lines store NULL conversion columns.
+        const resolved = resolveLineQuantity({ qty: line.qty, uom: line.uom });
         const inserted = await client.query<Row>(
-          `INSERT INTO pr_lines (pr_id, item_id, item_code, qty, unit_price, line_total)
-           VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+          `INSERT INTO pr_lines (pr_id, item_id, item_code, qty, unit_price, line_total,
+                                 uom, conversion_factor, uom_qty, base_qty)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
           [
             row["id"],
             line.itemId,
             line.itemCode ?? null,
-            line.qty,
+            resolved.baseQty,
             line.unitPrice,
             line.qty * line.unitPrice,
+            resolved.uom ?? null,
+            resolved.conversionFactor ?? null,
+            resolved.uomQty ?? null,
+            resolved.uom ? resolved.baseQty : null,
           ],
         );
         if (inserted.rows[0]) lineRows.push(inserted.rows[0]);
+        await this.insertConversionAudit(client, {
+          tenantId,
+          actor,
+          resourceType: "purchase_requisition",
+          resourceId: String(row["id"]),
+          itemId: line.itemId,
+          resolved,
+          correlationId,
+        });
       }
       await this.insertAudit(client, {
         tenantId,
@@ -541,10 +656,10 @@ export class PurchasingService {
       if (prLines.rows.length === 0) {
         throw validationFailed("PR has no lines");
       }
-      const total = prLines.rows.reduce(
-        (sum, l) => sum + toNum(l["qty"]) * toNum(l["unit_price"]),
-        0,
-      );
+      // Sum the recorded line totals: on a box line qty is the base
+      // quantity while unit_price is per box, so qty x unit_price
+      // would overstate the total tenfold.
+      const total = prLines.rows.reduce((sum, l) => sum + toNum(l["line_total"]), 0);
       const { rows: poRows } = await client.query<Row>(
         `INSERT INTO purchase_orders (tenant_id, pr_id, supplier_id, code, total_amount)
          VALUES ($1, $2, $3, $4, $5) RETURNING *`,
@@ -554,9 +669,13 @@ export class PurchasingService {
       if (!poRow) throw notFound("purchase order");
       const lineRows: Row[] = [];
       for (const prLine of prLines.rows) {
+        // qty_ordered is the PR line's base quantity; the recorded
+        // box-of-10 conversion (NULLs on base lines) copies across so
+        // the PO line states the same explicit conversion.
         const inserted = await client.query<Row>(
-          `INSERT INTO po_lines (po_id, pr_line_id, item_id, item_code, qty_ordered, unit_price, line_total)
-           VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+          `INSERT INTO po_lines (po_id, pr_line_id, item_id, item_code, qty_ordered, unit_price, line_total,
+                                 uom, conversion_factor, uom_qty, base_qty)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
           [
             poRow["id"],
             prLine["id"],
@@ -565,9 +684,29 @@ export class PurchasingService {
             prLine["qty"],
             prLine["unit_price"],
             prLine["line_total"],
+            prLine["uom"] ?? null,
+            prLine["conversion_factor"] ?? null,
+            prLine["uom_qty"] ?? null,
+            prLine["base_qty"] ?? null,
           ],
         );
         if (inserted.rows[0]) lineRows.push(inserted.rows[0]);
+        if (prLine["uom"] != null) {
+          await this.insertConversionAudit(client, {
+            tenantId,
+            actor,
+            resourceType: "purchase_order",
+            resourceId: String(poRow["id"]),
+            itemId: String(prLine["item_id"]),
+            resolved: {
+              baseQty: toNum(prLine["base_qty"]),
+              uom: prLine["uom"] as "box-of-10",
+              conversionFactor: toNum(prLine["conversion_factor"]) as 10,
+              uomQty: toNum(prLine["uom_qty"]),
+            },
+            correlationId,
+          });
+        }
       }
       await client.query(
         `UPDATE purchase_requisitions SET status = 'converted', updated_at = now()
@@ -634,23 +773,36 @@ export class PurchasingService {
         }
         seenItems.add(input.itemId);
       }
-      const matched: { poLine: Row; qty: number; warehouseId: string }[] = [];
+      // A box-of-10 receipt line states boxes; everything downstream
+      // (over-receipt check, qty_received, QC-hold) is in base units.
+      const matched: {
+        poLine: Row;
+        qty: number;
+        warehouseId: string;
+        resolved: ResolvedLineQuantity;
+      }[] = [];
       for (const input of parsed.data.lines) {
         const poLine = lines.find((l) => l["item_id"] === input.itemId);
         if (!poLine) throw notFound(`PO line for item ${input.itemId}`);
+        const resolved = resolveLineQuantity({ qty: input.qty, uom: input.uom });
         const remaining = remainingToReceive({
           qtyOrdered: toNum(poLine["qty_ordered"]),
           qtyReceived: toNum(poLine["qty_received"]),
           qtyCancelled: toNum(poLine["qty_cancelled"]),
         });
-        if (input.qty > remaining) {
+        if (resolved.baseQty > remaining) {
           throw httpError(
             "OVER_RECEIPT",
-            `receive qty ${input.qty} exceeds remaining ${remaining} for item ${input.itemId} (ordered ${toNum(poLine["qty_ordered"])}, received ${toNum(poLine["qty_received"])}, cancelled ${toNum(poLine["qty_cancelled"])})`,
+            `receive qty ${resolved.baseQty} exceeds remaining ${remaining} for item ${input.itemId} (ordered ${toNum(poLine["qty_ordered"])}, received ${toNum(poLine["qty_received"])}, cancelled ${toNum(poLine["qty_cancelled"])})`,
             HttpStatus.BAD_REQUEST,
           );
         }
-        matched.push({ poLine, qty: input.qty, warehouseId: input.warehouseId });
+        matched.push({
+          poLine,
+          qty: resolved.baseQty,
+          warehouseId: input.warehouseId,
+          resolved,
+        });
       }
       const { rows: receiptRows } = await client.query<Row>(
         `INSERT INTO receipts (tenant_id, po_id, code) VALUES ($1, $2, $3) RETURNING *`,
@@ -659,13 +811,33 @@ export class PurchasingService {
       const receiptRow = receiptRows[0];
       if (!receiptRow) throw notFound("receipt");
       const receiptLineRows: Row[] = [];
-      for (const { poLine, qty, warehouseId } of matched) {
+      for (const { poLine, qty, warehouseId, resolved } of matched) {
         const inserted = await client.query<Row>(
-          `INSERT INTO receipt_lines (receipt_id, po_line_id, item_id, warehouse_id, qty_received)
-           VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-          [receiptRow["id"], poLine["id"], poLine["item_id"], warehouseId, qty],
+          `INSERT INTO receipt_lines (receipt_id, po_line_id, item_id, warehouse_id, qty_received,
+                                      uom, conversion_factor, uom_qty, base_qty)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+          [
+            receiptRow["id"],
+            poLine["id"],
+            poLine["item_id"],
+            warehouseId,
+            qty,
+            resolved.uom ?? null,
+            resolved.conversionFactor ?? null,
+            resolved.uomQty ?? null,
+            resolved.uom ? resolved.baseQty : null,
+          ],
         );
         if (inserted.rows[0]) receiptLineRows.push(inserted.rows[0]);
+        await this.insertConversionAudit(client, {
+          tenantId,
+          actor,
+          resourceType: "receipt",
+          resourceId: String(receiptRow["id"]),
+          itemId: String(poLine["item_id"]),
+          resolved,
+          correlationId,
+        });
       }
       // Land each line in Inventory QC-hold before committing.
       for (const receiptLine of receiptLineRows) {
@@ -754,7 +926,9 @@ export class PurchasingService {
   /**
    * Cancel unreceived quantity only. Received / inspected / stocked
    * history is never touched: receipts, receipt lines and their QC
-   * outcomes stay exactly as they are (R-5).
+   * outcomes stay exactly as they are (R-5). Cancel quantities are
+   * base units (the contract has no uom on a cancel line), matching
+   * qty_ordered / qty_received even on box-of-10 PO lines.
    */
   async cancelPo(
     tenantId: string,

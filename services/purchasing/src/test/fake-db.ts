@@ -69,7 +69,7 @@ export function fakePool(db: FakeDb): Pool {
     params: unknown[] = [],
   ): Promise<{ rows: Row[]; rowCount: number }> => {
     const normalized = sql.replace(/\s+/g, " ").trim();
-    const [p0, p1, p2, p3, p4, p5, p6, p7] = params as unknown[];
+    const [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10] = params as unknown[];
 
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(normalized)) return { rows: [], rowCount: 0 };
 
@@ -99,6 +99,10 @@ export function fakePool(db: FakeDb): Pool {
         qty: p3,
         unit_price: p4,
         line_total: p5,
+        uom: p6 ?? null,
+        conversion_factor: p7 ?? null,
+        uom_qty: p8 ?? null,
+        base_qty: p9 ?? null,
       };
       db.prLines.push(row);
       return { rows: [row], rowCount: 1 };
@@ -167,6 +171,10 @@ export function fakePool(db: FakeDb): Pool {
         qty_cancelled: 0,
         unit_price: p5,
         line_total: p6,
+        uom: p7 ?? null,
+        conversion_factor: p8 ?? null,
+        uom_qty: p9 ?? null,
+        base_qty: p10 ?? null,
       };
       db.poLines.push(row);
       return { rows: [row], rowCount: 1 };
@@ -236,6 +244,10 @@ export function fakePool(db: FakeDb): Pool {
         item_id: p2,
         warehouse_id: p3,
         qty_received: p4,
+        uom: p5 ?? null,
+        conversion_factor: p6 ?? null,
+        uom_qty: p7 ?? null,
+        base_qty: p8 ?? null,
         qty_qc_passed: 0,
         qty_qc_failed: 0,
         qty_disposed: 0,
@@ -312,6 +324,7 @@ export function fakePool(db: FakeDb): Pool {
         resource_id: p5,
         reason: p6,
         correlation_id: p7,
+        details: maybeParse(p8 ?? null),
         occurred_at: FIXED_NOW,
       };
       db.auditLog.push(row);

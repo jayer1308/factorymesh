@@ -378,4 +378,251 @@ describe("PurchasingService — PR → PO → receive → QC → usable stock", 
     const after = await service.getPo(T1, po.id);
     expect(after.lines[0]?.qtyQcPassed).toBe(3);
   });
+
+  // -- intervention 1 (GOAL-005): box-of-10 document lines ----------------
+
+  async function makeBoxPo() {
+    const pr = await service.createPr(
+      T1,
+      {
+        supplierId: SUPPLIER,
+        requestedBy: "u-purch",
+        lines: [
+          { itemId: ITEM_A, qty: 2, uom: "box-of-10", unitPrice: 500 },
+          { itemId: ITEM_B, qty: 5, unitPrice: 50 },
+        ],
+      },
+      PURCHASER,
+    );
+    await service.approvePr(T1, pr.id, { approvedBy: "u-admin" }, ADMIN);
+    const po = await service.createPo(T1, { prId: pr.id }, PURCHASER);
+    return { pr, po };
+  }
+
+  it("stores a box PR line as base qty with the recorded conversion, audited", async () => {
+    const pr = await service.createPr(
+      T1,
+      {
+        supplierId: SUPPLIER,
+        requestedBy: "u-purch",
+        lines: [
+          { itemId: ITEM_A, qty: 2, uom: "box-of-10", unitPrice: 500 },
+          { itemId: ITEM_B, qty: 5, unitPrice: 50 },
+        ],
+      },
+      PURCHASER,
+    );
+    const [box, base] = pr.lines;
+    // qty is the base quantity; unitPrice/lineTotal stay per box.
+    expect(box).toMatchObject({
+      qty: 20,
+      unitPrice: 500,
+      lineTotal: 1000,
+      uom: "box-of-10",
+      conversionFactor: 10,
+      uomQty: 2,
+      baseQty: 20,
+    });
+    expect(pr.totalAmount).toBe(1250);
+    // Base line carries none of the four conversion fields.
+    expect(base?.qty).toBe(5);
+    expect(base).not.toHaveProperty("uom");
+    expect(base).not.toHaveProperty("conversionFactor");
+    expect(base).not.toHaveProperty("uomQty");
+    expect(base).not.toHaveProperty("baseQty");
+    // Stored rows: conversion columns on the box line, NULLs on base.
+    expect(db.prLines[0]).toMatchObject({
+      qty: 20,
+      uom: "box-of-10",
+      conversion_factor: 10,
+      uom_qty: 2,
+      base_qty: 20,
+    });
+    expect(db.prLines[1]).toMatchObject({
+      qty: 5,
+      uom: null,
+      conversion_factor: null,
+      uom_qty: null,
+      base_qty: null,
+    });
+    // Exactly one conversion audit row, with details, same actor.
+    const audit = await service.listAudit(T1, pr.id);
+    const conversions = audit.filter((a) => a.action === "unit_conversion.recorded");
+    expect(conversions).toHaveLength(1);
+    expect(conversions[0]).toMatchObject({
+      resourceType: "purchase_requisition",
+      resourceId: pr.id,
+      actorUserId: "u-purch",
+      actorRole: "purchasing",
+      details: {
+        itemId: ITEM_A,
+        uom: "box-of-10",
+        conversionFactor: 10,
+        uomQty: 2,
+        baseQty: 20,
+      },
+    });
+    // Non-conversion audit rows carry no details.
+    expect(audit.find((a) => a.action === "purchasing.pr.created")).not.toHaveProperty(
+      "details",
+    );
+    // Unknown document-line unit is refused by validation.
+    const unknown = service.createPr(
+      T1,
+      {
+        supplierId: SUPPLIER,
+        requestedBy: "u-purch",
+        lines: [{ itemId: ITEM_A, qty: 1, uom: "thung", unitPrice: 10 }],
+      },
+      PURCHASER,
+    );
+    await expect(unknown).rejects.toMatchObject({ response: { code: "VALIDATION_FAILED" } });
+  });
+
+  it("copies the conversion from PR to PO lines and keeps the total per box", async () => {
+    const { po } = await makeBoxPo();
+    const [box, base] = po.lines;
+    expect(box).toMatchObject({
+      qtyOrdered: 20,
+      unitPrice: 500,
+      lineTotal: 1000,
+      uom: "box-of-10",
+      conversionFactor: 10,
+      uomQty: 2,
+      baseQty: 20,
+    });
+    expect(base?.qtyOrdered).toBe(5);
+    expect(base).not.toHaveProperty("uom");
+    expect(base).not.toHaveProperty("baseQty");
+    // 2 boxes x 500 + 5 x 50, not 20 base units x 500.
+    expect(po.totalAmount).toBe(1250);
+    expect(db.poLines[0]).toMatchObject({
+      qty_ordered: 20,
+      uom: "box-of-10",
+      conversion_factor: 10,
+      uom_qty: 2,
+      base_qty: 20,
+    });
+    const audit = await service.listAudit(T1, po.id);
+    const conversions = audit.filter((a) => a.action === "unit_conversion.recorded");
+    expect(conversions).toHaveLength(1);
+    expect(conversions[0]).toMatchObject({
+      resourceType: "purchase_order",
+      resourceId: po.id,
+      details: {
+        itemId: ITEM_A,
+        uom: "box-of-10",
+        conversionFactor: 10,
+        uomQty: 2,
+        baseQty: 20,
+      },
+    });
+  });
+
+  it("receives boxes as base qty into QC-hold and audits the conversion", async () => {
+    const { po } = await makeBoxPo();
+    const receipt = await service.receivePo(
+      T1,
+      po.id,
+      { lines: [{ itemId: ITEM_A, qty: 1, uom: "box-of-10", warehouseId: WH }] },
+      PURCHASER,
+      "token",
+    );
+    expect(receipt.lines[0]).toMatchObject({
+      qtyReceived: 10,
+      uom: "box-of-10",
+      conversionFactor: 10,
+      uomQty: 1,
+      baseQty: 10,
+    });
+    expect(db.receiptLines[0]).toMatchObject({
+      qty_received: 10,
+      uom: "box-of-10",
+      conversion_factor: 10,
+      uom_qty: 1,
+      base_qty: 10,
+    });
+    // Inventory QC-hold is called with the base quantity.
+    expect(inventoryCalls).toHaveLength(1);
+    expect(inventoryCalls[0]?.op).toBe("qc-hold");
+    expect(inventoryCalls[0]?.qty).toBe(10);
+    const after = await service.getPo(T1, po.id);
+    expect(after.status).toBe("partially_received");
+    expect(after.lines[0]?.qtyReceived).toBe(10);
+    const audit = await service.listAudit(T1, receipt.id);
+    const conversions = audit.filter((a) => a.action === "unit_conversion.recorded");
+    expect(conversions).toHaveLength(1);
+    expect(conversions[0]).toMatchObject({
+      resourceType: "receipt",
+      resourceId: receipt.id,
+      details: {
+        itemId: ITEM_A,
+        uom: "box-of-10",
+        conversionFactor: 10,
+        uomQty: 1,
+        baseQty: 10,
+      },
+    });
+    // Cancel stays in base units on a box PO line (no uom in contract).
+    const cancelled = await service.cancelPo(
+      T1,
+      po.id,
+      { lines: [{ itemId: ITEM_A, qty: 5 }] },
+      PURCHASER,
+    );
+    expect(cancelled.lines[0]?.qtyCancelled).toBe(5);
+    expect(cancelled.lines[0]?.qtyReceived).toBe(10);
+  });
+
+  it("refuses box over-receipt in base terms (PO 2 boxes, receive 3 boxes)", async () => {
+    const { po } = await makeBoxPo();
+    const over = service.receivePo(
+      T1,
+      po.id,
+      { lines: [{ itemId: ITEM_A, qty: 3, uom: "box-of-10", warehouseId: WH }] },
+      PURCHASER,
+      "token",
+    );
+    await expect(over).rejects.toMatchObject({
+      response: { code: "OVER_RECEIPT" },
+      status: 400,
+    });
+    expect(db.receipts).toHaveLength(0);
+    expect(inventoryCalls).toHaveLength(0);
+    const untouched = await service.getPo(T1, po.id);
+    expect(untouched.lines[0]?.qtyReceived).toBe(0);
+    // Receiving the full 2 boxes in base units is still allowed.
+    const receipt = await service.receivePo(
+      T1,
+      po.id,
+      { lines: [{ itemId: ITEM_A, qty: 20, warehouseId: WH }] },
+      PURCHASER,
+      "token",
+    );
+    expect(receipt.lines[0]?.qtyReceived).toBe(20);
+    expect(receipt.lines[0]).not.toHaveProperty("uom");
+    expect(inventoryCalls[0]?.qty).toBe(20);
+  });
+
+  it("leaves base-unit documents unchanged: no conversion fields, no conversion audit", async () => {
+    const po = await makePo();
+    for (const line of po.lines) {
+      expect(line).not.toHaveProperty("uom");
+      expect(line).not.toHaveProperty("conversionFactor");
+      expect(line).not.toHaveProperty("uomQty");
+      expect(line).not.toHaveProperty("baseQty");
+    }
+    const receipt = await service.receivePo(
+      T1,
+      po.id,
+      { lines: [{ itemId: ITEM_A, qty: 6, warehouseId: WH }] },
+      PURCHASER,
+      "token",
+    );
+    expect(receipt.lines[0]).not.toHaveProperty("uom");
+    expect(db.auditLog.filter((r) => r["action"] === "unit_conversion.recorded")).toHaveLength(0);
+    expect(db.prLines.every((r) => r["uom"] === null)).toBe(true);
+    expect(db.poLines.every((r) => r["uom"] === null)).toBe(true);
+    expect(db.receiptLines.every((r) => r["uom"] === null)).toBe(true);
+  });
 });
