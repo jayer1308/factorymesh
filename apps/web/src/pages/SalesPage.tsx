@@ -25,6 +25,8 @@ import {
   useCsrfToken,
 } from "../lib/session.js";
 import TenantSelector from "../components/TenantSelector.js";
+import BoxUnitSelect from "../components/BoxUnitSelect.js";
+import { toLineInput } from "../lib/box-unit.js";
 import { useOnlineStatus } from "../pwa/OfflinePanel.js";
 import { isOnline, notifyQueueChanged, offlineQueue } from "../pwa/queue.js";
 
@@ -48,6 +50,8 @@ const quoteStatusLabel: Record<Quote["status"], string> = {
 const orderLineSchema = z.object({
   itemId: z.string().min(1, "Chọn vật tư."),
   qty: z.number().int().positive("Số lượng phải lớn hơn 0."),
+  // "" = đơn vị gốc; "box-of-10" = thùng 10 (qty là số thùng, đơn giá/thùng).
+  uom: z.enum(["", "box-of-10"]),
   unitPrice: z.number().nonnegative("Đơn giá không được âm."),
 });
 const createOrderSchema = z.object({
@@ -258,7 +262,7 @@ function OrderSection({ tenantId, canCreate }: { tenantId: string; canCreate: bo
 
   const form = useForm<CreateOrderForm>({
     resolver: zodResolver(createOrderSchema),
-    defaultValues: { partnerId: "", lines: [{ itemId: "", qty: 1, unitPrice: 0 }] },
+    defaultValues: { partnerId: "", lines: [{ itemId: "", qty: 1, uom: "", unitPrice: 0 }] },
   });
   const { fields, append, remove } = useFieldArray({ control: form.control, name: "lines" });
 
@@ -268,19 +272,20 @@ function OrderSection({ tenantId, canCreate }: { tenantId: string; canCreate: bo
     // never queues.
     networkMode: "always",
     mutationFn: async (values: CreateOrderForm) => {
+      const input = { partnerId: values.partnerId, lines: values.lines.map(toLineInput) };
       if (!isOnline()) {
         // Offline: queue the create-order mutation; it syncs on reconnect.
         const item = await offlineQueue.enqueue(
           "create-order",
           `/api/v1/tenants/${tenantId}/orders`,
           "POST",
-          { partnerId: values.partnerId, lines: values.lines },
+          input,
         );
         notifyQueueChanged();
         return { queuedId: item.id } as const;
       }
       try {
-        return { order: await createOrder("", tenantId, values, csrf!) } as const;
+        return { order: await createOrder("", tenantId, input, csrf!) } as const;
       } catch (error) {
         if (error instanceof ApiClientError && error.status === undefined) {
           // Network dropped mid-request: queue it instead of losing it.
@@ -288,7 +293,7 @@ function OrderSection({ tenantId, canCreate }: { tenantId: string; canCreate: bo
             "create-order",
             `/api/v1/tenants/${tenantId}/orders`,
             "POST",
-            { partnerId: values.partnerId, lines: values.lines },
+            input,
           );
           notifyQueueChanged();
           return { queuedId: item.id } as const;
@@ -302,7 +307,7 @@ function OrderSection({ tenantId, canCreate }: { tenantId: string; canCreate: bo
         return;
       }
       setQueuedNotice(null);
-      form.reset({ partnerId: "", lines: [{ itemId: "", qty: 1, unitPrice: 0 }] });
+      form.reset({ partnerId: "", lines: [{ itemId: "", qty: 1, uom: "", unitPrice: 0 }] });
       void queryClient.invalidateQueries({ queryKey: ["orders", tenantId] });
     },
   });
@@ -357,6 +362,7 @@ function OrderSection({ tenantId, canCreate }: { tenantId: string; canCreate: bo
             <span className="text-slate-700">Khách hàng</span>
             <select
               className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1"
+              data-testid="order-partner"
               {...form.register("partnerId")}
             >
               <option value="">— Chọn khách hàng —</option>
@@ -380,6 +386,7 @@ function OrderSection({ tenantId, canCreate }: { tenantId: string; canCreate: bo
                 <span className="text-slate-700">Vật tư</span>
                 <select
                   className="mt-1 rounded-md border border-slate-300 px-2 py-1"
+                  data-testid={`order-line-item-${index}`}
                   {...form.register(`lines.${index}.itemId` as const)}
                 >
                   <option value="">— Chọn —</option>
@@ -396,15 +403,21 @@ function OrderSection({ tenantId, canCreate }: { tenantId: string; canCreate: bo
                   type="number"
                   min={1}
                   className="mt-1 w-24 rounded-md border border-slate-300 px-2 py-1"
+                  data-testid={`order-line-qty-${index}`}
                   {...form.register(`lines.${index}.qty` as const, { valueAsNumber: true })}
                 />
               </label>
+              <BoxUnitSelect
+                data-testid={`order-line-uom-${index}`}
+                {...form.register(`lines.${index}.uom` as const)}
+              />
               <label className="block text-sm">
                 <span className="text-slate-700">Đơn giá</span>
                 <input
                   type="number"
                   min={0}
                   className="mt-1 w-32 rounded-md border border-slate-300 px-2 py-1"
+                  data-testid={`order-line-price-${index}`}
                   {...form.register(`lines.${index}.unitPrice` as const, {
                     valueAsNumber: true,
                   })}
@@ -426,7 +439,7 @@ function OrderSection({ tenantId, canCreate }: { tenantId: string; canCreate: bo
               type="button"
               size="sm"
               variant="outline"
-              onClick={() => append({ itemId: "", qty: 1, unitPrice: 0 })}
+              onClick={() => append({ itemId: "", qty: 1, uom: "", unitPrice: 0 })}
             >
               Thêm dòng
             </Button>

@@ -27,12 +27,16 @@ import {
   useCsrfToken,
 } from "../lib/session.js";
 import TenantSelector from "../components/TenantSelector.js";
+import BoxUnitSelect from "../components/BoxUnitSelect.js";
+import { boxConversionText, toLineInput } from "../lib/box-unit.js";
 import { useOnlineStatus } from "../pwa/OfflinePanel.js";
 import { poStatusLabel } from "./PurchasingPage.js";
 
 const receiveSchema = z.object({
   itemId: z.string().min(1, "Chọn dòng."),
   qty: z.number().int().positive("Số lượng phải lớn hơn 0."),
+  // "" = đơn vị gốc; "box-of-10" = nhận theo thùng 10 (qty là số thùng).
+  uom: z.enum(["", "box-of-10"]),
   warehouseId: z.string().min(1, "Chọn kho."),
 });
 type ReceiveForm = z.infer<typeof receiveSchema>;
@@ -161,6 +165,8 @@ function PoDetail({
     const item = items.find((i) => i.id === itemId);
     return item ? `${item.name} (${item.code})` : itemId;
   };
+  const itemBaseUom = (itemId: string): string | undefined =>
+    items.find((i) => i.id === itemId)?.baseUom;
 
   const refreshPo = () => {
     void queryClient.invalidateQueries({ queryKey: ["pos", tenantId, poId] });
@@ -170,18 +176,19 @@ function PoDetail({
 
   const receiveForm = useForm<ReceiveForm>({
     resolver: zodResolver(receiveSchema),
-    defaultValues: { itemId: "", qty: 1, warehouseId: "" },
+    defaultValues: { itemId: "", qty: 1, uom: "", warehouseId: "" },
   });
   const receiveMutation = useMutation({
     networkMode: "always",
-    mutationFn: (values: ReceiveForm) => receivePo("", tenantId, poId, { lines: [values] }, csrf!),
+    mutationFn: (values: ReceiveForm) =>
+      receivePo("", tenantId, poId, { lines: [toLineInput(values)] }, csrf!),
     onSuccess: (created) => {
       // The new receipt becomes the selected QC work item; receipts
       // are also loaded from the API (GET /receipts?poId=), so QC
       // survives a page refresh.
       setSelectedReceiptId(created.id);
       setInspection(null);
-      receiveForm.reset({ itemId: "", qty: 1, warehouseId: "" });
+      receiveForm.reset({ itemId: "", qty: 1, uom: "", warehouseId: "" });
       refreshPo();
     },
   });
@@ -234,7 +241,14 @@ function PoDetail({
                 data-testid={`po-line-${line.id}`}
               >
                 <td className="px-4 py-2 font-medium">{itemName(line.itemId)}</td>
-                <td className="px-4 py-2">{line.qtyOrdered}</td>
+                <td className="px-4 py-2">
+                  {line.qtyOrdered}
+                  {boxConversionText(line, itemBaseUom(line.itemId)) && (
+                    <span className="block text-xs text-slate-600">
+                      {boxConversionText(line, itemBaseUom(line.itemId))}
+                    </span>
+                  )}
+                </td>
                 <td className="px-4 py-2">{line.qtyReceived}</td>
                 <td className="px-4 py-2">{line.qtyQcPassed}</td>
                 <td className="px-4 py-2">{line.qtyQcFailed}</td>
@@ -285,6 +299,7 @@ function PoDetail({
                   {...receiveForm.register("qty", { valueAsNumber: true })}
                 />
               </label>
+              <BoxUnitSelect data-testid="receive-uom" {...receiveForm.register("uom")} />
               <label className="block text-sm">
                 <span className="text-slate-700">Kho nhận</span>
                 <select
@@ -519,7 +534,12 @@ function QcSection({
           {receipt.lines.map((line) => (
             <tr key={line.id} className="border-b border-slate-100 last:border-0">
               <td className="px-4 py-2 font-medium">{itemName(line.itemId)}</td>
-              <td className="px-4 py-2">{line.qtyReceived}</td>
+              <td className="px-4 py-2">
+                {line.qtyReceived}
+                {boxConversionText(line) && (
+                  <span className="block text-xs text-slate-600">{boxConversionText(line)}</span>
+                )}
+              </td>
               <td className="px-4 py-2">
                 {line.qcResult === "pending"
                   ? "Chờ kiểm tra"

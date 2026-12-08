@@ -120,19 +120,19 @@ describe("salesPlan (M2 slice)", () => {
 });
 
 describe("purchasingPlan (M3 slice)", () => {
-  it("plans 3 PRs (2 T1, 1 T2), 1 T1 PO and 1 T1 receipt", () => {
+  it("plans 4 PRs (3 T1, 1 T2), 1 T1 PO and 1 T1 receipt", () => {
     const purchasing = purchasingPlan();
-    assert.equal(purchasing.prs.length, 3);
+    assert.equal(purchasing.prs.length, 4);
     assert.equal(purchasing.pos.length, 1);
     assert.equal(purchasing.receipts.length, 1);
     const t1 = "10000000-0000-4000-8000-000000000001";
     assert.deepEqual(
       purchasing.prs.filter((p) => p.tenantId === t1).map((p) => p.code),
-      ["PR-001", "PR-002"],
+      ["PR-001", "PR-002", "PR-003"],
     );
     assert.deepEqual(
       purchasing.prs.map((p) => p.status),
-      ["approved", "draft", "draft"],
+      ["approved", "draft", "draft", "draft"],
     );
     assert.deepEqual(
       purchasing.pos.map((p) => p.code),
@@ -166,6 +166,26 @@ describe("purchasingPlan (M3 slice)", () => {
     assert.equal(rc001.lines[0].received, 20);
     assert.equal(rc001.lines[0].qcPassed, 20);
     assert.equal(rc001.lines[0].qcResult, "pass");
+  });
+
+  it("PR-003 is the box-of-10 draft: 2 boxes = 20 base, priced per box", () => {
+    const purchasing = purchasingPlan();
+    const pr003 = purchasing.prs.find((p) => p.code === "PR-003");
+    assert.equal(pr003.status, "draft");
+    assert.equal(pr003.totalAmount, 2 * 14000000);
+    assert.deepEqual(pr003.lines[0], {
+      itemCode: "FM-01",
+      qty: 2,
+      unitPrice: 14000000,
+      uom: "box-of-10",
+      conversionFactor: 10,
+      uomQty: 2,
+      baseQty: 20,
+    });
+    // Every other seeded PR line stays a plain base-unit line.
+    for (const pr of purchasing.prs.filter((p) => p.code !== "PR-003")) {
+      for (const line of pr.lines) assert.equal(line.uom, undefined);
+    }
   });
 
   it("totals are qty * unit price per PR/PO", () => {

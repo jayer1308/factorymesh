@@ -23,6 +23,8 @@ import {
   useCsrfToken,
 } from "../lib/session.js";
 import TenantSelector from "../components/TenantSelector.js";
+import BoxUnitSelect from "../components/BoxUnitSelect.js";
+import { boxConversionText, toLineInput } from "../lib/box-unit.js";
 import { useOnlineStatus } from "../pwa/OfflinePanel.js";
 
 export const prStatusLabel: Record<PurchaseRequisition["status"], string> = {
@@ -41,6 +43,8 @@ export const poStatusLabel: Record<PurchaseOrder["status"], string> = {
 const prLineSchema = z.object({
   itemId: z.string().min(1, "Chọn vật tư."),
   qty: z.number().int().positive("Số lượng phải lớn hơn 0."),
+  // "" = đơn vị gốc; "box-of-10" = thùng 10 (qty là số thùng, đơn giá/thùng).
+  uom: z.enum(["", "box-of-10"]),
   unitPrice: z.number().nonnegative("Đơn giá không được âm."),
 });
 const createPrSchema = z.object({
@@ -147,7 +151,7 @@ function PrSection({
 
   const form = useForm<CreatePrForm>({
     resolver: zodResolver(createPrSchema),
-    defaultValues: { supplierId: "", lines: [{ itemId: "", qty: 1, unitPrice: 0 }] },
+    defaultValues: { supplierId: "", lines: [{ itemId: "", qty: 1, uom: "", unitPrice: 0 }] },
   });
   const { fields, append, remove } = useFieldArray({ control: form.control, name: "lines" });
 
@@ -156,9 +160,18 @@ function PrSection({
     // is paused while offline and the create never runs.
     networkMode: "always",
     mutationFn: (values: CreatePrForm) =>
-      createPr("", tenantId, { ...values, requestedBy: userId }, csrf!),
+      createPr(
+        "",
+        tenantId,
+        {
+          supplierId: values.supplierId,
+          requestedBy: userId,
+          lines: values.lines.map(toLineInput),
+        },
+        csrf!,
+      ),
     onSuccess: () => {
-      form.reset({ supplierId: "", lines: [{ itemId: "", qty: 1, unitPrice: 0 }] });
+      form.reset({ supplierId: "", lines: [{ itemId: "", qty: 1, uom: "", unitPrice: 0 }] });
       void queryClient.invalidateQueries({ queryKey: ["prs", tenantId] });
     },
   });
@@ -198,7 +211,20 @@ function PrSection({
                 className="border-b border-slate-100 last:border-0"
                 data-testid={`pr-row-${pr.id}`}
               >
-                <td className="px-4 py-2 font-medium">{pr.code}</td>
+                <td className="px-4 py-2 font-medium">
+                  {pr.code}
+                  {pr.lines.map((line, i) => {
+                    const text = boxConversionText(
+                      line,
+                      items.find((item) => item.id === line.itemId)?.baseUom,
+                    );
+                    return text ? (
+                      <span key={i} className="block text-xs font-normal text-slate-600">
+                        {text}
+                      </span>
+                    ) : null;
+                  })}
+                </td>
                 <td className="px-4 py-2">{prStatusLabel[pr.status]}</td>
                 <td className="px-4 py-2">{pr.totalAmount.toLocaleString("vi-VN")} đ</td>
                 {canApprove && (
@@ -281,6 +307,10 @@ function PrSection({
                   {...form.register(`lines.${index}.qty` as const, { valueAsNumber: true })}
                 />
               </label>
+              <BoxUnitSelect
+                data-testid={`pr-line-uom-${index}`}
+                {...form.register(`lines.${index}.uom` as const)}
+              />
               <label className="block text-sm">
                 <span className="text-slate-700">Đơn giá</span>
                 <input
@@ -309,7 +339,7 @@ function PrSection({
               type="button"
               size="sm"
               variant="outline"
-              onClick={() => append({ itemId: "", qty: 1, unitPrice: 0 })}
+              onClick={() => append({ itemId: "", qty: 1, uom: "", unitPrice: 0 })}
             >
               Thêm dòng
             </Button>

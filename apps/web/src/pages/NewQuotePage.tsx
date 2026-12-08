@@ -7,10 +7,14 @@ import { createQuote, listItems, listPartners } from "@factorymesh/api-client";
 import { Button } from "@factorymesh/ui";
 import { canCreateSales, selectedRole, useAuthMe, useCsrfToken } from "../lib/session.js";
 import TenantSelector from "../components/TenantSelector.js";
+import BoxUnitSelect from "../components/BoxUnitSelect.js";
+import { toLineInput } from "../lib/box-unit.js";
 
 const quoteLineSchema = z.object({
   itemId: z.string().min(1, "Chọn vật tư."),
   qty: z.number().int().positive("Số lượng phải lớn hơn 0."),
+  // "" = đơn vị gốc; "box-of-10" = thùng 10 (qty là số thùng, đơn giá/thùng).
+  uom: z.enum(["", "box-of-10"]),
   unitPrice: z.number().nonnegative("Đơn giá không được âm."),
 });
 const quoteSchema = z.object({
@@ -43,12 +47,18 @@ export default function NewQuotePage() {
 
   const form = useForm<QuoteForm>({
     resolver: zodResolver(quoteSchema),
-    defaultValues: { partnerId: "", lines: [{ itemId: "", qty: 1, unitPrice: 0 }] },
+    defaultValues: { partnerId: "", lines: [{ itemId: "", qty: 1, uom: "", unitPrice: 0 }] },
   });
   const { fields, append, remove } = useFieldArray({ control: form.control, name: "lines" });
 
   const createMutation = useMutation({
-    mutationFn: (values: QuoteForm) => createQuote("", tenantId!, values, csrf!),
+    mutationFn: (values: QuoteForm) =>
+      createQuote(
+        "",
+        tenantId!,
+        { partnerId: values.partnerId, lines: values.lines.map(toLineInput) },
+        csrf!,
+      ),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["quotes", tenantId] });
       void navigate("/sales");
@@ -141,6 +151,10 @@ export default function NewQuotePage() {
                     {...form.register(`lines.${index}.qty` as const, { valueAsNumber: true })}
                   />
                 </label>
+                <BoxUnitSelect
+                  data-testid={`quote-line-uom-${index}`}
+                  {...form.register(`lines.${index}.uom` as const)}
+                />
                 <label className="block text-sm">
                   <span className="text-slate-700">Đơn giá</span>
                   <input
@@ -168,7 +182,7 @@ export default function NewQuotePage() {
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={() => append({ itemId: "", qty: 1, unitPrice: 0 })}
+                onClick={() => append({ itemId: "", qty: 1, uom: "", unitPrice: 0 })}
               >
                 Thêm dòng
               </Button>
