@@ -1071,3 +1071,165 @@ describe("api-client M6 IoT + maintenance (GOAL-010)", () => {
     }
   });
 });
+
+import {
+  createRecallRefund,
+  createRecallReturn,
+  createWarrantyClaim,
+  declareRecall,
+  getRecall,
+  getWarranty,
+  listRecalls,
+  listWarranty,
+  registerWarranty,
+  registerWarrantyBatch,
+  resolveWarrantyClaim,
+  voidWarranty,
+} from "./index.js";
+
+describe("api-client M7 recall + warranty (GOAL-011)", () => {
+  const T1 = "10000000-0000-4000-8000-000000000001";
+  const BASE = `/api/v1/tenants/${T1}`;
+
+  function stubJson(body: unknown, status = 200) {
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  function bodyOf(fetchMock: ReturnType<typeof stubJson>, call = 0): Record<string, unknown> {
+    return JSON.parse(
+      String((fetchMock.mock.calls[call] as [string, Record<string, unknown>])[1].body),
+    ) as Record<string, unknown>;
+  }
+
+  it("recall list/get/declare hit the manufacturing recall routes with CSRF + idempotency", async () => {
+    const fetchMock = stubJson({ id: "rc-1", code: "TH-000001", affectedCount: 3 }, 201);
+    await listRecalls("", T1);
+    const recall = await declareRecall(
+      "",
+      T1,
+      { lotId: "lot-1", reason: "Cảm biến lỗi hàng loạt" },
+      "csrf-1",
+    );
+    expect(recall.code).toBe("TH-000001");
+    await getRecall("", T1, "rc 1/2");
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `${BASE}/recalls`,
+      `${BASE}/recalls`,
+      `${BASE}/recalls/rc%201%2F2`,
+    ]);
+    const init = (fetchMock.mock.calls[1] as [string, Record<string, unknown>])[1];
+    expect(init.method).toBe("POST");
+    expect(init.headers).toMatchObject({ "X-CSRF-Token": "csrf-1" });
+    const body = bodyOf(fetchMock, 1);
+    expect(body.lotId).toBe("lot-1");
+    expect(body.reason).toBe("Cảm biến lỗi hàng loạt");
+    expect(typeof body.idempotencyKey).toBe("string");
+    expect(body.idempotencyKey).not.toBe("");
+  });
+
+  it("recall return/refund POST to the case sub-routes", async () => {
+    const fetchMock = stubJson({ status: "pending" }, 201);
+    await createRecallReturn("", T1, "rc-1", { serial: "SN-1", warehouseId: "wh-1" }, "csrf-1");
+    const refund = await createRecallRefund(
+      "",
+      T1,
+      "rc-1",
+      { orderId: "o-1", amount: 1500000, reason: "Hoàn tiền thu hồi", idempotencyKey: "k-1" },
+      "csrf-1",
+    );
+    expect(refund.status).toBe("pending");
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `${BASE}/recalls/rc-1/returns`,
+      `${BASE}/recalls/rc-1/refunds`,
+    ]);
+    expect(bodyOf(fetchMock, 0)).toEqual({ serial: "SN-1", warehouseId: "wh-1" });
+    expect(bodyOf(fetchMock, 1)).toEqual({
+      orderId: "o-1",
+      amount: 1500000,
+      reason: "Hoàn tiền thu hồi",
+      idempotencyKey: "k-1",
+    });
+  });
+
+  it("declareRecall surfaces 403 ROLE_FORBIDDEN as ApiClientError code", async () => {
+    stubJson({ code: "ROLE_FORBIDDEN", message: "Không có quyền." }, 403);
+    await expect(
+      declareRecall("", T1, { lotId: "lot-1", reason: "x" }, "csrf-1"),
+    ).rejects.toMatchObject({ status: 403, code: "ROLE_FORBIDDEN" });
+  });
+
+  it("warranty list/get/register/batch hit the warranty routes (serial encoded)", async () => {
+    const fetchMock = stubJson({ serial: "SN-1", status: "active", eligible: true }, 201);
+    await listWarranty("", T1);
+    const record = await registerWarranty("", T1, { serial: "SN-1", termMonths: 12 }, "csrf-1");
+    expect(record.status).toBe("active");
+    await getWarranty("", T1, "SN 1/2");
+    await registerWarrantyBatch(
+      "",
+      T1,
+      { serials: ["SN-1", "SN-2"], deliveredAt: "2026-12-09T09:00:00.000Z", orderId: "o-1" },
+      "csrf-1",
+    );
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `${BASE}/warranty`,
+      `${BASE}/warranty`,
+      `${BASE}/warranty/SN%201%2F2`,
+      `${BASE}/warranty/register-batch`,
+    ]);
+    expect(bodyOf(fetchMock, 1)).toEqual({ serial: "SN-1", termMonths: 12 });
+    expect(bodyOf(fetchMock, 3)).toEqual({
+      serials: ["SN-1", "SN-2"],
+      deliveredAt: "2026-12-09T09:00:00.000Z",
+      orderId: "o-1",
+    });
+  });
+
+  it("warranty claim/resolve/void POST with parts history payload", async () => {
+    const fetchMock = stubJson({ id: "cl-1", status: "open" }, 201);
+    await createWarrantyClaim("", T1, "SN-1", { issue: "Không đo được độ ẩm" }, "csrf-1");
+    await resolveWarrantyClaim(
+      "",
+      T1,
+      "cl-1",
+      {
+        outcome: "repair",
+        note: "Thay cảm biến",
+        parts: [{ itemId: "fm-02", itemCode: "FM-02", lotId: "lot-9", lotCode: "LOT-9", qty: 1 }],
+      },
+      "csrf-1",
+    );
+    await voidWarranty("", T1, "SN-1", { reason: "Hư hỏng do người dùng" }, "csrf-1");
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `${BASE}/warranty/SN-1/claims`,
+      `${BASE}/warranty/claims/cl-1/resolve`,
+      `${BASE}/warranty/SN-1/void`,
+    ]);
+    expect(bodyOf(fetchMock, 0)).toEqual({ issue: "Không đo được độ ẩm" });
+    expect(bodyOf(fetchMock, 1)).toEqual({
+      outcome: "repair",
+      note: "Thay cảm biến",
+      parts: [{ itemId: "fm-02", itemCode: "FM-02", lotId: "lot-9", lotCode: "LOT-9", qty: 1 }],
+    });
+    expect(bodyOf(fetchMock, 2)).toEqual({ reason: "Hư hỏng do người dùng" });
+    for (const call of fetchMock.mock.calls) {
+      const init = (call as [string, Record<string, unknown>])[1];
+      expect(init.method).toBe("POST");
+      expect(init.headers).toMatchObject({ "X-CSRF-Token": "csrf-1" });
+    }
+  });
+
+  it("createWarrantyClaim surfaces 409 WARRANTY_EXPIRED as ApiClientError code", async () => {
+    stubJson({ code: "WARRANTY_EXPIRED", message: "Đã hết hạn bảo hành." }, 409);
+    await expect(
+      createWarrantyClaim("", T1, "SN-1", { issue: "x" }, "csrf-1"),
+    ).rejects.toMatchObject({ status: 409, code: "WARRANTY_EXPIRED" });
+  });
+});

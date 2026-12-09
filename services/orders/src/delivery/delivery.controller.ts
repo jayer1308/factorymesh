@@ -90,8 +90,15 @@ export class DeliveryController {
     @Param("shipmentId") shipmentId: string,
     @Body() body: unknown,
     @Req() req: AuthedRequest,
+    @Headers("authorization") authorization: string | undefined,
   ) {
-    return this.delivery.recordProofOfDelivery(tenantId, shipmentId, body, actorOf(req));
+    return this.delivery.recordProofOfDelivery(
+      tenantId,
+      shipmentId,
+      body,
+      actorOf(req),
+      bearerOf(authorization),
+    );
   }
 
   @Post("shipments/:shipmentId/fail")
@@ -171,5 +178,29 @@ export class DeliveryController {
     @Headers("authorization") authorization: string | undefined,
   ) {
     return this.delivery.qcReturn(tenantId, returnId, body, actorOf(req), bearerOf(authorization));
+  }
+
+  /**
+   * Recall (M7): serial placements group affected serials by order /
+   * shipment / customer for the recall case (any member reads);
+   * recall-blocks upserts the shipping block for a recall's serials.
+   */
+  @Post("delivery/serial-placements")
+  @HttpCode(200)
+  @ApiOperation({ summary: "Latest shipment placement per serial (order/customer/delivery)" })
+  serialPlacements(@Param("tenantId") tenantId: string, @Body() body: unknown) {
+    return this.delivery.serialPlacements(tenantId, body);
+  }
+
+  @Post("delivery/recall-blocks")
+  @RequireRoles("company_admin", "production", "quality")
+  @HttpCode(200)
+  @ApiOperation({ summary: "Block serials from shipping under a recall case (idempotent)" })
+  recallBlocks(
+    @Param("tenantId") tenantId: string,
+    @Body() body: unknown,
+    @Req() req: AuthedRequest,
+  ) {
+    return this.delivery.recallBlocks(tenantId, body, actorOf(req));
   }
 }

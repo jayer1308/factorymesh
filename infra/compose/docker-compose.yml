@@ -187,6 +187,7 @@ services:
       ORDERS_URL: http://localhost:3001
       INVENTORY_URL: http://localhost:3002
       PURCHASING_URL: http://localhost:3009
+      FINANCE_URL: http://localhost:3004
       PORT: "3003"
     depends_on:
       postgres:

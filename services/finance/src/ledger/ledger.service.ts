@@ -74,8 +74,16 @@ function mapCollection(row: Row): Collection {
   return collection;
 }
 
-function mapRefund(row: Row): Refund {
-  const refund: Refund = {
+/**
+ * Refund view with the M7 recall linkage. `recallId` is part of the
+ * contract (CreateRefund/Refund gain it in recall.ts); the local
+ * intersection keeps this compiling whether or not that contract
+ * change has landed in the built contracts package yet.
+ */
+export type RefundWithRecall = Refund & { recallId?: string };
+
+function mapRefund(row: Row): RefundWithRecall {
+  const refund: RefundWithRecall = {
     id: row["id"] as string,
     tenantId: row["tenant_id"] as string,
     orderId: row["order_id"] as string,
@@ -93,7 +101,29 @@ function mapRefund(row: Row): Refund {
   if (row["approved_at"]) refund.approvedAt = toIso(row["approved_at"] as Date);
   const rejectionReason = optString(row["rejection_reason"]);
   if (rejectionReason) refund.rejectionReason = rejectionReason;
+  const recallId = optString(row["recall_id"]);
+  if (recallId) refund.recallId = recallId;
   return refund;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Optional M7 recall linkage on CreateRefund. Read from the parsed
+ * contract input when the schema carries it, else from the raw body
+ * (an older built contracts package strips unknown keys), so the
+ * linkage works regardless of contract-build timing. A present but
+ * malformed recallId is a validation error, never silently dropped.
+ */
+function recallIdOf(parsed: unknown, body: unknown): string | undefined {
+  const fromParsed = (parsed as { recallId?: unknown } | null)?.recallId;
+  const raw =
+    fromParsed !== undefined ? fromParsed : (body as { recallId?: unknown } | null)?.recallId;
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string" || !UUID_RE.test(raw)) {
+    throw validationFailed("recallId must be a uuid");
+  }
+  return raw;
 }
 
 const webhookSecret = (): string =>
@@ -489,17 +519,27 @@ export class LedgerService {
 
   // --- Refunds ---------------------------------------------------------
 
-  async createRefund(tenantId: string, body: unknown, actorId: string | null): Promise<Refund> {
-    void actorId;
+  async createRefund(
+    tenantId: string,
+    body: unknown,
+    actorId: string | null,
+  ): Promise<RefundWithRecall> {
     const parsed = CreateRefundSchema.safeParse(body);
     if (!parsed.success) {
       throw validationFailed(parsed.error.issues[0]?.message ?? "invalid refund");
     }
     const input = parsed.data;
+    const recallId = recallIdOf(input, body);
+    // recallId joins the fingerprint only when present: replays of
+    // pre-M7 refunds (stored fingerprint without it) keep matching,
+    // while a recall-linked create replayed with the same key +
+    // recallId returns the original and a different recallId (or
+    // dropping it) conflicts.
     const fingerprint = JSON.stringify({
       orderId: input.orderId,
       amount: input.amount,
       reason: input.reason,
+      ...(recallId ? { recallId } : {}),
     });
     return withTx(this.pool, async (client) => {
       await lockIdempotencyKey(client, tenantId, input.idempotencyKey);
@@ -521,8 +561,8 @@ export class LedgerService {
       const inserted = await client.query<Row>(
         `INSERT INTO refund_requests
            (tenant_id, order_id, amount, currency, reason, status,
-            idempotency_key, request_fingerprint)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+            idempotency_key, request_fingerprint, recall_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
         [
           tenantId,
           input.orderId,
@@ -532,13 +572,28 @@ export class LedgerService {
           "pending",
           input.idempotencyKey,
           fingerprint,
+          recallId ?? null,
         ],
       );
-      return mapRefund(inserted.rows[0] as Row);
+      const row = inserted.rows[0] as Row;
+      await auditFinance(client, {
+        tenantId,
+        actorId,
+        action: "refund.created",
+        entityType: "refund",
+        entityId: row["id"] as string,
+        detail: {
+          orderId: input.orderId,
+          amount: input.amount,
+          reason: input.reason,
+          ...(recallId ? { recallId } : {}),
+        },
+      });
+      return mapRefund(row);
     });
   }
 
-  async listRefunds(tenantId: string, orderId?: string): Promise<Refund[]> {
+  async listRefunds(tenantId: string, orderId?: string): Promise<RefundWithRecall[]> {
     const { rows } = orderId
       ? await this.pool.query<Row>(
           `SELECT * FROM refund_requests WHERE tenant_id = $1 AND order_id = $2
@@ -552,7 +607,7 @@ export class LedgerService {
     return rows.map(mapRefund);
   }
 
-  async getRefund(tenantId: string, refundId: string): Promise<Refund> {
+  async getRefund(tenantId: string, refundId: string): Promise<RefundWithRecall> {
     const row = await this.refundRow(tenantId, refundId);
     return mapRefund(row);
   }
@@ -565,7 +620,11 @@ export class LedgerService {
    * excess approval is refused (409) and stays pending. Repeat
    * approval returns the refund with no second ledger entry.
    */
-  async approveRefund(tenantId: string, refundId: string, actorId: string | null): Promise<Refund> {
+  async approveRefund(
+    tenantId: string,
+    refundId: string,
+    actorId: string | null,
+  ): Promise<RefundWithRecall> {
     const known = await this.refundRow(tenantId, refundId);
     return withTx(this.pool, async (client) => {
       await lockOrderMoney(client, tenantId, known["order_id"] as string);
@@ -617,7 +676,11 @@ export class LedgerService {
         action: "refund.approved",
         entityType: "refund",
         entityId: refundId,
-        detail: { orderId, amount },
+        detail: {
+          orderId,
+          amount,
+          ...(optString(refund["recall_id"]) ? { recallId: refund["recall_id"] } : {}),
+        },
       });
       return mapRefund(row);
     });
@@ -628,7 +691,7 @@ export class LedgerService {
     refundId: string,
     body: unknown,
     actorId: string | null,
-  ): Promise<Refund> {
+  ): Promise<RefundWithRecall> {
     const parsed = RejectRefundSchema.safeParse(body ?? {});
     if (!parsed.success) {
       throw validationFailed(parsed.error.issues[0]?.message ?? "invalid reject");
@@ -666,6 +729,7 @@ export class LedgerService {
           orderId: refund["order_id"] as string,
           amount: toNum(refund["amount"]),
           ...(parsed.data.reason ? { reason: parsed.data.reason } : {}),
+          ...(optString(refund["recall_id"]) ? { recallId: refund["recall_id"] } : {}),
         },
       });
       return mapRefund(row);

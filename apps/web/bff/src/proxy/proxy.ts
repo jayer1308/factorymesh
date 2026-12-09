@@ -19,6 +19,7 @@ import type { BffSession } from "../auth/session.js";
  * M5 (GOAL-009) adds: /shipments, /returns -> orders :3001;
  * /collections, /refunds, /finance -> finance :3004.
  * M6 (GOAL-010) adds: /telemetry/* -> telemetry :3005.
+ * M7 (GOAL-011) adds: /recalls, /warranty -> manufacturing :3003.
  * Intervention 2 (GOAL-006) adds /over-receipt-policy -> purchasing,
  * plus the session-tenant alias GET/PUT /api/purchasing/over-receipt-policy,
  * rewritten to /api/v1/tenants/<selectedTenantId>/over-receipt-policy.
@@ -100,7 +101,9 @@ export function resolveProxyTarget(pathname: string): ProxyServiceName | null {
     resource === "work-orders" ||
     resource === "production" ||
     resource === "serials" ||
-    resource === "lots"
+    resource === "lots" ||
+    resource === "recalls" ||
+    resource === "warranty"
   ) {
     return "manufacturing";
   }

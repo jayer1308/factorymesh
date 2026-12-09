@@ -165,6 +165,8 @@ export const CreateRefundSchema = z.object({
   amount: MoneyAmountSchema,
   reason: z.string().min(1).max(1000),
   idempotencyKey: z.string().min(1).max(200),
+  /** M7: set when the refund is requested against a recall case. */
+  recallId: z.string().uuid().optional(),
 });
 export type CreateRefund = z.infer<typeof CreateRefundSchema>;
 
@@ -176,6 +178,8 @@ export const RefundSchema = z.object({
   currency: z.string().min(1),
   reason: z.string().min(1),
   status: RefundStatusSchema,
+  /** M7: recall case this refund belongs to, when recall-driven. */
+  recallId: z.string().uuid().optional(),
   ledgerEntryId: z.string().uuid().optional(),
   approvedBy: z.string().min(1).optional(),
   approvedAt: z.string().datetime().optional(),

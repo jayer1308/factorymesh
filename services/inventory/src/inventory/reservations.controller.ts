@@ -156,6 +156,26 @@ export class ReservationsController {
     return this.inventory.listStockLots(tenantId, { itemId, warehouseId });
   }
 
+  /**
+   * Faulty-lot quarantine (M7): declaring a lot faulty blocks it from
+   * allocation / shipping / QC release immediately and moves its
+   * remaining usable qty into quarantine. Idempotent: a re-declare
+   * returns the same quarantined total.
+   */
+  @Post("stock/lots/:lotId/quarantine-faulty")
+  @RequireRoles("company_admin", "production", "warehouse", "quality")
+  @HttpCode(200)
+  @ApiOperation({ summary: "Declare a lot faulty: block + quarantine remaining stock" })
+  @ApiResponse({ status: 200, description: "The faulty-lot quarantine result." })
+  @ApiResponse({ status: 404, description: "Lot not found." })
+  quarantineFaultyLot(
+    @Param("tenantId") tenantId: string,
+    @Param("lotId") lotId: string,
+    @Body() body: unknown,
+  ) {
+    return this.inventory.quarantineFaultyLot(tenantId, lotId, body);
+  }
+
   @Post("stock/lots/allocate")
   @RequireRoles("company_admin", "production", "warehouse")
   @HttpCode(201)
