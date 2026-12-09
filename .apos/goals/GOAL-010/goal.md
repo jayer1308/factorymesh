@@ -1,6 +1,6 @@
 # GOAL-010 v1: A device simulator publishes machine telemetry (run/stop state, temperature, production counter) over MQTT; ingestion validates device identity, tenant, machine code, sequence and measured time, deduplicates, and never lets a late message overwrite newer state; versioned alert thresholds with effective time turn a burst over threshold into exactly one maintenance ticket per incident; a device offline for 10 minutes backfills on reconnect with measured/received times preserved, and invalid messages are quarantined and counted — end to end, per role, tenant-scoped and audited.
 
-Status: verified
+Status: closed
 
 ```json
 {
