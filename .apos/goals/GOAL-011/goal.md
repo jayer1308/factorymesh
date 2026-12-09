@@ -1,6 +1,6 @@
 # GOAL-011 v1: Declaring a material lot faulty opens a recall that finds exactly the serials that consumed it, grouped by order, shipment and customer; the faulty lot and its serials are blocked from allocation and shipping immediately; recalled units return into quarantine and refund through the approved money-ledger flow; warranty is managed by serial with eligibility, repair/replace and parts history; returned goods are never resalable before physical receipt and QC — end to end, per role, tenant-scoped and audited.
 
-Status: verified
+Status: closed
 
 ```json
 {
