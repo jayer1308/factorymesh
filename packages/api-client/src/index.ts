@@ -462,15 +462,35 @@ export async function updateBom(
 /* below are the ones the SPA relies on.                               */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Intervention 1 (GOAL-005) "box of 10" document-line unit: the only
+ * packaging unit. On input, `uom: "box-of-10"` means qty is boxes and
+ * unitPrice is per box; omit uom for the item's base unit. On output,
+ * qty/qtyOrdered/qtyReceived are always BASE quantities, and box lines
+ * additionally carry the recorded conversion (all four fields); base
+ * lines carry none of them.
+ */
+export type DocumentLineUom = "box-of-10";
+
+export interface LineConversion {
+  uom?: DocumentLineUom;
+  conversionFactor?: 10;
+  uomQty?: number;
+  baseQty?: number;
+}
+
 /** One line of a quote (price/quantity as entered by sales). */
 export interface QuoteLineInput {
   itemId: string;
   qty: number;
   unitPrice: number;
+  uom?: DocumentLineUom;
 }
 
-export interface QuoteLine extends QuoteLineInput {
+export interface QuoteLine extends Omit<QuoteLineInput, "qty">, LineConversion {
   id?: string;
+  /** Base quantity (boxes x 10 on a box-of-10 line). */
+  qty: number;
 }
 
 export type QuoteStatus = "draft" | "confirmed" | "converted" | "cancelled";
@@ -495,9 +515,10 @@ export type OrderStatus =
   "draft" | "confirmed" | "reserved" | "partially_shipped" | "shipped" | "closed" | "cancelled";
 
 /** One order line with the reconciled quantities (R-3). */
-export interface OrderLine {
+export interface OrderLine extends LineConversion {
   id: string;
   itemId: string;
+  /** Base quantity (boxes x 10 on a box-of-10 line). */
   qtyOrdered: number;
   qtyReserved: number;
   qtyShipped: number;
@@ -510,6 +531,7 @@ export interface OrderLineInput {
   itemId: string;
   qty: number;
   unitPrice: number;
+  uom?: DocumentLineUom;
 }
 
 /** Sales order, orders service. */
@@ -534,7 +556,7 @@ export interface OrderInput {
 /** One immutable revision of an order (R-5). */
 export interface OrderRevision {
   revision: number;
-  lines: OrderLineInput[];
+  lines: (OrderLineInput & LineConversion)[];
   totalAmount: number;
   createdAt: string;
 }
@@ -927,12 +949,15 @@ export interface PrLineInput {
   itemId: string;
   qty: number;
   unitPrice: number;
+  uom?: DocumentLineUom;
 }
 
-export interface PrLine extends PrLineInput {
+export interface PrLine extends Omit<PrLineInput, "qty">, LineConversion {
   id: string;
   prId: string;
   itemCode?: string;
+  /** Base quantity (boxes x 10 on a box-of-10 line). */
+  qty: number;
   lineTotal: number;
 }
 
@@ -960,12 +985,13 @@ export interface PrInput {
 export type PoStatus = "open" | "partially_received" | "fully_received" | "cancelled";
 
 /** One PO line with the reconciled quantities (R-1/R-4/R-5). */
-export interface PoLine {
+export interface PoLine extends LineConversion {
   id: string;
   poId: string;
   prLineId: string | null;
   itemId: string;
   itemCode?: string;
+  /** Base quantity (boxes x 10 on a box-of-10 line). */
   qtyOrdered: number;
   qtyReceived: number;
   qtyQcPassed: number;
@@ -993,6 +1019,8 @@ export interface ReceivePoLineInput {
   itemId: string;
   qty: number;
   warehouseId: string;
+  /** "box-of-10" = qty is boxes received; omit for base units. */
+  uom?: DocumentLineUom;
 }
 
 export interface CancelPoLineInput {
@@ -1005,12 +1033,13 @@ export type ReceiptLineQcResult = "pending" | "pass" | "fail";
 export type QcDisposition = "return" | "scrap";
 
 /** One received line, in QC-hold until its QC outcome is decided. */
-export interface ReceiptLine {
+export interface ReceiptLine extends LineConversion {
   id: string;
   receiptId: string;
   poLineId: string;
   itemId: string;
   warehouseId: string;
+  /** Base quantity (boxes x 10 on a box-of-10 receipt). */
   qtyReceived: number;
   qtyQcPassed: number;
   qtyQcFailed: number;

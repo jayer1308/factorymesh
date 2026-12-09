@@ -28,6 +28,7 @@ import {
   useCsrfToken,
 } from "../lib/session.js";
 import TenantSelector from "../components/TenantSelector.js";
+import { boxConversionText } from "../lib/box-unit.js";
 import { useOnlineStatus } from "../pwa/OfflinePanel.js";
 import { QUEUE_CHANGED_EVENT, isOnline, notifyQueueChanged, offlineQueue } from "../pwa/queue.js";
 import { orderStatusLabel } from "./SalesPage.js";
@@ -41,6 +42,9 @@ type ShipForm = z.infer<typeof shipSchema>;
 const reviseLineSchema = z.object({
   itemId: z.string().min(1),
   qty: z.number().int().positive("Số lượng phải lớn hơn 0."),
+  // Preserved from the existing line: a box line revises in boxes
+  // (qty = uomQty), a base line stays base ("" -> omitted on submit).
+  uom: z.enum(["", "box-of-10"]),
   unitPrice: z.number().nonnegative("Đơn giá không được âm."),
 });
 const reviseSchema = z.object({
@@ -184,6 +188,8 @@ function OrderDetail({
     const item = items.find((i) => i.id === itemId);
     return item ? `${item.name} (${item.code})` : itemId;
   };
+  const itemBaseUom = (itemId: string): string | undefined =>
+    items.find((i) => i.id === itemId)?.baseUom;
 
   const confirmMutation = useMutation({
     // networkMode "always": TanStack Query pauses mutations while
@@ -341,7 +347,14 @@ function OrderDetail({
                 className="border-b border-slate-100 last:border-0"
               >
                 <td className="px-4 py-2 font-medium">{itemName(line.itemId)}</td>
-                <td className="px-4 py-2">{line.qtyOrdered}</td>
+                <td className="px-4 py-2">
+                  {line.qtyOrdered}
+                  {boxConversionText(line, itemBaseUom(line.itemId)) && (
+                    <span className="block text-xs text-slate-600">
+                      {boxConversionText(line, itemBaseUom(line.itemId))}
+                    </span>
+                  )}
+                </td>
                 <td className="px-4 py-2">{line.qtyReserved}</td>
                 <td className="px-4 py-2">{line.qtyShipped}</td>
                 <td className="px-4 py-2">{line.qtyReturned}</td>
@@ -598,14 +611,28 @@ function ReviseSection({
     defaultValues: {
       lines: order.lines.map((l) => ({
         itemId: l.itemId,
-        qty: l.qtyOrdered,
+        qty: l.uomQty ?? l.qtyOrdered,
+        uom: l.uom ?? ("" as const),
         unitPrice: l.unitPrice,
       })),
     },
   });
   const { fields, remove } = useFieldArray({ control: form.control, name: "lines" });
   const reviseMutation = useMutation({
-    mutationFn: (values: ReviseForm) => reviseOrder("", tenantId, order.id, values, csrf!),
+    mutationFn: (values: ReviseForm) =>
+      reviseOrder(
+        "",
+        tenantId,
+        order.id,
+        {
+          lines: values.lines.map((l) =>
+            l.uom === "box-of-10"
+              ? { itemId: l.itemId, qty: l.qty, unitPrice: l.unitPrice, uom: l.uom }
+              : { itemId: l.itemId, qty: l.qty, unitPrice: l.unitPrice },
+          ),
+        },
+        csrf!,
+      ),
     onSuccess: () => {
       setEditing(false);
       onRevised();
@@ -621,7 +648,8 @@ function ReviseSection({
           form.reset({
             lines: order.lines.map((l) => ({
               itemId: l.itemId,
-              qty: l.qtyOrdered,
+              qty: l.uomQty ?? l.qtyOrdered,
+              uom: l.uom ?? ("" as const),
               unitPrice: l.unitPrice,
             })),
           });
@@ -646,6 +674,7 @@ function ReviseSection({
         {fields.map((field, index) => (
           <div key={field.id} className="flex flex-wrap items-end gap-2">
             <input type="hidden" {...form.register(`lines.${index}.itemId` as const)} />
+            <input type="hidden" {...form.register(`lines.${index}.uom` as const)} />
             <span className="text-sm text-slate-700">{field.itemId.slice(0, 8)}</span>
             <label className="block text-sm">
               <span className="text-slate-700">Số lượng</span>

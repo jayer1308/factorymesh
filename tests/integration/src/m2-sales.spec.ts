@@ -154,10 +154,17 @@ describe("m2-sales", () => {
       const orderId = orderIdOf(order);
       await confirmOrder(T1, ownerAuth, orderId);
       const reserved = await waitForOrderStatus(T1, ownerAuth, orderId, ["reserved"], SAGA_TIMEOUT);
-      expect(lineQty(orderLines(reserved)[0], "reserved")).toBe(6);
-      expect(lineQty(orderLines(reserved)[1], "reserved")).toBe(2);
+      // Select lines by item, not position: per-line reconciliation is
+      // about each item's quantities, whatever order lines render in.
+      const reservedLine = (itemId: string) => {
+        const line = orderLines(reserved).find((l) => l["itemId"] === itemId);
+        if (!line) throw new Error(`reserved order has no line for item ${itemId}`);
+        return line;
+      };
+      expect(lineQty(reservedLine(fm01Id), "reserved")).toBe(6);
+      expect(lineQty(reservedLine(fm02Id), "reserved")).toBe(2);
 
-      const line1Id = lineIdOf(orderLines(reserved)[0]);
+      const line1Id = lineIdOf(reservedLine(fm01Id));
       const shipped = await shipLine(T1, ownerAuth, orderId, line1Id, 2);
       expectOkStatus(shipped, [200, 201]);
 
@@ -168,7 +175,13 @@ describe("m2-sales", () => {
       expectOkStatus(cancelled, [200, 201]);
       const finalOrder = await getOrder(T1, ownerAuth, orderId);
       expect(orderStatus(finalOrder)).toBe("cancelled");
-      const [line1, line2] = orderLines(finalOrder);
+      const finalLine = (itemId: string) => {
+        const line = orderLines(finalOrder).find((l) => l["itemId"] === itemId);
+        if (!line) throw new Error(`final order has no line for item ${itemId}`);
+        return line;
+      };
+      const line1 = finalLine(fm01Id);
+      const line2 = finalLine(fm02Id);
       // Line 1: ordered 6, shipped 2, remaining 4 cancelled.
       expect(lineQty(line1, "ordered")).toBe(6);
       expect(lineQty(line1, "shipped")).toBe(2);

@@ -476,3 +476,62 @@ describe("api-client M3 purchasing + QC", () => {
     );
   });
 });
+
+describe("api-client box-of-10 (Intervention 1, GOAL-005)", () => {
+  const T1 = "10000000-0000-4000-8000-000000000001";
+
+  function stubJson(body: unknown, status = 200) {
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it("passes uom through on order/PR/receive line inputs unchanged", async () => {
+    const fetchMock = stubJson({ id: "x1" }, 201);
+    await createOrder(
+      "",
+      T1,
+      { partnerId: "p1", lines: [{ itemId: "i1", qty: 2, unitPrice: 10000, uom: "box-of-10" }] },
+      "csrf-1",
+    );
+    await createPr(
+      "",
+      T1,
+      {
+        supplierId: "s1",
+        requestedBy: "u-1",
+        lines: [{ itemId: "i1", qty: 3, unitPrice: 9000, uom: "box-of-10" }],
+      },
+      "csrf-1",
+    );
+    await receivePo(
+      "",
+      T1,
+      "po-1",
+      { lines: [{ itemId: "i1", qty: 2, warehouseId: "w1", uom: "box-of-10" }] },
+      "csrf-1",
+    );
+    const bodies = fetchMock.mock.calls.map((call) =>
+      JSON.parse(String((call as [string, Record<string, unknown>])[1].body)),
+    );
+    expect(bodies[0].lines[0]).toEqual({
+      itemId: "i1",
+      qty: 2,
+      unitPrice: 10000,
+      uom: "box-of-10",
+    });
+    expect(bodies[1].lines[0].uom).toBe("box-of-10");
+    expect(bodies[2].lines[0]).toEqual({
+      itemId: "i1",
+      qty: 2,
+      warehouseId: "w1",
+      uom: "box-of-10",
+    });
+  });
+});

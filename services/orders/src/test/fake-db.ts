@@ -20,6 +20,7 @@ export interface FakeDb {
   sagas: Row[];
   outbox: Row[];
   inbox: Row[];
+  auditLog: Row[];
 }
 
 const FIXED_NOW = new Date("2026-12-04T00:00:00.000Z");
@@ -35,6 +36,7 @@ export function createFakeDb(): FakeDb {
     sagas: [],
     outbox: [],
     inbox: [],
+    auditLog: [],
   };
 }
 
@@ -68,7 +70,7 @@ export function fakePool(db: FakeDb): Pool {
     params: unknown[] = [],
   ): Promise<{ rows: Row[]; rowCount: number }> => {
     const normalized = sql.replace(/\s+/g, " ").trim();
-    const [p0, p1, p2, p3, p4, p5, p6] = params as unknown[];
+    const [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10] = params as unknown[];
 
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(normalized)) return { rows: [], rowCount: 0 };
     if (normalized.startsWith("SELECT pg_advisory_xact_lock")) {
@@ -97,9 +99,14 @@ export function fakePool(db: FakeDb): Pool {
         quote_id: p0,
         item_id: p1,
         item_code: p2,
-        qty: p3,
-        unit_price: p4,
-        line_total: p5,
+        position: p3 ?? null,
+        qty: p4,
+        unit_price: p5,
+        line_total: p6,
+        uom: p7 ?? null,
+        conversion_factor: p8 ?? null,
+        uom_qty: p9 ?? null,
+        base_qty: p10 ?? null,
       };
       db.quoteLines.push(row);
       return { rows: [row], rowCount: 1 };
@@ -117,7 +124,12 @@ export function fakePool(db: FakeDb): Pool {
     if (normalized.startsWith("SELECT * FROM quote_lines WHERE quote_id = $1")) {
       const rows = db.quoteLines
         .filter((r) => r["quote_id"] === p0)
-        .sort((a, b) => String(a["id"]).localeCompare(String(b["id"])));
+        .sort(
+          (a, b) =>
+            (a["position"] == null ? Number.MAX_SAFE_INTEGER : Number(a["position"])) -
+              (b["position"] == null ? Number.MAX_SAFE_INTEGER : Number(b["position"])) ||
+            String(a["id"]).localeCompare(String(b["id"])),
+        );
       return { rows, rowCount: rows.length };
     }
     if (normalized.startsWith("UPDATE quotes SET status = 'confirmed'")) {
@@ -165,6 +177,10 @@ export function fakePool(db: FakeDb): Pool {
         qty_cancelled: 0,
         unit_price: p5,
         line_total: p6,
+        uom: p7 ?? null,
+        conversion_factor: p8 ?? null,
+        uom_qty: p9 ?? null,
+        base_qty: p10 ?? null,
         reservation_id: null,
       };
       db.orderLines.push(row);
@@ -260,7 +276,7 @@ export function fakePool(db: FakeDb): Pool {
       return { rows: [row], rowCount: 1 };
     }
     if (normalized.startsWith("UPDATE order_lines SET item_id = $1")) {
-      const row = db.orderLines.find((r) => r["id"] === params[7]);
+      const row = db.orderLines.find((r) => r["id"] === params[11]);
       if (!row) return { rows: [], rowCount: 0 };
       row["item_id"] = p0;
       row["item_code"] = p1;
@@ -269,6 +285,10 @@ export function fakePool(db: FakeDb): Pool {
       row["qty_reserved"] = p4;
       row["unit_price"] = p5;
       row["line_total"] = p6;
+      row["uom"] = p7 ?? null;
+      row["conversion_factor"] = p8 ?? null;
+      row["uom_qty"] = p9 ?? null;
+      row["base_qty"] = p10 ?? null;
       return { rows: [row], rowCount: 1 };
     }
     if (normalized.startsWith("DELETE FROM order_lines WHERE id = $1")) {
@@ -558,6 +578,38 @@ export function fakePool(db: FakeDb): Pool {
       };
       db.inbox.push(row);
       return { rows: [row], rowCount: 1 };
+    }
+
+    // -- audit ----------------------------------------------------------
+    if (normalized.startsWith("INSERT INTO audit_log")) {
+      // Conversion insert inlines the action literal; params are
+      // (tenant, actor_user_id, actor_role, resource_type, resource_id,
+      // details).
+      const row: Row = {
+        id: nextId("audit"),
+        tenant_id: p0,
+        actor_user_id: p1,
+        actor_role: p2,
+        action: "unit_conversion.recorded",
+        resource_type: p3,
+        resource_id: p4,
+        reason: null,
+        correlation_id: null,
+        details: maybeParse(p5),
+        occurred_at: FIXED_NOW,
+      };
+      db.auditLog.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (normalized.startsWith("SELECT * FROM audit_log WHERE tenant_id = $1 AND resource_id")) {
+      const rows = db.auditLog
+        .filter((r) => r["tenant_id"] === p0 && r["resource_id"] === p1)
+        .slice(0, Number(p2 ?? 100));
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("SELECT * FROM audit_log WHERE tenant_id = $1")) {
+      const rows = db.auditLog.filter((r) => r["tenant_id"] === p0).slice(0, Number(p1 ?? 100));
+      return { rows, rowCount: rows.length };
     }
 
     throw new Error(`fake pool: unhandled SQL: ${sql}`);

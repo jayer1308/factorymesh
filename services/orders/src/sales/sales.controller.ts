@@ -9,11 +9,24 @@ import {
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from "@nestjs/common";
 import { ApiOperation } from "@nestjs/swagger";
 import { RequireRoles, TenantAuthGuard } from "../auth/tenant-auth.guard";
-import { SalesService } from "./sales.service";
+import { SalesService, type Actor } from "./sales.service";
+
+type AuthedRequest = {
+  membership?: { userId: string; tenantId: string; role: string };
+  userId?: string;
+};
+
+function actorOf(req: AuthedRequest): Actor {
+  return {
+    userId: req.membership?.userId ?? req.userId ?? "unknown",
+    role: req.membership?.role ?? "unknown",
+  };
+}
 
 /**
  * Sales (orders service). All routes are tenant-scoped by the :tenantId
@@ -43,8 +56,12 @@ export class SalesController {
   @RequireRoles("sales", "company_admin")
   @HttpCode(201)
   @ApiOperation({ summary: "Create a quote (sales or company_admin)" })
-  createQuote(@Param("tenantId") tenantId: string, @Body() body: unknown) {
-    return this.sales.createQuote(tenantId, body);
+  createQuote(
+    @Param("tenantId") tenantId: string,
+    @Body() body: unknown,
+    @Req() req: AuthedRequest,
+  ) {
+    return this.sales.createQuote(tenantId, body, actorOf(req));
   }
 
   @Get("quotes/:quoteId")
@@ -73,8 +90,12 @@ export class SalesController {
   @RequireRoles("sales", "company_admin")
   @HttpCode(201)
   @ApiOperation({ summary: "Create a sales order (sales or company_admin)" })
-  createOrder(@Param("tenantId") tenantId: string, @Body() body: unknown) {
-    return this.sales.createOrder(tenantId, body);
+  createOrder(
+    @Param("tenantId") tenantId: string,
+    @Body() body: unknown,
+    @Req() req: AuthedRequest,
+  ) {
+    return this.sales.createOrder(tenantId, body, actorOf(req));
   }
 
   @Get("orders/:orderId")
@@ -98,8 +119,9 @@ export class SalesController {
     @Param("tenantId") tenantId: string,
     @Param("orderId") orderId: string,
     @Body() body: unknown,
+    @Req() req: AuthedRequest,
   ) {
-    return this.sales.reviseOrder(tenantId, orderId, body);
+    return this.sales.reviseOrder(tenantId, orderId, body, actorOf(req));
   }
 
   @Post("orders/:orderId/ship")
@@ -147,6 +169,19 @@ export class SalesController {
     @Param("rev") rev: string,
   ) {
     return this.sales.getRevision(tenantId, orderId, Number(rev));
+  }
+
+  // -- audit -------------------------------------------------------------
+
+  @Get("audit")
+  @ApiOperation({ summary: "List orders audit entries (optionally by resource)" })
+  listAudit(
+    @Param("tenantId") tenantId: string,
+    @Query("resourceId") resourceId?: string,
+    @Query("limit") limit?: string,
+  ) {
+    const parsed = limit ? Number.parseInt(limit, 10) : 100;
+    return this.sales.listAudit(tenantId, resourceId, Number.isNaN(parsed) ? 100 : parsed);
   }
 
   // -- demands -----------------------------------------------------------

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DocumentLineUomSchema, lineConversionFields } from "./catalog.js";
 
 /**
  * Sales contracts (M2, FactoryMesh brief R-1/R-3/R-4/R-5).
@@ -18,9 +19,11 @@ export const QuoteLineSchema = z.object({
   quoteId: z.string().uuid(),
   itemId: z.string().uuid(),
   itemCode: z.string().min(1).optional(),
+  /** Quantity in the item's base unit (boxes x 10 on a box-of-10 line). */
   qty: z.number().int().positive(),
   unitPrice: z.number().nonnegative(),
   lineTotal: z.number().nonnegative(),
+  ...lineConversionFields,
 });
 export type QuoteLine = z.infer<typeof QuoteLineSchema>;
 
@@ -42,6 +45,8 @@ export const CreateQuoteLineSchema = z.object({
   itemId: z.string().uuid(),
   itemCode: z.string().min(1).optional(),
   qty: z.number().int().positive(),
+  /** Omit for base unit; "box-of-10" = qty is boxes, unitPrice is per box. */
+  uom: DocumentLineUomSchema.optional(),
   unitPrice: z.number().nonnegative(),
 });
 export type CreateQuoteLine = z.infer<typeof CreateQuoteLineSchema>;
@@ -94,6 +99,7 @@ export const OrderLineSchema = z.object({
   orderId: z.string().uuid(),
   itemId: z.string().uuid(),
   itemCode: z.string().min(1).optional(),
+  /** Quantity in the item's base unit (boxes x 10 on a box-of-10 line). */
   qtyOrdered: z.number().int().nonnegative(),
   qtyReserved: z.number().int().nonnegative(),
   qtyShipped: z.number().int().nonnegative(),
@@ -101,6 +107,7 @@ export const OrderLineSchema = z.object({
   qtyCancelled: z.number().int().nonnegative(),
   unitPrice: z.number().nonnegative(),
   lineTotal: z.number().nonnegative(),
+  ...lineConversionFields,
   reservationId: z.string().uuid().nullable().optional(),
 });
 export type OrderLine = z.infer<typeof OrderLineSchema>;
@@ -148,6 +155,8 @@ export const CreateOrderLineSchema = z.object({
   itemId: z.string().uuid(),
   itemCode: z.string().min(1).optional(),
   qty: z.number().int().positive(),
+  /** Omit for base unit; "box-of-10" = qty is boxes, unitPrice is per box. */
+  uom: DocumentLineUomSchema.optional(),
   unitPrice: z.number().nonnegative(),
 });
 export type CreateOrderLine = z.infer<typeof CreateOrderLineSchema>;
@@ -172,6 +181,8 @@ export const UpdateOrderLineSchema = z.object({
   itemId: z.string().uuid(),
   itemCode: z.string().min(1).optional(),
   qty: z.number().int().positive(),
+  /** Omit for base unit; "box-of-10" = qty is boxes, unitPrice is per box. */
+  uom: DocumentLineUomSchema.optional(),
   unitPrice: z.number().nonnegative(),
 });
 export type UpdateOrderLine = z.infer<typeof UpdateOrderLineSchema>;

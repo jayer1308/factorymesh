@@ -339,6 +339,11 @@ function salesPlan() {
 const PURCHASE_REQUISITIONS = [
   [T1, "PR-001", "NCC-01", "approved", "ownerT1", [["FM-01", 50, 1400000]]],
   [T1, "PR-002", "NCC-02", "draft", "ownerT1", [["FM-02", 10, 900000]]],
+  // Intervention 1 (GOAL-005): one box-of-10 document — a draft PR for
+  // 2 boxes of FM-01 (qty = boxes, unitPrice per box; the line records
+  // uomQty 2 / baseQty 20). Seeded only when pr_lines has the int1
+  // conversion columns; skipped (logged) on a pre-int1 database.
+  [T1, "PR-003", "NCC-01", "draft", "ownerT1", [["FM-01", 2, 14000000, "box-of-10"]]],
   [T2, "PR-001", "NCC-01", "draft", "ownerT2", [["FM-01", 5, 1400000]]],
 ];
 const PURCHASE_ORDERS = [
@@ -355,7 +360,20 @@ function purchasingPlan() {
       supplierCode,
       status,
       requestedByKey,
-      lines: lines.map(([itemCode, qty, unitPrice]) => ({ itemCode, qty, unitPrice })),
+      lines: lines.map(([itemCode, qty, unitPrice, uom]) =>
+        uom
+          ? {
+              itemCode,
+              qty,
+              unitPrice,
+              uom,
+              conversionFactor: 10,
+              uomQty: qty,
+              baseQty: qty * 10,
+            }
+          : { itemCode, qty, unitPrice },
+      ),
+      // qty * unitPrice holds for box lines too (boxes x price per box).
       totalAmount: lines.reduce((sum, [, qty, unitPrice]) => sum + qty * unitPrice, 0),
     }),
   );
@@ -1001,6 +1019,15 @@ const PURCHASING_COLUMNS = {
   ],
 };
 
+/** True when pr_lines carries the Intervention 1 conversion columns. */
+async function hasBoxColumns(client) {
+  const res = await client.query(
+    "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'pr_lines'",
+  );
+  const present = new Set(res.rows.map((r) => r.column_name));
+  return ["uom", "conversion_factor", "uom_qty", "base_qty"].every((c) => present.has(c));
+}
+
 async function seedPurchasing(client, Client) {
   const state = await assertSalesTables(client, PURCHASING_COLUMNS);
   if (state === "absent") {
@@ -1043,9 +1070,16 @@ async function seedPurchasing(client, Client) {
     await plat.end();
   }
   const planned = purchasingPlan();
+  const boxColumns = await hasBoxColumns(client);
   const prIds = new Map(); // `${tenantId}:${code}` -> actual id
   const prLineIds = new Map(); // `${prId}:${itemCode}` -> actual id
   for (const pr of planned.prs) {
+    if (pr.lines.some((l) => l.uom) && !boxColumns) {
+      console.log(
+        `  purchasing: pr_lines has no box-of-10 columns (pre-int1 DB) — skipping ${pr.code}`,
+      );
+      continue;
+    }
     const supplier = supplierIds.get(`${pr.tenantId}:${pr.supplierCode}`);
     const requestedBy = USERS[pr.requestedByKey];
     const approvedBy = pr.status === "draft" ? null : USERS.ownerT1;
@@ -1070,22 +1104,49 @@ async function seedPurchasing(client, Client) {
     });
     prIds.set(`${pr.tenantId}:${pr.code}`, id);
     for (const line of pr.lines) {
+      // DB qty is always the BASE quantity; a box line additionally
+      // records the conversion (NULLs on base lines when columns exist).
+      const baseQty = line.baseQty ?? line.qty;
+      const lineTotal = line.qty * line.unitPrice;
       const lineId = await upsertRow(client, {
         keySql: "SELECT id FROM pr_lines WHERE pr_id = $1 AND item_id = $2",
         keyParams: [id, itemIds.get(line.itemCode)],
-        insertSql:
-          "INSERT INTO pr_lines (id, pr_id, item_id, item_code, qty, unit_price, line_total) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        insertSql: boxColumns
+          ? "INSERT INTO pr_lines (id, pr_id, item_id, item_code, qty, unit_price, line_total, uom, conversion_factor, uom_qty, base_qty) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
+          : "INSERT INTO pr_lines (id, pr_id, item_id, item_code, qty, unit_price, line_total) VALUES ($1, $2, $3, $4, $5, $6, $7)",
         insertParams: [
           deterministicUuid(`pr-line:${id}:${line.itemCode}`),
           id,
           itemIds.get(line.itemCode),
           line.itemCode,
-          line.qty,
+          baseQty,
           line.unitPrice,
-          line.qty * line.unitPrice,
+          lineTotal,
+          ...(boxColumns
+            ? [
+                line.uom ?? null,
+                line.conversionFactor ?? null,
+                line.uomQty ?? null,
+                line.baseQty ?? null,
+              ]
+            : []),
         ],
-        updateSql: "UPDATE pr_lines SET qty = $1, unit_price = $2, line_total = $3 WHERE id = $4",
-        updateParams: [line.qty, line.unitPrice, line.qty * line.unitPrice],
+        updateSql: boxColumns
+          ? "UPDATE pr_lines SET qty = $1, unit_price = $2, line_total = $3, uom = $4, conversion_factor = $5, uom_qty = $6, base_qty = $7 WHERE id = $8"
+          : "UPDATE pr_lines SET qty = $1, unit_price = $2, line_total = $3 WHERE id = $4",
+        updateParams: [
+          baseQty,
+          line.unitPrice,
+          lineTotal,
+          ...(boxColumns
+            ? [
+                line.uom ?? null,
+                line.conversionFactor ?? null,
+                line.uomQty ?? null,
+                line.baseQty ?? null,
+              ]
+            : []),
+        ],
       });
       prLineIds.set(`${id}:${line.itemCode}`, lineId);
     }
@@ -1207,8 +1268,11 @@ async function verifyPurchasingCounts(client) {
   };
   const state = await assertSalesTables(client, PURCHASING_COLUMNS);
   if (state === "absent") return;
+  const boxColumns = await hasBoxColumns(client);
   const prs = await count(
-    "SELECT COUNT(*) AS count FROM purchase_requisitions WHERE tenant_id = $1 AND code IN ('PR-001','PR-002')",
+    boxColumns
+      ? "SELECT COUNT(*) AS count FROM purchase_requisitions WHERE tenant_id = $1 AND code IN ('PR-001','PR-002','PR-003')"
+      : "SELECT COUNT(*) AS count FROM purchase_requisitions WHERE tenant_id = $1 AND code IN ('PR-001','PR-002')",
     [T1],
   );
   const pos = await count(
@@ -1224,7 +1288,7 @@ async function verifyPurchasingCounts(client) {
     [T1],
   );
   console.log(`  purchasing: prs=${prs} pos=${pos} receipts=${receipts} po_lines=${poLines}`);
-  mustBe(prs, 2, "seeded T1 PRs");
+  mustBe(prs, boxColumns ? 3 : 2, "seeded T1 PRs");
   mustBe(pos, 1, "seeded T1 POs");
   mustBe(receipts, 1, "seeded T1 receipts");
   mustBe(poLines, 1, "seeded T1 PO lines");
@@ -1402,7 +1466,7 @@ async function main() {
     console.log("  sales reservations: 2 active (DH-001 x10, DH-002 x12)");
     const purchasing = purchasingPlan();
     console.log(
-      `  purchasing PRs: ${purchasing.prs.length} (T1 PR-001 approved, PR-002 draft; T2 PR-001 draft)`,
+      `  purchasing PRs: ${purchasing.prs.length} (T1 PR-001 approved, PR-002 draft, PR-003 draft box-of-10; T2 PR-001 draft)`,
     );
     console.log(
       `  purchasing POs: ${purchasing.pos.length} (T1 PO-001 partially_received, FM-01 50 ordered / 20 received / 20 QC-passed)`,

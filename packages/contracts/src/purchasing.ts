@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { QcDispositionSchema } from "./inventory.js";
+import { DocumentLineUomSchema, lineConversionFields } from "./catalog.js";
 
 /**
  * Purchasing contracts (M3, FactoryMesh brief R-1..R-5).
@@ -42,9 +43,11 @@ export const PrLineSchema = z.object({
   prId: z.string().uuid(),
   itemId: z.string().uuid(),
   itemCode: z.string().min(1).optional(),
+  /** Quantity in the item's base unit (boxes x 10 on a box-of-10 line). */
   qty: z.number().int().positive(),
   unitPrice: z.number().nonnegative(),
   lineTotal: z.number().nonnegative(),
+  ...lineConversionFields,
 });
 export type PrLine = z.infer<typeof PrLineSchema>;
 
@@ -67,6 +70,8 @@ export const CreatePrLineSchema = z.object({
   itemId: z.string().uuid(),
   itemCode: z.string().min(1).optional(),
   qty: z.number().int().positive(),
+  /** Omit for base unit; "box-of-10" = qty is boxes, unitPrice is per box. */
+  uom: DocumentLineUomSchema.optional(),
   unitPrice: z.number().nonnegative(),
 });
 export type CreatePrLine = z.infer<typeof CreatePrLineSchema>;
@@ -101,6 +106,7 @@ export const PoLineSchema = z
     prLineId: z.string().uuid().nullable(),
     itemId: z.string().uuid(),
     itemCode: z.string().min(1).optional(),
+    /** Quantity in the item's base unit (boxes x 10 on a box-of-10 line). */
     qtyOrdered: z.number().int().positive(),
     qtyReceived: z.number().int().nonnegative(),
     qtyQcPassed: z.number().int().nonnegative(),
@@ -108,6 +114,7 @@ export const PoLineSchema = z
     qtyCancelled: z.number().int().nonnegative(),
     unitPrice: z.number().nonnegative(),
     lineTotal: z.number().nonnegative(),
+    ...lineConversionFields,
   })
   .refine((v) => v.qtyReceived + v.qtyCancelled <= v.qtyOrdered, {
     message: "received + cancelled must not exceed ordered",
@@ -148,6 +155,8 @@ export type CreatePo = z.infer<typeof CreatePoSchema>;
 export const ReceivePoLineSchema = z.object({
   itemId: z.string().uuid(),
   qty: z.number().int().positive(),
+  /** Omit for base unit; "box-of-10" = qty is boxes received. */
+  uom: DocumentLineUomSchema.optional(),
   warehouseId: z.string().uuid(),
 });
 export type ReceivePoLine = z.infer<typeof ReceivePoLineSchema>;
@@ -185,6 +194,7 @@ export const ReceiptLineSchema = z.object({
   poLineId: z.string().uuid(),
   itemId: z.string().uuid(),
   warehouseId: z.string().uuid(),
+  /** Quantity in the item's base unit (boxes x 10 on a box-of-10 receipt). */
   qtyReceived: z.number().int().positive(),
   qtyQcPassed: z.number().int().nonnegative(),
   qtyQcFailed: z.number().int().nonnegative(),
@@ -195,6 +205,7 @@ export const ReceiptLineSchema = z.object({
   /** Who decided the QC outcome / disposition (from the request body). */
   decidedBy: z.string().min(1).nullable(),
   reason: z.string().min(1).nullable(),
+  ...lineConversionFields,
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 });

@@ -69,7 +69,7 @@ export function fakePool(db: FakeDb): Pool {
     params: unknown[] = [],
   ): Promise<{ rows: Row[]; rowCount: number }> => {
     const normalized = sql.replace(/\s+/g, " ").trim();
-    const [p0, p1, p2, p3, p4, p5, p6, p7] = params as unknown[];
+    const [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11] = params as unknown[];
 
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(normalized)) return { rows: [], rowCount: 0 };
 
@@ -96,9 +96,14 @@ export function fakePool(db: FakeDb): Pool {
         pr_id: p0,
         item_id: p1,
         item_code: p2,
-        qty: p3,
-        unit_price: p4,
-        line_total: p5,
+        position: p3 ?? null,
+        qty: p4,
+        unit_price: p5,
+        line_total: p6,
+        uom: p7 ?? null,
+        conversion_factor: p8 ?? null,
+        uom_qty: p9 ?? null,
+        base_qty: p10 ?? null,
       };
       db.prLines.push(row);
       return { rows: [row], rowCount: 1 };
@@ -118,7 +123,12 @@ export function fakePool(db: FakeDb): Pool {
     if (normalized.startsWith("SELECT * FROM pr_lines WHERE pr_id = $1")) {
       const rows = db.prLines
         .filter((r) => r["pr_id"] === p0)
-        .sort((a, b) => String(a["id"]).localeCompare(String(b["id"])));
+        .sort(
+          (a, b) =>
+            (a["position"] == null ? Number.MAX_SAFE_INTEGER : Number(a["position"])) -
+              (b["position"] == null ? Number.MAX_SAFE_INTEGER : Number(b["position"])) ||
+            String(a["id"]).localeCompare(String(b["id"])),
+        );
       return { rows, rowCount: rows.length };
     }
     if (normalized.startsWith("UPDATE purchase_requisitions SET status = 'approved'")) {
@@ -160,13 +170,18 @@ export function fakePool(db: FakeDb): Pool {
         pr_line_id: p1,
         item_id: p2,
         item_code: p3,
-        qty_ordered: p4,
+        position: p4 ?? null,
+        qty_ordered: p5,
         qty_received: 0,
         qty_qc_passed: 0,
         qty_qc_failed: 0,
         qty_cancelled: 0,
-        unit_price: p5,
-        line_total: p6,
+        unit_price: p6,
+        line_total: p7,
+        uom: p8 ?? null,
+        conversion_factor: p9 ?? null,
+        uom_qty: p10 ?? null,
+        base_qty: p11 ?? null,
       };
       db.poLines.push(row);
       return { rows: [row], rowCount: 1 };
@@ -184,7 +199,12 @@ export function fakePool(db: FakeDb): Pool {
     if (normalized.startsWith("SELECT * FROM po_lines WHERE po_id = $1")) {
       const rows = db.poLines
         .filter((r) => r["po_id"] === p0)
-        .sort((a, b) => String(a["id"]).localeCompare(String(b["id"])));
+        .sort(
+          (a, b) =>
+            (a["position"] == null ? Number.MAX_SAFE_INTEGER : Number(a["position"])) -
+              (b["position"] == null ? Number.MAX_SAFE_INTEGER : Number(b["position"])) ||
+            String(a["id"]).localeCompare(String(b["id"])),
+        );
       return { rows, rowCount: rows.length };
     }
     if (normalized.startsWith("UPDATE purchase_orders SET status = $2")) {
@@ -235,7 +255,12 @@ export function fakePool(db: FakeDb): Pool {
         po_line_id: p1,
         item_id: p2,
         warehouse_id: p3,
-        qty_received: p4,
+        position: p4 ?? null,
+        qty_received: p5,
+        uom: p6 ?? null,
+        conversion_factor: p7 ?? null,
+        uom_qty: p8 ?? null,
+        base_qty: p9 ?? null,
         qty_qc_passed: 0,
         qty_qc_failed: 0,
         qty_disposed: 0,
@@ -268,7 +293,12 @@ export function fakePool(db: FakeDb): Pool {
     if (normalized.startsWith("SELECT * FROM receipt_lines WHERE receipt_id = $1")) {
       const rows = db.receiptLines
         .filter((r) => r["receipt_id"] === p0)
-        .sort((a, b) => String(a["id"]).localeCompare(String(b["id"])));
+        .sort(
+          (a, b) =>
+            (a["position"] == null ? Number.MAX_SAFE_INTEGER : Number(a["position"])) -
+              (b["position"] == null ? Number.MAX_SAFE_INTEGER : Number(b["position"])) ||
+            String(a["id"]).localeCompare(String(b["id"])),
+        );
       return { rows, rowCount: rows.length };
     }
     if (normalized.startsWith("UPDATE receipt_lines SET qc_result = $2")) {
@@ -312,6 +342,7 @@ export function fakePool(db: FakeDb): Pool {
         resource_id: p5,
         reason: p6,
         correlation_id: p7,
+        details: maybeParse(p8 ?? null),
         occurred_at: FIXED_NOW,
       };
       db.auditLog.push(row);

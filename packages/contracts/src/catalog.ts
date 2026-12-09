@@ -10,8 +10,10 @@ import { z } from "zod";
 
 /**
  * Units of measure allowed for catalog items in v1. One base UoM per item;
- * there is no conversion table in v1, so a conversion request is rejected
- * with UOM_CONVERSION_NOT_SUPPORTED (see the inventory convert endpoint).
+ * there is no general conversion table, so an arbitrary conversion request
+ * is rejected with UOM_CONVERSION_NOT_SUPPORTED (see the inventory convert
+ * endpoint). The single exception is the box-of-10 document-line unit
+ * added by intervention 1 (GOAL-005), below.
  * Values are Vietnamese business units: cai/chiec (piece), bo (set),
  * hop (box), thung (carton), cap (pair), kg/g (mass), m/cm/mm (length),
  * lit/ml (volume), cuon (roll), tam (sheet).
@@ -35,6 +37,64 @@ export const ALLOWED_UOMS = [
 ] as const;
 export type AllowedUom = (typeof ALLOWED_UOMS)[number];
 export const AllowedUomSchema = z.enum(ALLOWED_UOMS);
+
+/**
+ * Intervention 1 (GOAL-005): the "box of 10" packaging unit. Exactly one
+ * packaging unit exists; 1 box = 10 base units of the item. It is NOT a
+ * catalog base UoM (an item's baseUom stays one of ALLOWED_UOMS) and there
+ * is no general conversion matrix. A document line may state its quantity
+ * in boxes by sending `uom: "box-of-10"`; any other explicit document-line
+ * unit is refused by validation (unknown unit), and omitting `uom` means
+ * the item's base unit, exactly as before this intervention.
+ */
+export const BOX_OF_10_UOM = "box-of-10" as const;
+export const BOX_OF_10_FACTOR = 10;
+export const DocumentLineUomSchema = z.enum([BOX_OF_10_UOM]);
+export type DocumentLineUom = z.infer<typeof DocumentLineUomSchema>;
+
+/**
+ * Explicit conversion recorded on a document line stated in boxes.
+ * Present (all four fields) only on box-of-10 lines; base-unit lines —
+ * including every document created before GOAL-005 — carry none of them,
+ * so their stored rows and API representation are unchanged.
+ * `baseQty` is the quantity in the item's base unit (uomQty x factor)
+ * and is what stock reservation/shipping/receipt math uses.
+ */
+export const lineConversionFields = {
+  uom: DocumentLineUomSchema.optional(),
+  conversionFactor: z.literal(BOX_OF_10_FACTOR).optional(),
+  uomQty: z.number().int().positive().optional(),
+  baseQty: z.number().int().positive().optional(),
+};
+
+export interface ResolvedLineQuantity {
+  /** Quantity in the item's base unit; the canonical stock quantity. */
+  baseQty: number;
+  /** Present only for box-of-10 lines. */
+  uom?: typeof BOX_OF_10_UOM;
+  conversionFactor?: typeof BOX_OF_10_FACTOR;
+  uomQty?: number;
+}
+
+/**
+ * Resolve a document-line input quantity to base units. This is the ONLY
+ * conversion path: callers persist the returned fields on the line (and
+ * audit them), never recompute silently at display/stock time.
+ */
+export function resolveLineQuantity(input: {
+  qty: number;
+  uom?: DocumentLineUom;
+}): ResolvedLineQuantity {
+  if (input.uom === BOX_OF_10_UOM) {
+    return {
+      baseQty: input.qty * BOX_OF_10_FACTOR,
+      uom: BOX_OF_10_UOM,
+      conversionFactor: BOX_OF_10_FACTOR,
+      uomQty: input.qty,
+    };
+  }
+  return { baseQty: input.qty };
+}
 
 /** A business partner: a customer or a supplier of one tenant. */
 export const PartnerTypeSchema = z.enum(["customer", "supplier"]);
