@@ -71,3 +71,46 @@ reproduction is saved and independent work continues.
   gate; the gate then passed in ~7 min. The bind mounts and the /tmp
   default-ACL removal do not survive a codespace restart and must be
   re-applied before running Docker in a future session.
+
+### Intervention 2 — over-receipt tolerance (GOAL-006) — ACHIEVED 2026-12-09
+
+- Initial state: M3 refused any receipt above the ordered quantity
+  with 400 OVER_RECEIPT before any write; no tolerance policy existed,
+  no reason or policy-version field on receipts, and the po_lines
+  check constraint (`qty_received + qty_cancelled <= qty_ordered`)
+  made an accepted over-receipt unrepresentable.
+- Action: GOAL-006 (brief-intervention-2.md, EXEC-6 Solo/WP-MAIN,
+  baseCommit c06e234, delivery 7687e33). Added a tenant-scoped
+  over-receipt tolerance policy (tolerancePercent + optional
+  maxOverQty cap; cumulative allowance per PO line =
+  min(floor(ordered × %/100), cap); version starts at 1 and
+  increments on every change; only company_admin + approver may
+  change it; another tenant's policy never applies). Over-receipt
+  inside the tolerance is accepted only with a non-blank reason
+  (missing reason → 400 OVER_RECEIPT_REASON_REQUIRED); beyond the
+  tolerance, or with no policy configured, the M3 refusal is
+  unchanged (400 OVER_RECEIPT, no receipt, no stock). The receipt
+  line records ordered qty, received qty, over-received qty, reason,
+  policy version and tolerance percent (nullable columns; normal and
+  pre-existing lines stay NULL); the full received quantity enters
+  QC-hold and follows the existing QC flow; box-of-10 lines convert
+  first and tolerance applies in base units. The decision is audited
+  (`purchasing.receipt.over_received`, same transaction) and
+  retrievable, as is every policy change. Migration 0003 dropped the
+  po_lines check constraint (the service enforces the cumulative cap);
+  the native proof caught that constraint blocking the qty_received
+  bump after QC-hold stock had committed, which would have orphaned
+  stock — fixed before the gate.
+- Expected verdict (§17-2): accepted only inside the tolerance, with
+  audit.
+- Actual verdict: ACHIEVED. Gate GREEN 7/7 on delivery 7687e33
+  (8m36s; CHK-2 tolerance acceptance, CHK-3 refusal, CHK-4 audit,
+  CHK-5 policy governance), post-merge gate green, GOAL-006 closed,
+  merge 8ccf69c, main b7f0b53, PR #6 merged. Unit 429/429, CI 7/7,
+  native live proof 26/26.
+- Environment note: the Docker-on-/tmp recipe from intervention 1 was
+  re-applied from scratch (bind mounts + /tmp default-ACL removal via
+  python3 os.removexattr, since setfacl is not installed; pnpm store
+  also moved onto /tmp), cache pre-warmed in 2m10s, gate green on the
+  first attempt. The codespace was stopped immediately after the
+  session to protect the remaining free core-hours.
