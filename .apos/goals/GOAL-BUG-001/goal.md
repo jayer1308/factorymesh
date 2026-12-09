@@ -1,6 +1,6 @@
 # GOAL-BUG-001 v1: Re-running the inventory migration chain on a lived-in database fails once a faulty_lot_quarantine stock movement exists
 
-Status: verified
+Status: closed
 
 ```json
 {
