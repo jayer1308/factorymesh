@@ -1400,3 +1400,416 @@ export async function dispositionQcInspection(
 export async function listQcAudit(baseUrl: string, tenantId: string): Promise<QcAuditEntry[]> {
   return requestJson<QcAuditEntry[]>(baseUrl, `/api/v1/tenants/${tenantId}/qc/audit`);
 }
+
+/* ------------------------------------------------------------------ */
+/* M4 manufacturing (GOAL-007)                                         */
+/*                                                                     */
+/* Shapes follow the M4 coordinator contract: machines, work orders    */
+/* (pinned BOM version + material snapshot + lot allocations),          */
+/* production planning from demand, serial genealogy, and stock lots   */
+/* (inventory). Routes are tenant-scoped under the BFF proxy:          */
+/*   /machines, /work-orders, /production, /serials, /lots             */
+/*     -> manufacturing :3003                                          */
+/*   /stock/lots -> inventory :3002 (via the /stock resource)          */
+/* Writes are role-gated server-side (production + company_admin).     */
+/* ------------------------------------------------------------------ */
+
+export type MachineStatus = "active" | "failed" | "maintenance";
+
+/** Machine, manufacturing service. At most one running job per machine. */
+export interface Machine {
+  id: string;
+  tenantId?: string;
+  code: string;
+  name: string;
+  status: MachineStatus;
+  currentWorkOrderId: string | null;
+}
+
+export interface MachineInput {
+  code: string;
+  name: string;
+}
+
+export type WorkOrderStatus =
+  "planned" | "scheduled" | "running" | "paused" | "completed" | "cancelled";
+
+/** One material line of the BOM snapshot pinned at work-order creation. */
+export interface WorkOrderMaterial {
+  componentItemId: string;
+  qtyPerUnit: number;
+  qtyRequired: number;
+  uom: string;
+}
+
+/** Lot allocation against one material of a work order. */
+export interface WorkOrderAllocation {
+  id: string;
+  itemId: string;
+  lotId: string;
+  lotCode: string;
+  qtyAllocated: number;
+  qtyConsumed: number;
+  qtyReturned: number;
+  qtyScrapped: number;
+}
+
+/** Work order, manufacturing service. */
+export interface WorkOrder {
+  id: string;
+  tenantId?: string;
+  code: string;
+  itemId: string;
+  warehouseId: string;
+  /** BOM version issued at creation; later BOM edits never change it. */
+  bomVersion: number;
+  qtyPlanned: number;
+  qtyProduced: number;
+  qtyCancelled: number;
+  status: WorkOrderStatus;
+  machineId: string | null;
+  scheduledStart: string | null;
+  scheduledEnd: string | null;
+  materials: WorkOrderMaterial[];
+  allocations: WorkOrderAllocation[];
+}
+
+export interface WorkOrderInput {
+  itemId: string;
+  warehouseId: string;
+  qtyPlanned: number;
+}
+
+export interface PlanProductionInput {
+  warehouseId: string;
+  maxWorkOrderQty?: number;
+}
+
+export interface ScheduleWorkOrderInput {
+  machineId: string;
+  scheduledStart: string;
+  scheduledEnd: string;
+}
+
+export type MaterialEventKind = "consume" | "return" | "scrap";
+
+export interface MaterialEventInput {
+  /** Work-order allocation id (not the inventory allocation id). */
+  allocationId: string;
+  kind: MaterialEventKind;
+  qty: number;
+  /** Required for scrap (recorded with the event). */
+  reason?: string;
+}
+
+export interface AllocateWorkOrderInput {
+  /** Generated when omitted; reuse the same key to retry safely. */
+  idempotencyKey?: string;
+  /** Omitted = allocate the remaining BOM need. */
+  lines?: { itemId: string; lotId?: string; qty: number }[];
+}
+
+/** POST /production/plans result: created work orders + skipped demand. */
+export interface ProductionPlanResult {
+  created: WorkOrder[];
+  skipped: {
+    orderId: string;
+    orderLineId: string;
+    itemId: string;
+    qty: number;
+    reason: string;
+  }[];
+}
+
+/** POST /work-orders/:id/produce result: updated WO + issued serials. */
+export interface ProduceResult {
+  workOrder: WorkOrder;
+  serials: SerialTrace[];
+}
+
+/** Serial genealogy: one produced unit and the lots consumed into it. */
+export interface SerialTrace {
+  serial: string;
+  workOrderCode: string;
+  itemId: string;
+  producedAt: string;
+  consumedLots: { itemId: string; lotId: string; lotCode: string; qty: number }[];
+}
+
+/** One stock lot, inventory service (QC-hold quantity is never allocated). */
+export interface StockLot {
+  id: string;
+  tenantId?: string;
+  itemId: string;
+  warehouseId: string;
+  lotCode: string;
+  qtyOnHand: number;
+  qtyAllocated: number;
+  qtyQcHold: number;
+  sourceType?: string;
+  sourceId?: string | null;
+}
+
+/* Machines ------------------------------------------------------------ */
+
+/** GET /api/v1/tenants/:tenantId/machines */
+export async function listMachines(baseUrl: string, tenantId: string): Promise<Machine[]> {
+  return requestJson<Machine[]>(baseUrl, `/api/v1/tenants/${tenantId}/machines`);
+}
+
+/** POST /api/v1/tenants/:tenantId/machines */
+export async function createMachine(
+  baseUrl: string,
+  tenantId: string,
+  input: MachineInput,
+  csrfToken: string,
+): Promise<Machine> {
+  return requestJson<Machine>(baseUrl, `/api/v1/tenants/${tenantId}/machines`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/**
+ * POST /api/v1/tenants/:tenantId/machines/:machineId/failure { reason }.
+ * Pauses the running job on the machine, preserving produced-so-far.
+ */
+export async function machineFailure(
+  baseUrl: string,
+  tenantId: string,
+  machineId: string,
+  input: { reason: string },
+  csrfToken: string,
+): Promise<Machine> {
+  return requestJson<Machine>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/machines/${machineId}/failure`,
+    { method: "POST", body: JSON.stringify(input), csrfToken },
+  );
+}
+
+/** POST /api/v1/tenants/:tenantId/machines/:machineId/repair */
+export async function machineRepair(
+  baseUrl: string,
+  tenantId: string,
+  machineId: string,
+  csrfToken: string,
+): Promise<Machine> {
+  return requestJson<Machine>(baseUrl, `/api/v1/tenants/${tenantId}/machines/${machineId}/repair`, {
+    method: "POST",
+    csrfToken,
+  });
+}
+
+/* Work orders --------------------------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/work-orders */
+export async function listWorkOrders(baseUrl: string, tenantId: string): Promise<WorkOrder[]> {
+  return requestJson<WorkOrder[]>(baseUrl, `/api/v1/tenants/${tenantId}/work-orders`);
+}
+
+/** GET /api/v1/tenants/:tenantId/work-orders/:workOrderId */
+export async function getWorkOrder(
+  baseUrl: string,
+  tenantId: string,
+  workOrderId: string,
+): Promise<WorkOrder> {
+  return requestJson<WorkOrder>(baseUrl, `/api/v1/tenants/${tenantId}/work-orders/${workOrderId}`);
+}
+
+/** POST /api/v1/tenants/:tenantId/work-orders (pins the current BOM version) */
+export async function createWorkOrder(
+  baseUrl: string,
+  tenantId: string,
+  input: WorkOrderInput,
+  csrfToken: string,
+): Promise<WorkOrder> {
+  return requestJson<WorkOrder>(baseUrl, `/api/v1/tenants/${tenantId}/work-orders`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/**
+ * POST /api/v1/tenants/:tenantId/production/plans.
+ * Plans confirmed-order demand (net of reserved finished stock) into
+ * work orders, optionally split at maxWorkOrderQty per work order.
+ */
+export async function planProduction(
+  baseUrl: string,
+  tenantId: string,
+  input: PlanProductionInput,
+  csrfToken: string,
+): Promise<ProductionPlanResult> {
+  return requestJson<ProductionPlanResult>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/production/plans`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+      csrfToken,
+    },
+  );
+}
+
+async function workOrderAction<T = WorkOrder>(
+  baseUrl: string,
+  tenantId: string,
+  workOrderId: string,
+  action: string,
+  input: unknown,
+  csrfToken: string,
+): Promise<T> {
+  return requestJson<T>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/work-orders/${workOrderId}/${action}`,
+    {
+      method: "POST",
+      ...(input !== undefined ? { body: JSON.stringify(input) } : {}),
+      csrfToken,
+    },
+  );
+}
+
+/**
+ * POST .../work-orders/:id/schedule { machineId, scheduledStart, scheduledEnd }.
+ * An overlapping window on the same machine is flagged/refused upstream.
+ */
+export async function scheduleWorkOrder(
+  baseUrl: string,
+  tenantId: string,
+  workOrderId: string,
+  input: ScheduleWorkOrderInput,
+  csrfToken: string,
+): Promise<WorkOrder> {
+  return workOrderAction(baseUrl, tenantId, workOrderId, "schedule", input, csrfToken);
+}
+
+/** POST .../work-orders/:id/start (refused when the machine already runs a job) */
+export async function startWorkOrder(
+  baseUrl: string,
+  tenantId: string,
+  workOrderId: string,
+  csrfToken: string,
+): Promise<WorkOrder> {
+  return workOrderAction(baseUrl, tenantId, workOrderId, "start", undefined, csrfToken);
+}
+
+/** POST .../work-orders/:id/allocate — allocate material lots (never QC-hold). */
+export async function allocateWorkOrder(
+  baseUrl: string,
+  tenantId: string,
+  workOrderId: string,
+  csrfToken: string,
+  input: AllocateWorkOrderInput = {},
+): Promise<WorkOrder> {
+  return workOrderAction(
+    baseUrl,
+    tenantId,
+    workOrderId,
+    "allocate",
+    {
+      idempotencyKey: input.idempotencyKey ?? newClientMutationId(),
+      ...(input.lines ? { lines: input.lines } : {}),
+    },
+    csrfToken,
+  );
+}
+
+/**
+ * POST .../work-orders/:id/material-events { idempotencyKey, lines }.
+ * Actual consumption / returns / scrap (with reason) per allocation.
+ */
+export async function materialEvents(
+  baseUrl: string,
+  tenantId: string,
+  workOrderId: string,
+  input: { lines: MaterialEventInput[]; idempotencyKey?: string },
+  csrfToken: string,
+): Promise<WorkOrder> {
+  return workOrderAction(
+    baseUrl,
+    tenantId,
+    workOrderId,
+    "material-events",
+    { idempotencyKey: input.idempotencyKey ?? newClientMutationId(), lines: input.lines },
+    csrfToken,
+  );
+}
+
+/** POST .../work-orders/:id/produce { qty, idempotencyKey } — units + serials. */
+export async function produceWorkOrder(
+  baseUrl: string,
+  tenantId: string,
+  workOrderId: string,
+  input: { qty: number; idempotencyKey?: string },
+  csrfToken: string,
+): Promise<ProduceResult> {
+  return workOrderAction(
+    baseUrl,
+    tenantId,
+    workOrderId,
+    "produce",
+    { qty: input.qty, idempotencyKey: input.idempotencyKey ?? newClientMutationId() },
+    csrfToken,
+  );
+}
+
+/**
+ * POST .../work-orders/:id/complete.
+ * Refused unless allocated = consumed + returned + scrap per material.
+ */
+export async function completeWorkOrder(
+  baseUrl: string,
+  tenantId: string,
+  workOrderId: string,
+  csrfToken: string,
+): Promise<WorkOrder> {
+  return workOrderAction(baseUrl, tenantId, workOrderId, "complete", undefined, csrfToken);
+}
+
+/** POST .../work-orders/:id/move { machineId } — explicit, audited move. */
+export async function moveWorkOrder(
+  baseUrl: string,
+  tenantId: string,
+  workOrderId: string,
+  input: { machineId: string },
+  csrfToken: string,
+): Promise<WorkOrder> {
+  return workOrderAction(baseUrl, tenantId, workOrderId, "move", input, csrfToken);
+}
+
+/**
+ * POST .../work-orders/:id/cancel { reason }.
+ * Cancels only the unproduced remainder; produced history stays intact.
+ */
+export async function cancelWorkOrder(
+  baseUrl: string,
+  tenantId: string,
+  workOrderId: string,
+  input: { reason: string },
+  csrfToken: string,
+): Promise<WorkOrder> {
+  return workOrderAction(baseUrl, tenantId, workOrderId, "cancel", input, csrfToken);
+}
+
+/* Serials + stock lots ------------------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/serials/:serial — serial -> WO + consumed lots. */
+export async function getSerial(
+  baseUrl: string,
+  tenantId: string,
+  serial: string,
+): Promise<SerialTrace> {
+  return requestJson<SerialTrace>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/serials/${encodeURIComponent(serial)}`,
+  );
+}
+
+/** GET /api/v1/tenants/:tenantId/stock/lots (inventory) */
+export async function listStockLots(baseUrl: string, tenantId: string): Promise<StockLot[]> {
+  return requestJson<StockLot[]>(baseUrl, `/api/v1/tenants/${tenantId}/stock/lots`);
+}

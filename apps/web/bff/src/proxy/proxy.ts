@@ -13,6 +13,9 @@ import type { BffSession } from "../auth/session.js";
  *
  * M3 adds: /prs, /pos, /receipts -> purchasing :3009;
  * /qc/* (inspections, audit) -> manufacturing :3003.
+ * M4 (GOAL-007) adds: /machines, /work-orders, /production, /serials,
+ * /lots -> manufacturing :3003. (GET /stock/lots stays inventory via
+ * the /stock resource above.)
  * Intervention 2 (GOAL-006) adds /over-receipt-policy -> purchasing,
  * plus the session-tenant alias GET/PUT /api/purchasing/over-receipt-policy,
  * rewritten to /api/v1/tenants/<selectedTenantId>/over-receipt-policy.
@@ -83,7 +86,15 @@ export function resolveProxyTarget(pathname: string): ProxyServiceName | null {
   ) {
     return "inventory";
   }
-  if (resource === "boms" || resource === "qc") {
+  if (
+    resource === "boms" ||
+    resource === "qc" ||
+    resource === "machines" ||
+    resource === "work-orders" ||
+    resource === "production" ||
+    resource === "serials" ||
+    resource === "lots"
+  ) {
     return "manufacturing";
   }
   if (resource === "payments") {

@@ -1,12 +1,16 @@
 #!/usr/bin/env node
-// FactoryMesh M1+M2+M3 — deterministic demo seed.
+// FactoryMesh M1+M2+M3+M4 — deterministic demo seed.
 //
 // Seeds the org/catalog slice of the assignment §10 demo profile (M1:
 // 3 tenants, org tree, memberships, partners, items incl. FM-01 and the
 // FM-01 BOM v1) plus the M2 sales slice (quotes, orders in varied states,
 // FM-01 stock 120 on hand in KHO-01, a live reservation, a contention
 // fixture of 10 FM-02 units) plus the M3 purchasing slice (PRs, POs and
-// receipts for FM-01). Plain node + `pg`, no other dependencies.
+// receipts for FM-01) plus the M4 manufacturing slice (GOAL-007:
+// machines MAY-01/MAY-02, FM-03 stock 100 + seed lots for FM-01/02/03
+// in KHO-01, and planned work order WO-000001 for 5x FM-01 pinned to
+// BOM v1 with its material snapshot, no allocation). Plain node +
+// `pg`, no other dependencies.
 // Deterministic + idempotent: every row is looked up by its unique key
 // first and only inserted when missing (or updated in place without
 // touching its id), so the script is safe to run multiple times AND safe
@@ -195,7 +199,8 @@ function usage() {
       "Seeds the deterministic M1 demo data (3 tenants, org tree, memberships,\n" +
       "partners, items incl. FM-01, FM-01 BOM v1) plus the M2 sales slice\n" +
       "(quotes, orders, FM-01 stock 120 on hand in KHO-01) plus the M3\n" +
-      "purchasing slice (PRs, POs and receipts for FM-01). Idempotent:\n" +
+      "purchasing slice (PRs, POs and receipts for FM-01) plus the M4\n" +
+      "manufacturing slice (machines, seed lots, WO-000001). Idempotent:\n" +
       "safe to re-run.\n" +
       "\n" +
       "  --dry-run   Validate arguments/env and print what would be seeded,\n" +
@@ -414,6 +419,85 @@ function purchasingPlan() {
   return { prs, pos, receipts };
 }
 
+// ---------------------------------------------------------------------------
+// M4 manufacturing slice (GOAL-007).
+//
+// Machines: [tenantId, code, name] (status active, no current job).
+// Stock lots: [tenantId, itemCode, warehouseCode, lotCode, qtyOnHand]
+// in the INVENTORY database; allocated and QC-hold reset to 0 on
+// reseed. The lot quantities mirror the aggregate stock fixture
+// (FM-01 120, FM-02 10 — the contention fixture, unchanged) plus
+// FM-03 100, whose aggregate stock row this slice also seeds.
+// Work order: WO-000001 planned, 5x FM-01 in KHO-01, pinned to the
+// seeded BOM v1 with material snapshot rows (FM-02 x5, FM-03 x5) and
+// NO allocation, so seeding never disturbs the stock fixtures.
+// The machines / work_orders / stock_lots tables land with the M4
+// migrations (W1): each part is seeded only when its table exists and
+// skipped with a log line on a pre-M4 database, like the M2/M3 slices.
+// Column names follow the M4 API shapes in snake_case; the seeders
+// introspect information_schema and only write columns that exist, so
+// a naming variant in the migration does not break the seed.
+// ---------------------------------------------------------------------------
+const MACHINES = [
+  [T1, "MAY-01", "May lap rap 01"],
+  [T1, "MAY-02", "May lap rap 02"],
+];
+const STOCK_LOTS = [
+  [T1, "FM-01", "KHO-01", "LOT-FM01-SEED", 120],
+  [T1, "FM-02", "KHO-01", "LOT-FM02-SEED", 10],
+  [T1, "FM-03", "KHO-01", "LOT-FM03-SEED", 100],
+];
+// Aggregate FM-03 stock seeded by the M4 slice (FM-01/FM-02 aggregate
+// rows stay owned by the M2 sales slice above).
+const FM03_STOCK = {
+  tenantId: T1,
+  itemCode: "FM-03",
+  warehouseCode: "KHO-01",
+  onHand: 100,
+  reserved: 0,
+};
+const WORK_ORDER = {
+  tenantId: T1,
+  code: "WO-000001",
+  itemCode: "FM-01",
+  warehouseCode: "KHO-01",
+  bomVersion: 1,
+  qtyPlanned: 5,
+  status: "planned",
+  materials: [
+    { componentItemCode: "FM-02", qtyPerUnit: 1, qtyRequired: 5, uom: "cai" },
+    { componentItemCode: "FM-03", qtyPerUnit: 1, qtyRequired: 5, uom: "cai" },
+  ],
+};
+
+/** Structured manufacturing plan (pure: shared by dry-run, seeders, tests). */
+function manufacturingPlan() {
+  return {
+    machines: MACHINES.map(([tenantId, code, name]) => ({
+      tenantId,
+      code,
+      name,
+      status: "active",
+    })),
+    stockLots: STOCK_LOTS.map(([tenantId, itemCode, warehouseCode, lotCode, qtyOnHand]) => ({
+      tenantId,
+      itemCode,
+      warehouseCode,
+      lotCode,
+      qtyOnHand,
+      qtyAllocated: 0,
+      qtyQcHold: 0,
+    })),
+    fm03Stock: { ...FM03_STOCK },
+    workOrder: {
+      ...WORK_ORDER,
+      qtyProduced: 0,
+      qtyCancelled: 0,
+      materials: WORK_ORDER.materials.map((m) => ({ ...m })),
+    },
+  };
+}
+
 // Planned rows (shared by dry-run output and the real seed).
 function plan() {
   const items = [];
@@ -443,6 +527,57 @@ async function upsertRow(
   }
   await client.query(insertSql, insertParams);
   const again = await client.query(keySql, keyParams);
+  return again.rows[0].id;
+}
+
+/** Column names of a public table, or null when the table is absent. */
+async function tableColumns(client, table) {
+  const res = await client.query(
+    "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1",
+    [table],
+  );
+  if (res.rows.length === 0) return null;
+  return new Set(res.rows.map((r) => r.column_name));
+}
+
+/**
+ * Lookup-first upsert for the M4 tables, whose exact column set is
+ * owned by the W1 migrations: `values` maps candidate column names to
+ * values and only columns that actually exist are written (aliases
+ * such as lot_code/code or qty_allocated/allocated can both be
+ * offered). `keyColumns` must all exist and be present in `values`;
+ * the caller checks that and skips gracefully otherwise. Identifiers
+ * come only from our own literals intersected with information_schema.
+ */
+async function upsertAdaptive(client, table, columns, keyColumns, values) {
+  const entries = Object.entries(values).filter(([col]) => columns.has(col));
+  const keyEntries = keyColumns.map((col) => [col, values[col]]);
+  const where = keyEntries.map(([col], i) => `${col} = $${i + 1}`).join(" AND ");
+  const found = await client.query(
+    `SELECT id FROM ${table} WHERE ${where}`,
+    keyEntries.map(([, v]) => v),
+  );
+  if (found.rows.length > 0) {
+    const updates = entries.filter(([col]) => col !== "id" && !keyColumns.includes(col));
+    if (updates.length > 0) {
+      const set = updates.map(([col], i) => `${col} = $${i + 1}`).join(", ");
+      await client.query(`UPDATE ${table} SET ${set} WHERE id = $${updates.length + 1}`, [
+        ...updates.map(([, v]) => v),
+        found.rows[0].id,
+      ]);
+    }
+    return found.rows[0].id;
+  }
+  const cols = entries.map(([col]) => col);
+  const placeholders = entries.map((_, i) => `$${i + 1}`).join(", ");
+  await client.query(
+    `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${placeholders})`,
+    entries.map(([, v]) => v),
+  );
+  const again = await client.query(
+    `SELECT id FROM ${table} WHERE ${where}`,
+    keyEntries.map(([, v]) => v),
+  );
   return again.rows[0].id;
 }
 
@@ -603,6 +738,15 @@ async function seedManufacturing(client, Client) {
       updateParams: [qty],
     });
   }
+  await seedProductionManufacturing(client, Client, {
+    itemIds: new Map([
+      ["FM-01", fm01Id],
+      ["FM-02", fm02Id],
+      ["FM-03", fm03Id],
+    ]),
+    bomId,
+    bomVersionId: versionId,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -967,6 +1111,7 @@ async function seedSalesInventory(client, Client) {
       updateParams: [],
     });
   }
+  await seedProductionInventory(client, kho01Id);
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,6 +1398,212 @@ async function seedPurchasing(client, Client) {
   return "seeded";
 }
 
+// ---------------------------------------------------------------------------
+// M4 manufacturing seeders (GOAL-007). Each table is seeded only when it
+// exists; a pre-M4 database logs a skip and keeps the earlier slices.
+// ---------------------------------------------------------------------------
+
+/**
+ * Inventory half: FM-03 aggregate stock (100 in KHO-01) plus the seed
+ * lots. Runs inside seedSalesInventory, so the stock table is known
+ * present; stock_lots is guarded separately. Lot quantities reset to
+ * the baseline (allocated / QC-hold 0) on reseed, like the M2 stock
+ * fixture. FM-02's aggregate 10 fixture is never touched here.
+ */
+async function seedProductionInventory(client, kho01Id) {
+  const planned = manufacturingPlan();
+  const fm03Id = await itemId(client, T1, "FM-03");
+  await upsertRow(client, {
+    keySql: "SELECT id FROM stock WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3",
+    keyParams: [planned.fm03Stock.tenantId, fm03Id, kho01Id],
+    insertSql:
+      "INSERT INTO stock (id, tenant_id, item_id, warehouse_id, on_hand, reserved) VALUES ($1, $2, $3, $4, $5, $6)",
+    insertParams: [
+      deterministicUuid(`stock:${T1}:FM-03:KHO-01`),
+      planned.fm03Stock.tenantId,
+      fm03Id,
+      kho01Id,
+      planned.fm03Stock.onHand,
+      planned.fm03Stock.reserved,
+    ],
+    updateSql: "UPDATE stock SET on_hand = $1, reserved = $2 WHERE id = $3",
+    updateParams: [planned.fm03Stock.onHand, planned.fm03Stock.reserved],
+  });
+
+  const columns = await tableColumns(client, "stock_lots");
+  if (!columns) {
+    console.log("  inventory: stock_lots not present (pre-M4 DB) — skipping seed lots");
+    return;
+  }
+  const lotCodeColumn = columns.has("lot_code") ? "lot_code" : columns.has("code") ? "code" : null;
+  if (!columns.has("tenant_id") || !lotCodeColumn) {
+    console.log("  inventory: stock_lots lacks tenant_id/lot_code — skipping seed lots");
+    return;
+  }
+  for (const lot of planned.stockLots) {
+    const item = await itemId(client, lot.tenantId, lot.itemCode);
+    await upsertAdaptive(client, "stock_lots", columns, ["tenant_id", lotCodeColumn], {
+      id: deterministicUuid(`stock-lot:${lot.tenantId}:${lot.lotCode}`),
+      tenant_id: lot.tenantId,
+      item_id: item,
+      warehouse_id: kho01Id,
+      lot_code: lot.lotCode,
+      code: lot.lotCode,
+      // stock_lots.source_type is NOT NULL CHECK (receipt|work_order).
+      source_type: "receipt",
+      source_id: null,
+      qty_on_hand: lot.qtyOnHand,
+      on_hand: lot.qtyOnHand,
+      qty_allocated: 0,
+      allocated_qty: 0,
+      allocated: 0,
+      qty_qc_hold: 0,
+      qc_hold_qty: 0,
+      qc_hold: 0,
+    });
+  }
+}
+
+/**
+ * Manufacturing half: machines MAY-01/MAY-02 and planned work order
+ * WO-000001 (5x FM-01, KHO-01, pinned to seeded BOM v1) with its
+ * material snapshot and no allocation. Warehouse id resolves from the
+ * platform DB, item ids were resolved by seedManufacturing.
+ */
+async function seedProductionManufacturing(client, Client, { itemIds, bomId, bomVersionId }) {
+  const planned = manufacturingPlan();
+
+  const machineColumns = await tableColumns(client, "machines");
+  if (!machineColumns) {
+    console.log("  manufacturing: machines not present (pre-M4 DB) — skipping machines");
+  } else if (!machineColumns.has("tenant_id") || !machineColumns.has("code")) {
+    console.log("  manufacturing: machines lacks tenant_id/code — skipping machines");
+  } else {
+    for (const machine of planned.machines) {
+      await upsertAdaptive(client, "machines", machineColumns, ["tenant_id", "code"], {
+        id: deterministicUuid(`machine:${machine.tenantId}:${machine.code}`),
+        tenant_id: machine.tenantId,
+        code: machine.code,
+        name: machine.name,
+        status: machine.status,
+        current_work_order_id: null,
+      });
+    }
+  }
+
+  const woColumns = await tableColumns(client, "work_orders");
+  if (!woColumns) {
+    console.log("  manufacturing: work_orders not present (pre-M4 DB) — skipping WO-000001");
+    return;
+  }
+  if (!woColumns.has("tenant_id") || !woColumns.has("code")) {
+    console.log("  manufacturing: work_orders lacks tenant_id/code — skipping WO-000001");
+    return;
+  }
+  const platformUrl = DATABASES.find((d) => d.key === "platform")?.url;
+  if (!platformUrl) throw new Error("seed platform database URL missing");
+  const plat = new Client({ connectionString: platformUrl });
+  await plat.connect();
+  let kho01Id;
+  try {
+    kho01Id = await warehouseId(plat, T1, planned.workOrder.warehouseCode);
+  } finally {
+    await plat.end();
+  }
+  const wo = planned.workOrder;
+  const workOrderId = await upsertAdaptive(
+    client,
+    "work_orders",
+    woColumns,
+    ["tenant_id", "code"],
+    {
+      id: deterministicUuid(`work-order:${wo.tenantId}:${wo.code}`),
+      tenant_id: wo.tenantId,
+      code: wo.code,
+      item_id: itemIds.get(wo.itemCode),
+      warehouse_id: kho01Id,
+      bom_id: bomId,
+      bom_version_id: bomVersionId,
+      bom_version: wo.bomVersion,
+      qty_planned: wo.qtyPlanned,
+      qty_produced: wo.qtyProduced,
+      qty_cancelled: wo.qtyCancelled,
+      status: wo.status,
+      machine_id: null,
+      scheduled_start: null,
+      scheduled_end: null,
+    },
+  );
+
+  // Keep the service's code counter in step with the seeded
+  // WO-000001, so the first service-allocated work order code does
+  // not collide with it on UNIQUE (tenant_id, code). GREATEST keeps
+  // re-seeding a live DB from rewinding the counter.
+  const counterColumns = await tableColumns(client, "counters");
+  if (
+    counterColumns?.has("tenant_id") &&
+    counterColumns.has("name") &&
+    counterColumns.has("value")
+  ) {
+    await client.query(
+      `INSERT INTO counters (tenant_id, name, value) VALUES ($1, 'work_order', 1)
+       ON CONFLICT (tenant_id, name) DO UPDATE SET value = GREATEST(counters.value, 1)`,
+      [wo.tenantId],
+    );
+  }
+
+  // Material snapshot rows (table name per the M4 migration; first
+  // existing candidate wins, absent table = skip with a log line).
+  let materialTable = null;
+  let materialColumns = null;
+  for (const candidate of [
+    "work_order_materials",
+    "work_order_material",
+    "wo_materials",
+    "work_order_lines",
+  ]) {
+    materialColumns = await tableColumns(client, candidate);
+    if (materialColumns) {
+      materialTable = candidate;
+      break;
+    }
+  }
+  if (!materialTable) {
+    console.log("  manufacturing: no work-order materials table (pre-M4 DB) — skipping snapshot");
+    return;
+  }
+  const componentColumn = materialColumns.has("component_item_id")
+    ? "component_item_id"
+    : materialColumns.has("item_id")
+      ? "item_id"
+      : null;
+  if (!materialColumns.has("work_order_id") || !componentColumn) {
+    console.log(
+      `  manufacturing: ${materialTable} lacks work_order_id/component — skipping snapshot`,
+    );
+    return;
+  }
+  for (const material of wo.materials) {
+    const componentId = itemIds.get(material.componentItemCode);
+    await upsertAdaptive(
+      client,
+      materialTable,
+      materialColumns,
+      ["work_order_id", componentColumn],
+      {
+        id: deterministicUuid(`work-order-material:${workOrderId}:${material.componentItemCode}`),
+        tenant_id: wo.tenantId,
+        work_order_id: workOrderId,
+        component_item_id: componentId,
+        item_id: componentId,
+        qty_per_unit: material.qtyPerUnit,
+        qty_required: material.qtyRequired,
+        uom: material.uom,
+      },
+    );
+  }
+}
+
 // Presence-based verification for the seeded purchasing slice (same
 // rule as verifySalesCounts: assert the SEEDED rows exist, never exact
 // table totals).
@@ -1359,6 +1710,23 @@ async function verifySalesCounts(client, key) {
     );
     console.log(`  inventory: active reservations=${reservations}`);
     mustBe(reservations, 2, "seeded active reservations");
+    // M4 slice: FM-03 aggregate 100 (seeded unconditionally with the
+    // stock table) and, when stock_lots exists, the three seed lots.
+    const fm03 = await count(
+      "SELECT COUNT(*) AS count FROM stock s JOIN items i ON i.id = s.item_id WHERE s.tenant_id = $1 AND i.code = 'FM-03' AND s.on_hand = 100",
+      [T1],
+    );
+    mustBe(fm03, 1, "FM-03 stock row (100 on hand)");
+    const lotColumns = await tableColumns(client, "stock_lots");
+    if (lotColumns) {
+      const lotCodeColumn = lotColumns.has("lot_code") ? "lot_code" : "code";
+      const lots = await count(
+        `SELECT COUNT(*) AS count FROM stock_lots WHERE tenant_id = $1 AND ${lotCodeColumn} IN ('LOT-FM01-SEED','LOT-FM02-SEED','LOT-FM03-SEED')`,
+        [T1],
+      );
+      console.log(`  inventory: seed lots=${lots}`);
+      mustBe(lots, 3, "seeded stock lots");
+    }
   }
 }
 
@@ -1417,6 +1785,39 @@ async function verifyCounts(client, key) {
     console.log(`  manufacturing: bom_versions=${versions} bom_lines=${lines}`);
     mustBe(versions, 1, "seeded FM-01 BOM v1");
     mustBe(lines, 2, "seeded FM-01 BOM lines");
+    // M4 slice, only when the M4 tables exist (pre-M4 DB skips).
+    if (await tableColumns(client, "machines")) {
+      const machines = await count(
+        "SELECT COUNT(*) AS count FROM machines WHERE tenant_id = $1 AND code IN ('MAY-01','MAY-02')",
+        [T1],
+      );
+      console.log(`  manufacturing: machines=${machines}`);
+      mustBe(machines, 2, "seeded machines MAY-01/MAY-02");
+    }
+    if (await tableColumns(client, "work_orders")) {
+      const workOrders = await count(
+        "SELECT COUNT(*) AS count FROM work_orders WHERE tenant_id = $1 AND code = 'WO-000001'",
+        [T1],
+      );
+      console.log(`  manufacturing: work_orders=${workOrders}`);
+      mustBe(workOrders, 1, "seeded work order WO-000001");
+      for (const candidate of [
+        "work_order_materials",
+        "work_order_material",
+        "wo_materials",
+        "work_order_lines",
+      ]) {
+        if (await tableColumns(client, candidate)) {
+          const materials = await count(
+            `SELECT COUNT(*) AS count FROM ${candidate} m JOIN work_orders w ON w.id = m.work_order_id WHERE w.tenant_id = $1 AND w.code = 'WO-000001'`,
+            [T1],
+          );
+          console.log(`  manufacturing: work_order_materials=${materials}`);
+          mustBe(materials, 2, "seeded WO-000001 material snapshot rows");
+          break;
+        }
+      }
+    }
   }
 }
 
@@ -1473,6 +1874,16 @@ async function main() {
     );
     console.log(
       `  purchasing receipts: ${purchasing.receipts.length} (T1 RC-001 inspected, FM-01 x20 into KHO-01)`,
+    );
+    const manufacturing = manufacturingPlan();
+    console.log(
+      `  manufacturing machines: ${manufacturing.machines.length} (T1 MAY-01, MAY-02 active)`,
+    );
+    console.log(
+      "  manufacturing stock: FM-03/KHO-01 on_hand=100; seed lots LOT-FM01-SEED x120, LOT-FM02-SEED x10, LOT-FM03-SEED x100 (allocated/QC-hold 0)",
+    );
+    console.log(
+      "  manufacturing work order: WO-000001 planned, 5x FM-01 in KHO-01, BOM v1, materials FM-02 x5 + FM-03 x5, no allocation",
     );
     for (const db of DATABASES) {
       const masked = db.url.replace(/:\/\/[^@]+@/, "://***@");
@@ -1545,13 +1956,13 @@ async function main() {
     }
   }
   console.log(
-    `PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present, sales slice seeded, purchasing slice ${purchasingSlice})`,
+    `PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present, sales slice seeded, purchasing slice ${purchasingSlice}, manufacturing slice seeded where M4 tables exist)`,
   );
 }
 
 // Exported for unit tests (scripts/seed-demo.test.mjs). Importing this
 // module must NOT run the seed — main() only runs when invoked directly.
-export { deterministicUuid, plan, purchasingPlan, salesPlan };
+export { deterministicUuid, manufacturingPlan, plan, purchasingPlan, salesPlan };
 
 const invokedAsMain =
   process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);

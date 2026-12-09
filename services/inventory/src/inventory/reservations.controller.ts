@@ -137,6 +137,54 @@ export class ReservationsController {
     return this.inventory.listQcHolds(tenantId, { receiptLineId, itemId, warehouseId, status });
   }
 
+  /**
+   * Stock lots (M4): lot allocation / settlement / production output
+   * for work orders. Writes require company_admin, production or
+   * warehouse; lot reads require any member. Allocation draws only on
+   * usable unallocated stock and lot qty_on_hand (QC-hold never
+   * counts); allocate/settle/output are idempotent on their
+   * idempotencyKey.
+   */
+  @Get("stock/lots")
+  @ApiOperation({ summary: "List stock lots, oldest first" })
+  @ApiResponse({ status: 200, description: "Stock lots." })
+  listStockLots(
+    @Param("tenantId") tenantId: string,
+    @Query("itemId") itemId?: string,
+    @Query("warehouseId") warehouseId?: string,
+  ) {
+    return this.inventory.listStockLots(tenantId, { itemId, warehouseId });
+  }
+
+  @Post("stock/lots/allocate")
+  @RequireRoles("company_admin", "production", "warehouse")
+  @HttpCode(201)
+  @ApiOperation({ summary: "Allocate lot quantities to a work order (idempotent)" })
+  @ApiResponse({ status: 201, description: "The lot allocations." })
+  @ApiResponse({ status: 409, description: "Insufficient available or lot stock." })
+  allocateLots(@Param("tenantId") tenantId: string, @Body() body: unknown) {
+    return this.inventory.allocateLots(tenantId, body);
+  }
+
+  @Post("stock/lots/settle")
+  @RequireRoles("company_admin", "production", "warehouse")
+  @HttpCode(200)
+  @ApiOperation({ summary: "Settle allocations: consume, scrap or return (idempotent)" })
+  @ApiResponse({ status: 200, description: "The updated lot allocations." })
+  @ApiResponse({ status: 409, description: "Settlement exceeds the allocated quantity." })
+  settleLots(@Param("tenantId") tenantId: string, @Body() body: unknown) {
+    return this.inventory.settleLots(tenantId, body);
+  }
+
+  @Post("stock/production-output")
+  @RequireRoles("company_admin", "production", "warehouse")
+  @HttpCode(201)
+  @ApiOperation({ summary: "Record finished-goods output into stock + FG lot (idempotent)" })
+  @ApiResponse({ status: 201, description: "The finished-goods lot and stock level." })
+  productionOutput(@Param("tenantId") tenantId: string, @Body() body: unknown) {
+    return this.inventory.productionOutput(tenantId, body);
+  }
+
   @Get("stock-movements")
   @ApiOperation({ summary: "List stock movements, newest first" })
   @ApiResponse({ status: 200, description: "Stock movements." })

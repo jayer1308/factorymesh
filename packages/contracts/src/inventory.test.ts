@@ -13,6 +13,13 @@ import {
   ReservationSchema,
   StockLevelSchema,
   StockMovementSchema,
+  AllocateStockLotsResultSchema,
+  AllocateStockLotsSchema,
+  ProductionOutputResultSchema,
+  ProductionOutputSchema,
+  SettleStockLotsSchema,
+  StockLotSchema,
+  StockMovementKindSchema,
 } from "./inventory.js";
 
 const T1 = "10000000-0000-4000-8000-000000000001";
@@ -214,5 +221,115 @@ describe("inventory contracts", () => {
     expect(QcHoldReceiptSchema.safeParse({ ...base, qtyReleased: 6, qtyScrapped: 5 }).success).toBe(
       false,
     );
+  });
+});
+
+const NOW = "2026-12-07T06:00:00.000Z";
+const LOT = "00000000-0000-4000-8000-000000000601";
+const WO = "00000000-0000-4000-8000-000000000602";
+const ALLOC = "00000000-0000-4000-8000-000000000603";
+
+describe("inventory production lot contracts (M4)", () => {
+  it("accepts a stock lot and the production movement kinds", () => {
+    const lot = StockLotSchema.parse({
+      id: LOT,
+      tenantId: T1,
+      itemId: ITEM,
+      warehouseId: WH,
+      lotCode: "LOT-1",
+      sourceType: "receipt",
+      sourceId: null,
+      qtyOnHand: 90,
+      qtyAllocated: 10,
+      qtyQcHold: 0,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    expect(lot.lotCode).toBe("LOT-1");
+    for (const kind of [
+      "production_allocate",
+      "production_consume",
+      "production_return",
+      "production_scrap",
+      "production_output",
+    ]) {
+      expect(StockMovementKindSchema.parse(kind)).toBe(kind);
+    }
+  });
+
+  it("validates allocate/settle/output requests and results", () => {
+    expect(
+      AllocateStockLotsSchema.parse({
+        workOrderId: WO,
+        idempotencyKey: "k1",
+        lines: [{ itemId: ITEM, warehouseId: WH, qty: 10 }],
+      }).lines,
+    ).toHaveLength(1);
+    expect(
+      AllocateStockLotsResultSchema.parse({
+        allocations: [
+          {
+            id: ALLOC,
+            lotId: LOT,
+            lotCode: "LOT-1",
+            itemId: ITEM,
+            warehouseId: WH,
+            qtyAllocated: 10,
+            qtyConsumed: 0,
+            qtyReturned: 0,
+            qtyScrapped: 0,
+          },
+        ],
+      }).allocations[0]?.qtyAllocated,
+    ).toBe(10);
+    expect(
+      SettleStockLotsSchema.parse({
+        workOrderId: WO,
+        idempotencyKey: "k2",
+        lines: [{ allocationId: ALLOC, kind: "consume", qty: 4 }],
+      }).lines,
+    ).toHaveLength(1);
+    expect(() =>
+      SettleStockLotsSchema.parse({
+        workOrderId: WO,
+        idempotencyKey: "k2",
+        lines: [{ allocationId: ALLOC, kind: "scrap", qty: 1 }],
+      }),
+    ).toThrow();
+    expect(
+      ProductionOutputSchema.parse({
+        workOrderId: WO,
+        itemId: ITEM,
+        warehouseId: WH,
+        qty: 5,
+        idempotencyKey: "k3",
+      }).qty,
+    ).toBe(5);
+    const result = ProductionOutputResultSchema.parse({
+      lot: {
+        id: LOT,
+        tenantId: T1,
+        itemId: ITEM,
+        warehouseId: WH,
+        lotCode: "WO-000001",
+        sourceType: "production",
+        sourceId: WO,
+        qtyOnHand: 5,
+        qtyAllocated: 0,
+        qtyQcHold: 0,
+        createdAt: NOW,
+        updatedAt: NOW,
+      },
+      stock: {
+        tenantId: T1,
+        itemId: ITEM,
+        warehouseId: WH,
+        onHand: 5,
+        reserved: 0,
+        qcHold: 0,
+        available: 5,
+      },
+    });
+    expect(result.stock.onHand).toBe(5);
   });
 });
