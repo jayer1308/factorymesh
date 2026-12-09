@@ -64,9 +64,14 @@ export const collectionKindLabel: Record<CollectionKind, string> = {
   collection: "Thu tiền",
 };
 
-/** VND whole dong, vi-VN grouping (e.g. 4.500.000 đ). */
-export function formatVnd(amount: number): string {
-  return `${amount.toLocaleString("vi-VN")} đ`;
+/**
+ * Whole-dong amount with the explicit contract currency
+ * (intervention 4), vi-VN grouping (e.g. 4.500.000 đ). Responses
+ * always carry currency "VND"; the default keeps old-shape data
+ * rendering identically.
+ */
+export function formatVnd(amount: number, currency: "VND" = "VND"): string {
+  return `${amount.toLocaleString("vi-VN")} ${currency === "VND" ? "đ" : currency}`;
 }
 
 const inputClass = "mt-1 rounded-md border border-slate-300 px-2 py-1";
@@ -270,7 +275,7 @@ function DeliverySection({ tenantId, canShip, canQc, canFinance }: DeliverySecti
       createRefund(
         "",
         tenantId,
-        { orderId: selectedOrderId, amount: input.amount, reason: input.reason },
+        { orderId: selectedOrderId, amount: input.amount, currency: "VND", reason: input.reason },
         csrf!,
       ),
     ),
@@ -466,7 +471,7 @@ function DeliverySection({ tenantId, canShip, canQc, canFinance }: DeliverySecti
                 >
                   <td className={tdClass}>{orderLabel(collection.orderId)}</td>
                   <td className={tdClass}>{collectionKindLabel[collection.kind]}</td>
-                  <td className={tdClass}>{formatVnd(collection.amount)}</td>
+                  <td className={tdClass}>{formatVnd(collection.amount, collection.currency)}</td>
                   <td className={tdClass}>
                     {statusLabel(collectionStatusLabel, collection.status)}
                   </td>
@@ -511,7 +516,7 @@ function DeliverySection({ tenantId, canShip, canQc, canFinance }: DeliverySecti
                   data-testid={`refund-row-${refund.id}`}
                 >
                   <td className={tdClass}>{orderLabel(refund.orderId)}</td>
-                  <td className={tdClass}>{formatVnd(refund.amount)}</td>
+                  <td className={tdClass}>{formatVnd(refund.amount, refund.currency)}</td>
                   <td className={tdClass}>{refund.reason}</td>
                   <td className={tdClass}>{statusLabel(refundStatusLabel, refund.status)}</td>
                   <td className={tdClass}>
@@ -565,22 +570,30 @@ function DeliverySection({ tenantId, canShip, canQc, canFinance }: DeliverySecti
                 <dd className="font-medium">
                   {moneyQuery.data.orderTotal === null
                     ? "—"
-                    : formatVnd(moneyQuery.data.orderTotal)}
+                    : formatVnd(moneyQuery.data.orderTotal, moneyQuery.data.currency)}
                 </dd>
                 <dt className="text-slate-600">Đã thu</dt>
-                <dd className="font-medium">{formatVnd(moneyQuery.data.totalCollected)}</dd>
+                <dd className="font-medium">
+                  {formatVnd(moneyQuery.data.totalCollected, moneyQuery.data.currency)}
+                </dd>
                 <dt className="text-slate-600">Đã hoàn</dt>
-                <dd className="font-medium">{formatVnd(moneyQuery.data.totalRefunded)}</dd>
+                <dd className="font-medium">
+                  {formatVnd(moneyQuery.data.totalRefunded, moneyQuery.data.currency)}
+                </dd>
                 <dt className="text-slate-600">Thu ròng</dt>
-                <dd className="font-medium">{formatVnd(moneyQuery.data.netCollected)}</dd>
+                <dd className="font-medium">
+                  {formatVnd(moneyQuery.data.netCollected, moneyQuery.data.currency)}
+                </dd>
                 <dt className="text-slate-600">Còn nợ</dt>
                 <dd className="font-medium">
                   {moneyQuery.data.outstandingDebt === null
                     ? "—"
-                    : formatVnd(moneyQuery.data.outstandingDebt)}
+                    : formatVnd(moneyQuery.data.outstandingDebt, moneyQuery.data.currency)}
                 </dd>
                 <dt className="text-slate-600">Có thể hoàn</dt>
-                <dd className="font-medium">{formatVnd(moneyQuery.data.refundableBalance)}</dd>
+                <dd className="font-medium">
+                  {formatVnd(moneyQuery.data.refundableBalance, moneyQuery.data.currency)}
+                </dd>
               </dl>
               {moneyQuery.data.entries.length > 0 && (
                 <table className={tableClass} data-testid="money-entries-table">

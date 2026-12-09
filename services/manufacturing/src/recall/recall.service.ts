@@ -892,6 +892,7 @@ export class RecallService {
         {
           orderId: input.orderId,
           amount: input.amount,
+          currency: "VND",
           reason: input.reason,
           idempotencyKey: input.idempotencyKey,
           recallId: recallCase.id,

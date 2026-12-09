@@ -2,6 +2,7 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { HttpStatus, Inject, Injectable } from "@nestjs/common";
 import {
   CreateCollectionSchema,
+  MONEY_CURRENCY,
   CreateRefundSchema,
   RejectRefundSchema,
   SimulatedPaymentWebhookSchema,
@@ -61,7 +62,7 @@ function mapCollection(row: Row): Collection {
     tenantId: row["tenant_id"] as string,
     orderId: row["order_id"] as string,
     amount: toNum(row["amount"]),
-    currency: row["currency"] as string,
+    currency: MONEY_CURRENCY,
     kind: row["kind"] as Collection["kind"],
     status: row["status"] as Collection["status"],
     providerReference: row["provider_reference"] as string,
@@ -88,7 +89,7 @@ function mapRefund(row: Row): RefundWithRecall {
     tenantId: row["tenant_id"] as string,
     orderId: row["order_id"] as string,
     amount: toNum(row["amount"]),
-    currency: row["currency"] as string,
+    currency: MONEY_CURRENCY,
     reason: row["reason"] as string,
     status: row["status"] as Refund["status"],
     createdAt: toIso(row["created_at"] as Date),
@@ -493,10 +494,9 @@ export class LedgerService {
         }
       }
     }
-    const currency =
-      optString(collections[0]?.["currency"]) ??
-      optString(entries[entries.length - 1]?.["currency"]) ??
-      "VND";
+    // Intervention 4: currency is explicit VND in the contract;
+    // stored rows already carry VND, amounts/history unchanged.
+    const currency = MONEY_CURRENCY;
     return {
       orderId,
       currency,
@@ -510,7 +510,7 @@ export class LedgerService {
         id: entry["id"] as string,
         kind: entry["kind"] as MoneySummary["entries"][number]["kind"],
         amount: toNum(entry["amount"]),
-        currency: entry["currency"] as string,
+        currency: MONEY_CURRENCY,
         reference: entry["reference"] as string,
         createdAt: toIso(entry["created_at"] as Date),
       })),

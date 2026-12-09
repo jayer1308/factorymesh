@@ -27,7 +27,7 @@
     "lint": "pnpm -r run lint",
     "test": "pnpm -r --filter=!@factorymesh/e2e run test",
     "typecheck": "pnpm -r run typecheck",
-    "unit": "pnpm -r --filter=!@factorymesh/e2e run test"
+    "unit": "pnpm install --frozen-lockfile || true; pnpm -r --filter=!@factorymesh/e2e run test"
   },
   "version": "0.1.0"
 }
