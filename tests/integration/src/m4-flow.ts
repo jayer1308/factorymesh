@@ -56,10 +56,57 @@ import {
   uniqueCode,
 } from "./helpers.js";
 import { expectOkStatus, getItemId, getPartnerId, getWarehouseId, type Auth } from "./m2-flow.js";
-import { getStockLevel, pollStockLevel, type StockLevel } from "./m3-flow.js";
+import { parseStockLevel, type StockLevel } from "./m3-flow.js";
 
 export type { Auth, StockLevel };
-export { expectOkStatus, getStockLevel, pollStockLevel };
+export { expectOkStatus };
+
+/**
+ * Stock level, treating "no stock row yet" as all zeros. The M4
+ * suites create fresh finished/component items whose baseline is
+ * zero stock, and GET /stock returns an empty list until the first
+ * movement creates a row; m3-flow's getStockLevel throws on the empty
+ * list (it only ever reads seeded/received items), so the M4 suites
+ * read stock through this helper — same pattern as int2-flow's
+ * getStockOrZero. CI run 48236440054 failed m4-reconcile on exactly
+ * this baseline read.
+ */
+export async function getStockLevel(
+  tenantId: string,
+  itemId: string,
+  warehouseId: string,
+  auth: Auth,
+): Promise<StockLevel> {
+  const res = await request(INVENTORY_URL)
+    .get(`/api/v1/tenants/${tenantId}/stock?itemId=${itemId}&warehouseId=${warehouseId}`)
+    .set(auth);
+  expectStatus(res, 200);
+  if (Array.isArray(res.body) && res.body.length === 0) {
+    return { onHand: 0, reserved: 0, qcHold: 0, available: 0 };
+  }
+  return parseStockLevel(res.body);
+}
+
+/** Poll the tolerant stock level until `predicate` holds. */
+export async function pollStockLevel(
+  tenantId: string,
+  itemId: string,
+  warehouseId: string,
+  auth: Auth,
+  predicate: (stock: StockLevel) => boolean,
+  timeoutMs = 90_000,
+): Promise<StockLevel> {
+  let last: StockLevel = { onHand: -1, reserved: -1, qcHold: -1, available: -1 };
+  await pollUntil(
+    `stock ${itemId} in ${warehouseId} to satisfy the expected state`,
+    async () => {
+      last = await getStockLevel(tenantId, itemId, warehouseId, auth);
+      return predicate(last);
+    },
+    timeoutMs,
+  );
+  return last;
+}
 
 export type WorkOrder = Record<string, unknown>;
 
