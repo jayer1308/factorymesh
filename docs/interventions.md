@@ -114,3 +114,35 @@ reproduction is saved and independent work continues.
   also moved onto /tmp), cache pre-warmed in 2m10s, gate green on the
   first attempt. The codespace was stopped immediately after the
   session to protect the remaining free core-hours.
+
+### Intervention 3 — BOM change for new orders only (GOAL-008) — ACHIEVED 2026-12-09
+
+- Initial state: M4 work orders already pinned the issued BOM
+  version and a material snapshot at creation, and a BOM edit
+  already created a new version without mutating the old one — but
+  the change itself was not audited with before/after lines, and BOM
+  line order was read by random UUID, so a version's lines could
+  read back in a different order than issued.
+- Action: GOAL-008 (brief-intervention-3.md, EXEC-8 Solo/WP-MAIN,
+  baseCommit 421b269, delivery 1159d25). BOM create/change now write
+  `bom.created` / `bom.version_created` audit entries with
+  `{itemId, fromVersion, toVersion, before, after}` plus outbox in
+  the same transaction (nullable `details jsonb` column, additive
+  contracts field). `bom_lines.position` (nullable, no backfill)
+  records input order; every read sorts position NULLS LAST, id.
+  The boundary itself was then proven end to end: a work order
+  started under v1, BOM changed to v2 mid-run, still allocated,
+  consumed, scrapped, returned and completed reconciling exactly
+  against v1; a further change to v3 left the completed work order,
+  its serials and v1 byte-identical; a newly planned work order
+  pinned v3 and followed its materials.
+- Expected verdict (§17-3): running order keeps the issued BOM;
+  new orders use the new BOM.
+- Actual verdict: ACHIEVED. Gate GREEN 7/7 on delivery 1159d25
+  (CHK-2 version+audit, CHK-3 new orders on new BOM, CHK-4 running
+  order on issued BOM, CHK-5 history unchanged), post-merge gate
+  green, GOAL-008 closed, merge 91a055f, main 05fd3a7, PR #8 merged.
+  Unit 465/465, CI 7/7, native live proof 18/18.
+- Environment note: Docker-on-/tmp recipe re-applied from scratch,
+  cache pre-warmed outside the gate, gate green first attempt;
+  codespace stopped immediately after the session (quota guard).
