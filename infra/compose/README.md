@@ -1,7 +1,7 @@
-# infra/compose — FactoryMesh M0 stack
+# infra/compose — FactoryMesh stack
 
-Docker Compose profiles for the FactoryMesh skeleton. M0 is only the
-skeleton: no business endpoints, no auth flows, no seed data, no load tests.
+Docker Compose profiles for FactoryMesh (M0-M8). Full operator
+instructions: `docs/runbook.md`.
 
 ## Why host networking?
 
@@ -23,12 +23,13 @@ anywhere in `docker-compose.yml` — with host networking it would be ignored.
 | telemetry        | 3005                                                                            |                                  |
 | simulator health | 3006                                                                            | iot profile                      |
 | grafana          | 3007                                                                            | observability profile            |
-| platform         | 3008                                                                            | M1: tenants, org tree, members   |
+| platform         | 3008                                                                            | tenants, org tree, members       |
+| purchasing       | 3009                                                                            | purchasing + incoming QC         |
 | postgres         | 5432                                                                            |                                  |
 | redis            | 6379                                                                            |                                  |
 | keycloak         | 8080                                                                            | management (health/metrics) 9000 |
 | mailpit          | 1025 (SMTP) / 8025 (UI)                                                         |                                  |
-| mosquitto        | 1883 (MQTT) / 9001 (WS)                                                         | iot profile                      |
+| mosquitto        | 1883 (MQTT) / 9001 (WS)                                                         | core + iot profiles              |
 | otel-collector   | 4317 (OTLP gRPC) / 4318 (OTLP HTTP) / 8889 (Prometheus export) / 13133 (health) | observability profile            |
 | prometheus       | 9090                                                                            | observability profile            |
 
@@ -36,16 +37,18 @@ anywhere in `docker-compose.yml` — with host networking it would be ignored.
 
 ```sh
 cp infra/compose/.env.example infra/compose/.env   # demo credentials only
-docker compose -f infra/compose/docker-compose.yml --profile core up -d --wait
-docker compose -f infra/compose/docker-compose.yml --profile core --profile iot up -d --wait
-docker compose -f infra/compose/docker-compose.yml --profile core --profile iot --profile observability up -d --wait
+docker compose -f infra/compose/docker-compose.yml --profile core up -d --wait --build --wait-timeout 600
+docker compose -f infra/compose/docker-compose.yml --profile core --profile iot up -d --wait --build --wait-timeout 600
+docker compose -f infra/compose/docker-compose.yml --profile core --profile iot --profile observability up -d --wait --build --wait-timeout 600
+# then migrations + seed: see docs/runbook.md
 ```
 
 Profiles:
 
 - `core` — web, keycloak, orders, inventory, manufacturing, finance,
-  telemetry, platform, postgres, redis, mailpit.
-- `iot` — adds mosquitto, simulator.
+  telemetry, platform, purchasing, mosquitto, postgres, redis, mailpit.
+- `iot` — adds simulator (mosquitto is already in core since M6).
+- `load` — pinned k6 harness only (run, not up; see scripts/load/README.md).
 - `observability` — adds otel-collector, prometheus, grafana.
 
 Or run the gate checks from the repo root:
@@ -94,11 +97,14 @@ adapted — do not "fix" them back to curl:
   curl, no wget at all — so it has no in-container healthcheck. Probe its
   readiness from the host at `http://localhost:13133/`.
 
-## Keycloak: start-dev is M0-only
+## Keycloak: start-dev (demo only)
 
-`keycloak` runs `start-dev` with an embedded H2 database. Production
-`start` mode (explicit hostname, TLS, external PostgreSQL database) is
-required before M8 acceptance (spec §16).
+`keycloak` runs `start-dev` with an embedded H2 database and the demo
+realm imported at startup. This remained the M8 state (simulators/demo
+only, no production deployment); production `start` mode (explicit
+hostname, TLS, external PostgreSQL database) is required before any
+shared/acceptance environment. Runtime-created Keycloak users/sessions do
+not survive container recreation.
 
 ## Database isolation
 

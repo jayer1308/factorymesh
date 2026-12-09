@@ -390,6 +390,27 @@ services:
       retries: 12
       start_period: 30s
 
+  # M8 load harness (GOAL-013): pinned k6, profile "load" only — never part
+  # of core/iot/observability, never started by `up` in normal operation.
+  # Run explicitly, e.g.:
+  #   docker compose -f infra/compose/docker-compose.yml --profile load \
+  #     run --rm k6 run /scripts/api-load.js
+  # Host networking (see header) so localhost:<service port> reaches the
+  # stack exactly as from the host. Scripts are mounted read-only.
+  k6:
+    network_mode: host
+    restart: "no"
+    image: grafana/k6:2.4.0
+    profiles: ["load"]
+    environment:
+      ORDERS_URL: http://localhost:3001
+      INVENTORY_URL: http://localhost:3002
+      TELEMETRY_URL: http://localhost:3005
+      KEYCLOAK_URL: http://localhost:8080
+    volumes:
+      - ../../scripts/load:/scripts:ro
+    command: ["run", "/scripts/api-load.js"]
+
 volumes:
   pgdata:
   filedata:
