@@ -7,10 +7,13 @@ import {
   CreatePrSchema,
   DispositionReceiptSchema,
   QcReceiptSchema,
+  overReceiptAllowance,
   ReceivePoSchema,
   remainingToReceive,
+  UpsertOverReceiptPolicySchema,
   resolveLineQuantity,
   type AuditEntry,
+  type OverReceiptPolicy,
   type ResolvedLineQuantity,
   type PoLine,
   type PurchaseOrder,
@@ -74,12 +77,43 @@ export interface UnitConversionDetails {
 }
 
 /**
+ * Details recorded on a `purchasing.receipt.over_received` audit row
+ * (GOAL-006): one per over-received receipt line, quantities in base
+ * units. qtyReceived is the quantity on this receipt line;
+ * qtyReceivedBefore is the PO line's received total before it.
+ */
+export interface OverReceiptDetails {
+  itemId: string;
+  poId: string;
+  poLineId: string;
+  qtyOrdered: number;
+  qtyReceivedBefore: number;
+  qtyReceived: number;
+  qtyOverReceived: number;
+  tolerancePercent: number;
+  maxOverQty: number | null;
+  allowedOverQty: number;
+  policyVersion: number;
+  reason: string;
+}
+
+/**
+ * Details recorded on a `purchasing.over_receipt_policy.updated`
+ * audit row (GOAL-006).
+ */
+export interface PolicyDetails {
+  tolerancePercent: number;
+  maxOverQty: number | null;
+  version: number;
+}
+
+/**
  * Audit entry as listed by Purchasing: the shared AuditEntry shape plus
  * structured `details`, present only on rows that recorded them
- * (unit conversions); omitted otherwise.
+ * (unit conversions, over-receipts, policy changes); omitted otherwise.
  */
 export interface PurchasingAuditEntry extends AuditEntry {
-  details?: UnitConversionDetails;
+  details?: UnitConversionDetails | OverReceiptDetails | PolicyDetails;
 }
 
 const INVENTORY_URL = (): string => process.env.INVENTORY_URL ?? "http://localhost:3002";
@@ -269,7 +303,28 @@ function mapReceiptLine(row: Row): Receipt["lines"][number] {
     createdAt: toIso(row["created_at"] as Date),
     updatedAt: toIso(row["updated_at"] as Date),
   };
+  // Over-receipt record (GOAL-006): attached only when the line
+  // over-received; ordinary and pre-GOAL-006 lines carry none of it.
+  if (row["qty_over_received"] != null) {
+    line.qtyOrdered = toNum(row["qty_ordered"]);
+    line.qtyOverReceived = toNum(row["qty_over_received"]);
+    line.overReceiptReason = row["over_receipt_reason"] as string;
+    line.tolerancePolicyVersion = toNum(row["tolerance_policy_version"]);
+    line.tolerancePercent = toNum(row["tolerance_percent"]);
+  }
   return withConversion(line, row);
+}
+
+function mapOverReceiptPolicy(row: Row): OverReceiptPolicy {
+  return {
+    tenantId: row["tenant_id"] as string,
+    tolerancePercent: toNum(row["tolerance_percent"]),
+    maxOverQty: row["max_over_qty"] == null ? null : toNum(row["max_over_qty"]),
+    version: toNum(row["version"]),
+    updatedBy: row["updated_by"] as string,
+    createdAt: toIso(row["created_at"] as Date),
+    updatedAt: toIso(row["updated_at"] as Date),
+  };
 }
 
 function mapReceipt(row: Row, lines: Row[]): Receipt {
@@ -302,8 +357,8 @@ function mapAudit(row: Row): PurchasingAuditEntry {
   if (details != null) {
     entry.details =
       typeof details === "string"
-        ? (JSON.parse(details) as UnitConversionDetails)
-        : (details as UnitConversionDetails);
+        ? (JSON.parse(details) as PurchasingAuditEntry["details"])
+        : (details as PurchasingAuditEntry["details"]);
   }
   return entry;
 }
@@ -329,8 +384,12 @@ async function withTx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>): Pr
  * Every query filters by the tenant_id from the URL path. State changes
  * go through the PR/PO state machines; illegal transitions are 400
  * PR_STATE_INVALID / PO_STATE_INVALID / RECEIPT_STATE_INVALID.
- * Over-receipt is refused with 400 OVER_RECEIPT before any write, so
- * no receipt and no stock is created (R-4).
+ * Over-receipt beyond the tenant's tolerance policy (GOAL-006; no
+ * policy = zero tolerance, the exact M3 behaviour) is refused with
+ * 400 OVER_RECEIPT before any write, so no receipt and no stock is
+ * created (R-4). Within tolerance it needs a reason
+ * (OVER_RECEIPT_REASON_REQUIRED otherwise) and is recorded on the
+ * receipt line + audited per line.
  *
  * Audit: every transition writes an audit_log row IN THE SAME
  * TRANSACTION as the state change (same columns as the platform
@@ -364,7 +423,7 @@ export class PurchasingService {
       resourceId: string;
       reason?: string | null;
       correlationId?: string | null;
-      details?: UnitConversionDetails | null;
+      details?: UnitConversionDetails | OverReceiptDetails | PolicyDetails | null;
     },
   ): Promise<void> {
     await client.query(
@@ -440,6 +499,77 @@ export class PurchasingService {
             [tenantId, resourceId, limit],
           );
     return rows.map(mapAudit);
+  }
+
+  // -- over-receipt tolerance policy (GOAL-006) -----------------------------
+
+  private async loadOverReceiptPolicy(
+    client: Pool | PoolClient,
+    tenantId: string,
+  ): Promise<OverReceiptPolicy | null> {
+    const { rows } = await client.query<Row>(
+      `SELECT * FROM over_receipt_policies WHERE tenant_id = $1`,
+      [tenantId],
+    );
+    const row = rows[0];
+    return row ? mapOverReceiptPolicy(row) : null;
+  }
+
+  /** The tenant's policy, or 404 NOT_FOUND when none is configured. */
+  async getOverReceiptPolicy(tenantId: string): Promise<OverReceiptPolicy> {
+    const policy = await this.loadOverReceiptPolicy(this.pool, tenantId);
+    if (!policy) throw notFound("over-receipt policy");
+    return policy;
+  }
+
+  /**
+   * Create/replace the tenant's policy (company_admin + approver at
+   * the controller). Version starts at 1 and increments on every
+   * change; the change is audited in the same transaction.
+   */
+  async upsertOverReceiptPolicy(
+    tenantId: string,
+    body: unknown,
+    actor: Actor,
+  ): Promise<OverReceiptPolicy> {
+    const parsed = UpsertOverReceiptPolicySchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationFailed(parsed.error.issues[0]?.message ?? "invalid over-receipt policy");
+    }
+    const maxOverQty = parsed.data.maxOverQty ?? null;
+    const correlationId = randomUUID();
+    return withTx(this.pool, async (client) => {
+      const { rows } = await client.query<Row>(
+        `INSERT INTO over_receipt_policies
+           (tenant_id, tolerance_percent, max_over_qty, version, updated_by)
+         VALUES ($1, $2, $3, 1, $4)
+         ON CONFLICT (tenant_id) DO UPDATE SET
+           tolerance_percent = EXCLUDED.tolerance_percent,
+           max_over_qty = EXCLUDED.max_over_qty,
+           version = over_receipt_policies.version + 1,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = now()
+         RETURNING *`,
+        [tenantId, parsed.data.tolerancePercent, maxOverQty, actor.userId],
+      );
+      const row = rows[0];
+      if (!row) throw notFound("over-receipt policy");
+      const policy = mapOverReceiptPolicy(row);
+      await this.insertAudit(client, {
+        tenantId,
+        actor,
+        action: "purchasing.over_receipt_policy.updated",
+        resourceType: "over_receipt_policy",
+        resourceId: tenantId,
+        correlationId,
+        details: {
+          tolerancePercent: policy.tolerancePercent,
+          maxOverQty: policy.maxOverQty,
+          version: policy.version,
+        },
+      });
+      return policy;
+    });
   }
 
   // -- purchase requisitions ----------------------------------------------
@@ -744,10 +874,19 @@ export class PurchasingService {
 
   /**
    * Receive goods against a PO: validates over-receipt BEFORE any write
-   * (400 OVER_RECEIPT, no receipt, no stock), then creates the receipt,
-   * bumps qty_received, and lands every line in Inventory QC-hold
-   * (synchronous REST, inside the transaction — an Inventory failure
-   * rolls the whole receipt back).
+   * (400 OVER_RECEIPT / OVER_RECEIPT_REASON_REQUIRED, no receipt, no
+   * stock), then creates the receipt, bumps qty_received, and lands
+   * every line — the full quantity, over-received portion included —
+   * in Inventory QC-hold (synchronous REST, inside the transaction —
+   * an Inventory failure rolls the whole receipt back).
+   *
+   * Over-receipt (GOAL-006): a line over-receives by the portion of
+   * this receipt beyond remaining ordered-cancelled (base units after
+   * box-of-10 conversion). It is accepted only within the tenant
+   * policy's allowance on the CUMULATIVE overage and with an
+   * overReceiptReason; no policy = zero tolerance (exact M3 refusal).
+   * A fully_received PO may still receive under a policy (same
+   * checks); without a policy it stays PO_STATE_INVALID as in M3.
    */
   async receivePo(
     tenantId: string,
@@ -756,15 +895,34 @@ export class PurchasingService {
     actor: Actor,
     bearerToken: string,
   ): Promise<Receipt> {
-    const parsed = ReceivePoSchema.safeParse(body);
+    // A blank reason is "missing" for the OVER_RECEIPT_REASON_REQUIRED
+    // check below, not a schema failure: strip it before parsing (the
+    // contract keeps min(1) for any reason actually recorded).
+    let effectiveBody = body;
+    if (
+      body !== null &&
+      typeof body === "object" &&
+      typeof (body as Record<string, unknown>)["overReceiptReason"] === "string" &&
+      ((body as Record<string, unknown>)["overReceiptReason"] as string).trim() === ""
+    ) {
+      const rest = { ...(body as Record<string, unknown>) };
+      delete rest["overReceiptReason"];
+      effectiveBody = rest;
+    }
+    const parsed = ReceivePoSchema.safeParse(effectiveBody);
     if (!parsed.success) {
       throw validationFailed(parsed.error.issues[0]?.message ?? "invalid receipt");
     }
+    const overReceiptReason = parsed.data.overReceiptReason?.trim();
     const correlationId = randomUUID();
     return withTx(this.pool, async (client) => {
       const { row, lines } = await this.loadPo(client, tenantId, poId, true);
       const status = String(row["status"]);
-      if (status !== "open" && status !== "partially_received") {
+      if (status !== "open" && status !== "partially_received" && status !== "fully_received") {
+        throw stateInvalid("PO_STATE_INVALID", `PO is ${status}, only open POs can be received`);
+      }
+      const policy = await this.loadOverReceiptPolicy(client, tenantId);
+      if (status === "fully_received" && !policy) {
         throw stateInvalid("PO_STATE_INVALID", `PO is ${status}, only open POs can be received`);
       }
       // Validate every line before writing anything.
@@ -782,20 +940,35 @@ export class PurchasingService {
         qty: number;
         warehouseId: string;
         resolved: ResolvedLineQuantity;
+        qtyOrdered: number;
+        qtyReceivedBefore: number;
+        qtyOverReceived: number;
+        allowedOverQty: number;
       }[] = [];
       for (const input of parsed.data.lines) {
         const poLine = lines.find((l) => l["item_id"] === input.itemId);
         if (!poLine) throw notFound(`PO line for item ${input.itemId}`);
         const resolved = resolveLineQuantity({ qty: input.qty, uom: input.uom });
+        const qtyOrdered = toNum(poLine["qty_ordered"]);
+        const qtyReceivedBefore = toNum(poLine["qty_received"]);
+        const qtyCancelled = toNum(poLine["qty_cancelled"]);
         const remaining = remainingToReceive({
-          qtyOrdered: toNum(poLine["qty_ordered"]),
-          qtyReceived: toNum(poLine["qty_received"]),
-          qtyCancelled: toNum(poLine["qty_cancelled"]),
+          qtyOrdered,
+          qtyReceived: qtyReceivedBefore,
+          qtyCancelled,
         });
-        if (resolved.baseQty > remaining) {
+        // Portion of THIS receipt beyond remaining (all of it when
+        // the line is already over-received, remaining < 0).
+        const qtyOverReceived = Math.min(
+          resolved.baseQty,
+          Math.max(0, resolved.baseQty - remaining),
+        );
+        const allowedOverQty = overReceiptAllowance(qtyOrdered, policy);
+        const cumulativeOver = qtyReceivedBefore + resolved.baseQty - (qtyOrdered - qtyCancelled);
+        if (cumulativeOver > allowedOverQty) {
           throw httpError(
             "OVER_RECEIPT",
-            `receive qty ${resolved.baseQty} exceeds remaining ${remaining} for item ${input.itemId} (ordered ${toNum(poLine["qty_ordered"])}, received ${toNum(poLine["qty_received"])}, cancelled ${toNum(poLine["qty_cancelled"])})`,
+            `receive qty ${resolved.baseQty} exceeds remaining ${remaining} for item ${input.itemId} (ordered ${qtyOrdered}, received ${qtyReceivedBefore}, cancelled ${qtyCancelled})`,
             HttpStatus.BAD_REQUEST,
           );
         }
@@ -804,7 +977,21 @@ export class PurchasingService {
           qty: resolved.baseQty,
           warehouseId: input.warehouseId,
           resolved,
+          qtyOrdered,
+          qtyReceivedBefore,
+          qtyOverReceived,
+          allowedOverQty,
         });
+      }
+      // Within tolerance but no reason: refuse before any write.
+      // (Beyond tolerance already threw OVER_RECEIPT above, and a
+      // missing policy means allowance 0, so any overage threw too.)
+      if (matched.some((m) => m.qtyOverReceived > 0) && !overReceiptReason) {
+        throw httpError(
+          "OVER_RECEIPT_REASON_REQUIRED",
+          "overReceiptReason is required when a receipt line over-receives",
+          HttpStatus.BAD_REQUEST,
+        );
       }
       const { rows: receiptRows } = await client.query<Row>(
         `INSERT INTO receipts (tenant_id, po_id, code) VALUES ($1, $2, $3) RETURNING *`,
@@ -813,11 +1000,15 @@ export class PurchasingService {
       const receiptRow = receiptRows[0];
       if (!receiptRow) throw notFound("receipt");
       const receiptLineRows: Row[] = [];
-      for (const [index, { poLine, qty, warehouseId, resolved }] of matched.entries()) {
+      for (const [index, match] of matched.entries()) {
+        const { poLine, qty, warehouseId, resolved } = match;
+        const overReceived = match.qtyOverReceived > 0;
         const inserted = await client.query<Row>(
           `INSERT INTO receipt_lines (receipt_id, po_line_id, item_id, warehouse_id, position, qty_received,
-                                      uom, conversion_factor, uom_qty, base_qty)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+                                      uom, conversion_factor, uom_qty, base_qty,
+                                      qty_ordered, qty_over_received, over_receipt_reason,
+                                      tolerance_policy_version, tolerance_percent)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *`,
           [
             receiptRow["id"],
             poLine["id"],
@@ -829,6 +1020,13 @@ export class PurchasingService {
             resolved.conversionFactor ?? null,
             resolved.uomQty ?? null,
             resolved.uom ? resolved.baseQty : null,
+            // Over-receipt record only on over-received lines; NULLs
+            // otherwise so ordinary lines stay byte-identical.
+            overReceived ? match.qtyOrdered : null,
+            overReceived ? match.qtyOverReceived : null,
+            overReceived ? overReceiptReason : null,
+            overReceived ? policy?.version : null,
+            overReceived ? policy?.tolerancePercent : null,
           ],
         );
         if (inserted.rows[0]) receiptLineRows.push(inserted.rows[0]);
@@ -841,6 +1039,31 @@ export class PurchasingService {
           resolved,
           correlationId,
         });
+        if (overReceived && policy && overReceiptReason) {
+          await this.insertAudit(client, {
+            tenantId,
+            actor,
+            action: "purchasing.receipt.over_received",
+            resourceType: "receipt",
+            resourceId: String(receiptRow["id"]),
+            reason: overReceiptReason,
+            correlationId,
+            details: {
+              itemId: String(poLine["item_id"]),
+              poId,
+              poLineId: String(poLine["id"]),
+              qtyOrdered: match.qtyOrdered,
+              qtyReceivedBefore: match.qtyReceivedBefore,
+              qtyReceived: qty,
+              qtyOverReceived: match.qtyOverReceived,
+              tolerancePercent: policy.tolerancePercent,
+              maxOverQty: policy.maxOverQty,
+              allowedOverQty: match.allowedOverQty,
+              policyVersion: policy.version,
+              reason: overReceiptReason,
+            },
+          });
+        }
       }
       // Land each line in Inventory QC-hold before committing.
       for (const receiptLine of receiptLineRows) {

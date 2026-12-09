@@ -30,7 +30,7 @@ import TenantSelector from "../components/TenantSelector.js";
 import BoxUnitSelect from "../components/BoxUnitSelect.js";
 import { boxConversionText, toLineInput } from "../lib/box-unit.js";
 import { useOnlineStatus } from "../pwa/OfflinePanel.js";
-import { poStatusLabel } from "./PurchasingPage.js";
+import { OverReceiptPolicySection, poStatusLabel } from "./PurchasingPage.js";
 
 const receiveSchema = z.object({
   itemId: z.string().min(1, "Chọn dòng."),
@@ -38,6 +38,9 @@ const receiveSchema = z.object({
   // "" = đơn vị gốc; "box-of-10" = nhận theo thùng 10 (qty là số thùng).
   uom: z.enum(["", "box-of-10"]),
   warehouseId: z.string().min(1, "Chọn kho."),
+  // GOAL-006: optional here; the backend requires it iff the receipt
+  // over-receives within the tolerance policy (backend is authority).
+  overReceiptReason: z.string().optional(),
 });
 type ReceiveForm = z.infer<typeof receiveSchema>;
 
@@ -114,6 +117,25 @@ function remainingToReceive(line: {
   return line.qtyOrdered - line.qtyReceived - line.qtyCancelled;
 }
 
+/**
+ * Vietnamese over-receipt label for a receipt line (GOAL-006), e.g.
+ * "Nhận thừa +5 (đặt 100, dung sai 10%, chính sách v1, lý do: ...)".
+ * Null when the line was not over-received (fields absent).
+ */
+function overReceiptText(line: Receipt["lines"][number]): string | null {
+  if (!line.qtyOverReceived) {
+    return null;
+  }
+  const parts: string[] = [];
+  if (line.qtyOrdered !== undefined) parts.push(`đặt ${line.qtyOrdered}`);
+  if (line.tolerancePercent !== undefined) parts.push(`dung sai ${line.tolerancePercent}%`);
+  if (line.tolerancePolicyVersion !== undefined) {
+    parts.push(`chính sách v${line.tolerancePolicyVersion}`);
+  }
+  if (line.overReceiptReason) parts.push(`lý do: ${line.overReceiptReason}`);
+  return `Nhận thừa +${line.qtyOverReceived}${parts.length > 0 ? ` (${parts.join(", ")})` : ""}`;
+}
+
 function PoDetail({
   tenantId,
   poId,
@@ -176,19 +198,38 @@ function PoDetail({
 
   const receiveForm = useForm<ReceiveForm>({
     resolver: zodResolver(receiveSchema),
-    defaultValues: { itemId: "", qty: 1, uom: "", warehouseId: "" },
+    defaultValues: { itemId: "", qty: 1, uom: "", warehouseId: "", overReceiptReason: "" },
   });
   const receiveMutation = useMutation({
     networkMode: "always",
-    mutationFn: (values: ReceiveForm) =>
-      receivePo("", tenantId, poId, { lines: [toLineInput(values)] }, csrf!),
+    mutationFn: (values: ReceiveForm) => {
+      // overReceiptReason is top-level on the request, never a line field.
+      const { overReceiptReason, ...line } = values;
+      const reason = overReceiptReason?.trim();
+      return receivePo(
+        "",
+        tenantId,
+        poId,
+        {
+          lines: [toLineInput(line)],
+          ...(reason ? { overReceiptReason: reason } : {}),
+        },
+        csrf!,
+      );
+    },
     onSuccess: (created) => {
       // The new receipt becomes the selected QC work item; receipts
       // are also loaded from the API (GET /receipts?poId=), so QC
       // survives a page refresh.
       setSelectedReceiptId(created.id);
       setInspection(null);
-      receiveForm.reset({ itemId: "", qty: 1, uom: "", warehouseId: "" });
+      receiveForm.reset({
+        itemId: "",
+        qty: 1,
+        uom: "",
+        warehouseId: "",
+        overReceiptReason: "",
+      });
       refreshPo();
     },
   });
@@ -259,12 +300,15 @@ function PoDetail({
         </table>
       </section>
 
+      <OverReceiptPolicySection tenantId={tenantId} />
+
       {canReceive && (
         <section className="mt-8">
           <h2 className="text-lg font-medium text-slate-900">Nhận hàng</h2>
           <p className="mt-1 text-sm text-slate-600">
             Hàng nhận vào sẽ nằm trong kho chờ kiểm tra (QC-hold), chưa dùng được cho sản xuất/xuất
-            kho cho đến khi qua kiểm tra. Nhận vượt số lượng đặt sẽ bị từ chối (400).
+            kho cho đến khi qua kiểm tra. Nhận vượt số lượng đặt chỉ được chấp nhận trong dung sai
+            đã cấu hình và phải kèm lý do nhận thừa.
           </p>
           <form
             className="mt-4 space-y-3 rounded-md border border-slate-200 bg-white p-4"
@@ -281,10 +325,14 @@ function PoDetail({
                 >
                   <option value="">— Chọn —</option>
                   {po.lines
-                    .filter((line) => remainingToReceive(line) > 0)
+                    // Fully-received lines stay selectable: a further
+                    // receipt may still be within the over-receipt
+                    // tolerance (backend decides). Fully-cancelled
+                    // lines cannot receive anything.
+                    .filter((line) => line.qtyCancelled < line.qtyOrdered)
                     .map((line) => (
                       <option key={line.id} value={line.itemId}>
-                        {itemName(line.itemId)} — còn nhận {remainingToReceive(line)}
+                        {itemName(line.itemId)} — còn nhận {Math.max(0, remainingToReceive(line))}
                       </option>
                     ))}
                 </select>
@@ -323,9 +371,25 @@ function PoDetail({
                 Nhận hàng
               </Button>
             </div>
+            <label className="block text-sm">
+              <span className="text-slate-700">Lý do nhận thừa</span>
+              <input
+                type="text"
+                className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1"
+                data-testid="receive-over-receipt-reason"
+                {...receiveForm.register("overReceiptReason")}
+              />
+            </label>
+            <p className="text-xs text-slate-600">
+              Bắt buộc nhập lý do khi nhận vượt số lượng đặt, trong giới hạn dung sai đã cấu hình;
+              nhận vượt dung sai (hoặc khi chưa cấu hình dung sai) sẽ bị từ chối.
+            </p>
             {receiveMutation.isError && (
               <p className="text-sm text-red-800">
-                Không nhận được hàng — kiểm tra lại số lượng (nhận vượt số đặt sẽ bị từ chối).
+                Không nhận được hàng:{" "}
+                {receiveMutation.error instanceof Error
+                  ? receiveMutation.error.message
+                  : "kiểm tra lại số lượng."}
               </p>
             )}
           </form>
@@ -538,6 +602,14 @@ function QcSection({
                 {line.qtyReceived}
                 {boxConversionText(line) && (
                   <span className="block text-xs text-slate-600">{boxConversionText(line)}</span>
+                )}
+                {overReceiptText(line) && (
+                  <span
+                    className="block text-xs text-amber-800"
+                    data-testid={`receipt-over-${line.id}`}
+                  >
+                    {overReceiptText(line)}
+                  </span>
                 )}
               </td>
               <td className="px-4 py-2">

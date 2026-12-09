@@ -4,13 +4,17 @@ import { z } from "zod";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import {
+  ApiClientError,
   approvePr,
   createPo,
   createPr,
+  getOverReceiptPolicy,
   listItems,
   listPartners,
   listPos,
   listPrs,
+  upsertOverReceiptPolicy,
+  type OverReceiptPolicy,
   type PurchaseOrder,
   type PurchaseRequisition,
 } from "@factorymesh/api-client";
@@ -101,6 +105,7 @@ export default function PurchasingPage() {
                 canApprove={canApprove}
               />
               <PoSection tenantId={tenantId} canCreate={canCreate} />
+              <OverReceiptPolicySection tenantId={tenantId} />
             </>
           )}
         </>
@@ -471,6 +476,144 @@ function PoSection({ tenantId, canCreate }: { tenantId: string; canCreate: boole
           )}
         </form>
       )}
+    </section>
+  );
+}
+
+/**
+ * Over-receipt tolerance policy (Intervention 2, GOAL-006): shows the
+ * tenant's current policy (404 = none configured, zero tolerance) and
+ * the edit form. The backend restricts changes to company_admin +
+ * approver; a refusal is surfaced with the backend's own message.
+ * Also rendered on the PO detail page so receivers see the tolerance.
+ */
+export function OverReceiptPolicySection({ tenantId }: { tenantId: string }) {
+  const csrf = useCsrf();
+  const online = useOnlineStatus();
+  const queryClient = useQueryClient();
+  const {
+    data: policy,
+    isPending,
+    isError,
+  } = useQuery<OverReceiptPolicy | null>({
+    queryKey: ["over-receipt-policy", tenantId],
+    queryFn: async () => {
+      try {
+        return await getOverReceiptPolicy("", tenantId);
+      } catch (error) {
+        if (error instanceof ApiClientError && error.status === 404) {
+          return null;
+        }
+        throw error;
+      }
+    },
+    retry: false,
+  });
+
+  const upsertMutation = useMutation({
+    // Online-only admin action: normal networkMode is fine here
+    // (unlike the offline-enqueueing receive mutation).
+    mutationFn: (input: { tolerancePercent: number; maxOverQty: number | null }) =>
+      upsertOverReceiptPolicy("", tenantId, input, csrf!),
+    onSuccess: (saved) => {
+      queryClient.setQueryData(["over-receipt-policy", tenantId], saved);
+      void queryClient.invalidateQueries({ queryKey: ["over-receipt-policy", tenantId] });
+    },
+  });
+
+  return (
+    <section className="mt-8">
+      <h2 className="text-lg font-medium text-slate-900">Dung sai nhận thừa</h2>
+      {isPending ? (
+        <p className="mt-2 text-slate-600">Đang tải chính sách dung sai nhận thừa…</p>
+      ) : isError ? (
+        <p className="mt-2 text-sm text-red-800">Không tải được chính sách dung sai nhận thừa.</p>
+      ) : policy ? (
+        <p className="mt-2 text-sm text-slate-700" data-testid="over-receipt-policy-current">
+          Dung sai hiện tại: {policy.tolerancePercent}%
+          {policy.maxOverQty !== null && `, tối đa nhận thừa ${policy.maxOverQty} đơn vị`} (chính
+          sách v{policy.version})
+        </p>
+      ) : (
+        <p className="mt-2 text-sm text-slate-700" data-testid="over-receipt-policy-current">
+          Chưa cấu hình dung sai nhận thừa
+        </p>
+      )}
+
+      <form
+        // Remount when the loaded/saved version changes so the inputs
+        // pick up the current values as defaults.
+        key={policy ? `v${policy.version}` : "none"}
+        className="mt-4 space-y-3 rounded-md border border-slate-200 bg-white p-4"
+        data-testid="over-receipt-policy-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const formData = new FormData(event.currentTarget);
+          const tolerancePercent = Number(formData.get("tolerancePercent"));
+          const maxOverQtyRaw = String(formData.get("maxOverQty") ?? "").trim();
+          if (Number.isNaN(tolerancePercent)) return;
+          upsertMutation.mutate({
+            tolerancePercent,
+            maxOverQty: maxOverQtyRaw === "" ? null : Number(maxOverQtyRaw),
+          });
+        }}
+      >
+        <h3 className="font-medium text-slate-900">Cấu hình dung sai nhận thừa</h3>
+        <p className="text-sm text-slate-600">
+          Nhận vượt số lượng đặt chỉ được chấp nhận trong dung sai này và phải kèm lý do. Chỉ quản
+          trị công ty hoặc người duyệt mới thay đổi được chính sách.
+        </p>
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="block text-sm">
+            <span className="text-slate-700">Dung sai nhận thừa (%)</span>
+            <input
+              type="number"
+              name="tolerancePercent"
+              min={0}
+              max={100}
+              step="any"
+              required
+              defaultValue={policy?.tolerancePercent ?? ""}
+              className="mt-1 w-32 rounded-md border border-slate-300 px-2 py-1"
+              data-testid="over-receipt-tolerance-percent"
+            />
+          </label>
+          <label className="block text-sm">
+            <span className="text-slate-700">
+              Số lượng nhận thừa tối đa (để trống nếu không giới hạn)
+            </span>
+            <input
+              type="number"
+              name="maxOverQty"
+              min={0}
+              step={1}
+              defaultValue={policy?.maxOverQty ?? ""}
+              className="mt-1 w-32 rounded-md border border-slate-300 px-2 py-1"
+              data-testid="over-receipt-max-qty"
+            />
+          </label>
+          <Button
+            type="submit"
+            size="sm"
+            disabled={(online && !csrf) || isPending || upsertMutation.isPending}
+          >
+            Lưu chính sách dung sai
+          </Button>
+        </div>
+        {upsertMutation.isSuccess && (
+          <p className="text-sm text-green-800">
+            Đã lưu chính sách dung sai nhận thừa (phiên bản v{upsertMutation.data.version}).
+          </p>
+        )}
+        {upsertMutation.isError && (
+          <p className="text-sm text-red-800">
+            Không lưu được chính sách dung sai:{" "}
+            {upsertMutation.error instanceof Error
+              ? upsertMutation.error.message
+              : "lỗi không xác định."}
+          </p>
+        )}
+      </form>
     </section>
   );
 }

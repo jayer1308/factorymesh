@@ -11,6 +11,7 @@ import {
   getAuthMe,
   getCsrfToken,
   getHealth,
+  getOverReceiptPolicy,
   getReceipt,
   getServicesHealth,
   listItems,
@@ -20,6 +21,7 @@ import {
   listReceipts,
   receivePo,
   selectTenant,
+  upsertOverReceiptPolicy,
 } from "./index.js";
 
 afterEach(() => {
@@ -532,6 +534,90 @@ describe("api-client box-of-10 (Intervention 1, GOAL-005)", () => {
       qty: 2,
       warehouseId: "w1",
       uom: "box-of-10",
+    });
+  });
+});
+
+describe("api-client over-receipt tolerance (Intervention 2, GOAL-006)", () => {
+  const T1 = "10000000-0000-4000-8000-000000000001";
+
+  function stubJson(body: unknown, status = 200) {
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it("getOverReceiptPolicy GETs the tenant policy", async () => {
+    const policy = {
+      tenantId: T1,
+      tolerancePercent: 10,
+      maxOverQty: 5,
+      version: 1,
+      updatedBy: "u-1",
+      createdAt: "2026-12-09T00:00:00.000Z",
+      updatedAt: "2026-12-09T00:00:00.000Z",
+    };
+    const fetchMock = stubJson(policy);
+    await expect(getOverReceiptPolicy("", T1)).resolves.toEqual(policy);
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/v1/tenants/${T1}/over-receipt-policy`,
+      expect.anything(),
+    );
+  });
+
+  it("getOverReceiptPolicy surfaces 404 when no policy is configured", async () => {
+    stubJson({ code: "NOT_FOUND", message: "Chưa cấu hình dung sai nhận thừa." }, 404);
+    await expect(getOverReceiptPolicy("", T1)).rejects.toMatchObject({
+      status: 404,
+      code: "NOT_FOUND",
+    });
+  });
+
+  it("upsertOverReceiptPolicy PUTs percent + cap with the CSRF header", async () => {
+    const fetchMock = stubJson({
+      tenantId: T1,
+      tolerancePercent: 10,
+      maxOverQty: null,
+      version: 2,
+    });
+    const result = await upsertOverReceiptPolicy(
+      "",
+      T1,
+      { tolerancePercent: 10, maxOverQty: null },
+      "csrf-1",
+    );
+    expect(result.version).toBe(2);
+    const [url, init] = fetchMock.mock.calls[0] as [string, Record<string, unknown>];
+    expect(url).toBe(`/api/v1/tenants/${T1}/over-receipt-policy`);
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(String(init.body))).toEqual({ tolerancePercent: 10, maxOverQty: null });
+    expect(init.headers).toMatchObject({ "X-CSRF-Token": "csrf-1" });
+  });
+
+  it("receivePo passes overReceiptReason through at the top level", async () => {
+    const fetchMock = stubJson({ id: "rc-1", status: "pending_qc" }, 201);
+    await receivePo(
+      "",
+      T1,
+      "po-1",
+      {
+        lines: [{ itemId: "i1", qty: 105, warehouseId: "w1" }],
+        overReceiptReason: "Nhà cung cấp giao thừa theo thùng",
+      },
+      "csrf-1",
+    );
+    const body = JSON.parse(
+      String((fetchMock.mock.calls[0] as [string, Record<string, unknown>])[1].body),
+    );
+    expect(body).toEqual({
+      lines: [{ itemId: "i1", qty: 105, warehouseId: "w1" }],
+      overReceiptReason: "Nhà cung cấp giao thừa theo thùng",
     });
   });
 });
