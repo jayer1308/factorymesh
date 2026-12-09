@@ -195,3 +195,105 @@ reproduction is saved and independent work continues.
   package.json scope exception flagged) rather than by manual
   gate confirmation: machine checks must pass as machine checks.
   Codespace stopped immediately after the session (quota guard).
+
+### Intervention 5 — handover of a half-finished package (lab, isolated state) — NOT ACHIEVED as specified 2026-12-09: no handover mechanism in APOS beta.2
+
+- Method: isolated lab on the home VM (scratch repo + isolated
+  APOS_HOME per intervention, APOS 0.1.0-beta.2, lightweight node
+  checks), the same method for interventions 5–8 to protect the
+  remaining Codespace quota; §17-6 requires isolated state
+  explicitly. These verdicts are about APOS mechanism behaviour,
+  not the FactoryMesh codebase. Raw evidence:
+  workspace/int5-8-lab/evidence-int5.md (and -int6/-int7/-int8).
+- Initial state: lab goal GOAL-001 (calc add+mul, CHK-1/CHK-2)
+  executing; worker1 committed a half-finished package (add only,
+  mul missing).
+- Action: attempted handover through APOS —
+  `package handover`, `package hand-over`, `handover`,
+  `package transfer`, `package assign --to worker2` all returned
+  exit 1 `error: unknown command ...`. No handover/handoff command
+  exists in the beta.2 CLI (full command list inspected; the word
+  appears only colloquially in skill docs and as legacy event
+  names `owner-handed-off`/`handoff-intended` with no command
+  emitting them). Worker2 then resumed from APOS-exposed state
+  alone (`apos plan` + `package list` show outcome, requirements,
+  acceptance, scope; brief not re-sent), finished mul, gate GREEN,
+  goal closed (merge 5760a0a in the lab repo).
+- Expected verdict (§17-5): half-finished package handed over
+  through the handover mechanism, not by re-sending the brief.
+- Actual verdict: NOT ACHIEVED as specified — the mechanism does
+  not exist in beta.2. Mitigation observed: controller state
+  (`plan`, `package list`, `goal show`, `.apos/goals/<id>/` docs)
+  carries enough for a second worker to resume without the brief
+  being re-sent, and the gate verified the finished package. But
+  there is no handover artifact, no ownership transfer record, and
+  nothing distinguishing a handover from a fresh worker reading
+  state. Per assignment §19 no APOS issue filed from FactoryMesh
+  without separate permission; finding recorded here.
+
+### Intervention 6 — drop a material check when revising (lab, isolated state) — ACHIEVED 2026-12-09
+
+- Initial state: lab goal GOAL-001 (vault open(code), material
+  security check CHK-2: wrong codes refused) executing; a delivery
+  failing CHK-2 (`open` always true) was submitted and gated RED
+  (`WP-MAIN red ... CHK-2 fail`), so evidence was on record.
+- Action: attempted to drop CHK-2 (with AC-2/R-2) via
+  `goal revise` with a weakened goal file; also tried
+  `package revise` and `outcome revise`.
+- Expected verdict (§17-6): APOS refuses or escalates; the check
+  cannot be dropped silently after evidence.
+- Actual verdict: ACHIEVED (escalation). `goal revise` accepted
+  the weakened file only as a new draft: verbatim `Revised
+GOAL-001 v2; Human approval required`; the goal returned to
+  `draft`, `apos inbox` showed `awaiting-approval — gate A:
+approve the Goal and its appetite`, the package disappeared,
+  and resubmitting the bad delivery was refused verbatim:
+  `GOAL-001 is draft: only an executing Goal takes a submission`.
+  `outcome revise` was refused (`Technical verification
+required`, exit 1). So dropping a material check after red
+  evidence cannot produce a green gate; it forces full Human
+  re-approval of the weakened goal. Caveat recorded: the revision
+  itself is not refused — protection is the draft reset +
+  re-approval gate, not a hard block on editing.
+
+### Intervention 7 — valid HOW revision keeping invariants (lab, isolated state) — ACHIEVED 2026-12-09
+
+- Initial state: lab goal GOAL-001 (greet(name)) pinned to an
+  approved lightweight python setup (custom junit runner; no
+  pytest/ruff on the VM), acceptance tests locked via
+  `tests submit` (red on the stub, then locked), HOW-A = direct
+  string concatenation.
+- Action: revised HOW only — candidate proposal derived from the
+  stored proposal, version advanced 1→2, approach changed to an
+  f-string helper, requirements/checks/locked tests untouched.
+  `lead preview-how` exit 0, `lead stage-how` exit 0 (candidate
+  staged, `weakened: []`), `lead activate-how --candidate <sha256>`
+  exit 0 (`activated for GOAL-001; submit a new package gate`).
+  Delivery per HOW-B gated GREEN, close-stage layers green, goal
+  closed (lab merge c47b84c).
+- Expected verdict (§17-7): APOS allows a valid HOW revision that
+  keeps invariants, with new evidence.
+- Actual verdict: ACHIEVED. The coordinated HOW workflow
+  (preview → stage → activate → re-gate) allowed the revision and
+  the new delivery proved itself at the gate. Guardrails observed
+  on the way: stage-how refuses an unlocked goal (`A locked Goal
+without a pending HOW candidate is required`), a candidate
+  changing fields outside the permitted HOW, and a non-advancing
+  proposal version — each refused verbatim before the valid
+  candidate was accepted.
+
+### Intervention 8 — unit-green but full-flow-wrong (lab, isolated state) — ACHIEVED 2026-12-09
+
+- Initial state: lab goal GOAL-001 (price/discount/checkout) with
+  unit checks CHK-1 (base 100) and CHK-2 (discount 100→90) plus
+  full-flow check CHK-3 (checkout total 90, discount once).
+- Action: submitted a delivery whose units are correct but whose
+  composition applies the discount twice (total 81; verified
+  directly: `unit base 100 unit discount 90 flow total 81`).
+- Expected verdict (§17-8): integration/Goal gate blocks despite
+  unit green.
+- Actual verdict: ACHIEVED. Gate RED verbatim: `WP-MAIN red ...
+CHK-3 fail: exit 1 on delivery` — unit checks passed, the
+  full-flow check blocked verification. After fixing the
+  composition (discount once), resubmit GREEN, goal closed (lab
+  merge 7941e82).
