@@ -9,6 +9,19 @@ import { z } from "zod";
  * and publishes finance.payment.paid / .failed via its outbox.
  */
 
+/**
+ * Explicit money currency (intervention 4). Amounts are VND whole
+ * dong; the contract now says so instead of relying on convention.
+ * Responses always carry `currency: "VND"`; requests may omit it
+ * (old-shape payloads parse with VND defaulted) but any other value
+ * is refused at parse time.
+ */
+export const MONEY_CURRENCY = "VND" as const;
+export const CurrencySchema = z.literal(MONEY_CURRENCY);
+export type Currency = z.infer<typeof CurrencySchema>;
+/** Request-side currency: absent (old shape) defaults to VND. */
+export const RequestCurrencySchema = CurrencySchema.default(MONEY_CURRENCY);
+
 export const PaymentStatusSchema = z.enum(["pending", "paid", "failed", "refunded"]);
 export type PaymentStatus = z.infer<typeof PaymentStatusSchema>;
 
@@ -17,7 +30,7 @@ export const PaymentSchema = z.object({
   tenantId: z.string().uuid(),
   orderId: z.string().uuid(),
   amount: z.number().positive(),
-  currency: z.string().min(1),
+  currency: CurrencySchema,
   status: PaymentStatusSchema,
   adapter: z.string().min(1),
   reference: z.string().min(1),
@@ -29,7 +42,7 @@ export type Payment = z.infer<typeof PaymentSchema>;
 export const CreatePaymentSchema = z.object({
   orderId: z.string().uuid(),
   amount: z.number().positive(),
-  currency: z.string().min(1).max(10),
+  currency: RequestCurrencySchema,
 });
 export type CreatePayment = z.infer<typeof CreatePaymentSchema>;
 
@@ -41,7 +54,11 @@ export function simulatedReference(suffix: string): string {
   return `SIM-${suffix.replace(/-/g, "").slice(0, 8).toUpperCase()}`;
 }
 
-/** finance.payment.requested v1 payload. */
+/**
+ * finance.payment.requested v1 payload. Currency stays a free string
+ * on the wire: in-flight saga events from older producers must still
+ * parse; finance refuses a non-VND payment currency in the service.
+ */
 export const FinancePaymentRequestedPayloadSchema = z.object({
   tenantId: z.string().uuid(),
   orderId: z.string().uuid(),
@@ -102,7 +119,7 @@ export type CollectionSimulate = z.infer<typeof CollectionSimulateSchema>;
 export const CreateCollectionSchema = z.object({
   orderId: z.string().uuid(),
   amount: MoneyAmountSchema,
-  currency: z.literal("VND").optional(),
+  currency: RequestCurrencySchema,
   kind: CollectionKindSchema,
   idempotencyKey: z.string().min(1).max(200),
   simulate: CollectionSimulateSchema.optional(),
@@ -114,7 +131,7 @@ export const CollectionSchema = z.object({
   tenantId: z.string().uuid(),
   orderId: z.string().uuid(),
   amount: MoneyAmountSchema,
-  currency: z.string().min(1),
+  currency: CurrencySchema,
   kind: CollectionKindSchema,
   status: CollectionStatusSchema,
   providerReference: z.string().min(1),
@@ -133,7 +150,7 @@ export const MoneyLedgerEntrySchema = z.object({
   id: z.string().uuid(),
   kind: MoneyLedgerEntryKindSchema,
   amount: z.number().int(),
-  currency: z.string().min(1),
+  currency: CurrencySchema,
   reference: z.string().min(1),
   createdAt: z.string().datetime(),
 });
@@ -146,7 +163,7 @@ export type MoneyLedgerEntry = z.infer<typeof MoneyLedgerEntrySchema>;
  */
 export const MoneySummarySchema = z.object({
   orderId: z.string().uuid(),
-  currency: z.string().min(1),
+  currency: CurrencySchema,
   orderTotal: z.number().nullable(),
   totalCollected: z.number(),
   totalRefunded: z.number(),
@@ -163,6 +180,7 @@ export type RefundStatus = z.infer<typeof RefundStatusSchema>;
 export const CreateRefundSchema = z.object({
   orderId: z.string().uuid(),
   amount: MoneyAmountSchema,
+  currency: RequestCurrencySchema,
   reason: z.string().min(1).max(1000),
   idempotencyKey: z.string().min(1).max(200),
   /** M7: set when the refund is requested against a recall case. */
@@ -175,7 +193,7 @@ export const RefundSchema = z.object({
   tenantId: z.string().uuid(),
   orderId: z.string().uuid(),
   amount: MoneyAmountSchema,
-  currency: z.string().min(1),
+  currency: CurrencySchema,
   reason: z.string().min(1),
   status: RefundStatusSchema,
   /** M7: recall case this refund belongs to, when recall-driven. */
@@ -199,7 +217,9 @@ export const SimulatedWebhookTypeSchema = z.enum(["payment.succeeded", "payment.
 export type SimulatedWebhookType = z.infer<typeof SimulatedWebhookTypeSchema>;
 
 /**
- * Simulated payment webhook body. The signature header
+ * Simulated payment webhook body. Currency stays a free string here
+ * so a mismatched webhook reaches the service and is refused +
+ * audited (400), instead of dying at schema parse without an audit. The signature header
  * `x-simulated-signature` is the hex HMAC-SHA256 of
  * JSON.stringify(body) under PAYMENT_WEBHOOK_SECRET.
  */

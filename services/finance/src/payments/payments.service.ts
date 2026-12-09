@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { HttpException, HttpStatus, Inject, Injectable } from "@nestjs/common";
 import {
   CreatePaymentSchema,
+  MONEY_CURRENCY,
   FinancePaymentRequestedPayloadSchema,
   SIMULATED_ADAPTER,
   simulatedReference,
@@ -42,7 +43,7 @@ function mapPayment(row: Row): Payment {
     tenantId: row["tenant_id"] as string,
     orderId: row["order_id"] as string,
     amount: toNum(row["amount"]),
-    currency: row["currency"] as string,
+    currency: MONEY_CURRENCY,
     status: row["status"] as Payment["status"],
     adapter: row["adapter"] as string,
     reference: row["reference"] as string,
@@ -122,6 +123,15 @@ export class PaymentsService {
       return null;
     }
     const event = parsed.data;
+    if (event.currency !== MONEY_CURRENCY) {
+      await this.publishPaymentFailed(
+        tenantId,
+        event.orderId,
+        event.correlationId,
+        `unsupported currency ${event.currency}: only ${MONEY_CURRENCY} is accepted`,
+      );
+      return null;
+    }
     return this.pay(tenantId, event.orderId, event.amount, event.currency, event.correlationId);
   }
 
