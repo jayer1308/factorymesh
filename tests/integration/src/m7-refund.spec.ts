@@ -1,8 +1,9 @@
 // M7 AC-6 — recall return + refund through the ledger (GOAL-011).
 //
-// Order 1 is collected in full, the recall is declared and one
-// affected unit returns into quarantine. A recall refund for one
-// unit stays pending and moves no money; after approval (owner =
+// Order 1 is confirmed through the saga, which collects it in full
+// (reserved is only reached after finance.payment.paid), the recall
+// is declared and one affected unit returns into quarantine. A
+// recall refund for one unit stays pending and moves no money; after approval (owner =
 // company_admin, M5 rule) net collected drops by exactly the refund.
 // A refund for an order with no affected serial is refused 409
 // RECALL_ORDER_NOT_AFFECTED, and approving a refund beyond the
@@ -12,7 +13,6 @@ import { bearer, expectStatus, T1 } from "./helpers.js";
 import { resolveM4Catalog } from "./m4-flow.js";
 import {
   buildRecallFixture,
-  createCollectionOk,
   createRecallRefund,
   createRecallRefundOk,
   createRecallReturnOk,
@@ -53,18 +53,21 @@ describe("m7-refund", () => {
       const order1Qty = fixture.order1.shippedA.length + fixture.order1.shippedB.length;
       const orderTotal = order1Qty * fixture.unitPrice;
 
-      // Collect order 1 in full.
-      await createCollectionOk(ownerAuth, {
-        orderId: fixture.order1.orderId,
-        amount: orderTotal,
-        kind: "collection",
-      });
+      // The confirm saga already collected order 1 in full:
+      // createReservedOrder only returns once the order is
+      // `reserved`, which happens after finance.payment.paid settles
+      // the whole total in the ledger. A manual collection here
+      // would (correctly) be refused 409 OVER_COLLECTION, so assert
+      // the saga-collected baseline exactly instead.
       const collected = await pollMoneySummary(
         ownerAuth,
         fixture.order1.orderId,
         (s) => s.totalCollected === orderTotal,
       );
+      expect(collected.totalCollected).toBe(orderTotal);
+      expect(collected.totalRefunded).toBe(0);
       expect(collected.netCollected).toBe(orderTotal);
+      expect(collected.outstandingDebt).toBe(0);
       expect(collected.refundableBalance).toBe(orderTotal);
 
       // Declare the recall and receive one affected unit back.
