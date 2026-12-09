@@ -1,6 +1,6 @@
 # GOAL-009 v1: Orders ship in multiple shipments with proof of delivery and shipped serials recorded; a failed delivery waits for an explicit decision with stock untouched; returns are physically received into quarantine and only re-enter usable stock after QC; deposits, partial collections, debt and approved refunds reconcile exactly in the money ledger; payment webhooks are signature-verified, amount/currency/object-checked and replay-proof; a simulator-timeout-after-accept reconciles before any replacement charge; concurrent refunds never exceed the refundable balance — end to end, per role, tenant-scoped and audited, VND whole dong.
 
-Status: executing
+Status: verified
 
 ```json
 {
