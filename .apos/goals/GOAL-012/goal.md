@@ -1,6 +1,6 @@
 # GOAL-012 v1: Money contracts carry an explicit currency VND field. Finance emits it in money responses and accepts it optionally in requests (rejecting any other currency); orders, the api-client and the web UI consume and display it. Payloads in the old shape (no currency) still parse with VND defaulted, so in-flight producers/consumers do not break. Stored amounts and history are unchanged.
 
-Status: approved
+Status: executing
 
 ```json
 {
