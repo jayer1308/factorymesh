@@ -230,9 +230,12 @@ services:
     profiles: ["core"]
     environment:
       DATABASE_URL: postgres://telemetry_user:${TELEMETRY_DB_PASSWORD:-telemetry-demo}@localhost:5432/telemetry_db
+      MQTT_URL: mqtt://localhost:1883
       PORT: "3005"
     depends_on:
       postgres:
+        condition: service_healthy
+      mosquitto:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:3005/health >/dev/null"]
@@ -310,7 +313,7 @@ services:
   mosquitto:
     <<: *host-service
     image: eclipse-mosquitto:2.0.23
-    profiles: ["iot"]
+    profiles: ["core", "iot"]
     command: mosquitto -c /mosquitto/config/mosquitto.conf
     volumes:
       - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro

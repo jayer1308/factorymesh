@@ -13,7 +13,10 @@
 // delivery/payment slice (GOAL-009: delivered shipment GH-000001 for
 // DH-002 with POD, return RT-000001 in quarantine, FM-01 quarantine
 // level 1 in KHO-01, a 4,500,000 VND deposit + ledger entry and a
-// pending 500,000 VND refund for DH-001). Plain node +
+// pending 500,000 VND refund for DH-001) plus the M6 IoT/maintenance
+// slice (GOAL-010: device sim-may-01 on MAY-01, threshold rule
+// TEMP-HIGH v1, readings seq 1..5 ending in a breach, device state at
+// seq 5 and open ticket BT-000001). Plain node +
 // `pg`, no other dependencies.
 // Deterministic + idempotent: every row is looked up by its unique key
 // first and only inserted when missing (or updated in place without
@@ -31,6 +34,7 @@
 //   MANUFACTURING_DATABASE_URL postgres://manufacturing_user:manufacturing-demo@localhost:5432/manufacturing_db
 //   PURCHASING_DATABASE_URL    postgres://purchasing_user:purchasing-demo@localhost:5432/purchasing_db
 //   FINANCE_DATABASE_URL       postgres://finance_user:finance-demo@localhost:5432/finance_db
+//   TELEMETRY_DATABASE_URL     postgres://telemetry_user:telemetry-demo@localhost:5432/telemetry_db
 //
 // Demo-only credentials and data. Never put real secrets here.
 //
@@ -202,6 +206,13 @@ const DATABASES = [
       "postgres://purchasing_user:purchasing-demo@localhost:5432/purchasing_db",
     ),
   },
+  {
+    key: "telemetry",
+    url: dbUrl(
+      "TELEMETRY_DATABASE_URL",
+      "postgres://telemetry_user:telemetry-demo@localhost:5432/telemetry_db",
+    ),
+  },
 ];
 
 function usage() {
@@ -214,19 +225,21 @@ function usage() {
       "purchasing slice (PRs, POs and receipts for FM-01) plus the M4\n" +
       "manufacturing slice (machines, seed lots, WO-000001) plus the M5\n" +
       "delivery/payment slice (GH-000001 delivered, RT-000001 quarantine,\n" +
-      "DH-001 deposit 4,500,000 + pending refund 500,000). Idempotent:\n" +
-      "safe to re-run.\n" +
+      "DH-001 deposit 4,500,000 + pending refund 500,000) plus the M6\n" +
+      "IoT/maintenance slice (device sim-may-01, rule TEMP-HIGH, ticket\n" +
+      "BT-000001). Idempotent: safe to re-run.\n" +
       "\n" +
       "  --dry-run   Validate arguments/env and print what would be seeded,\n" +
       "              without connecting to any database.\n" +
       "  --only=a,b  Seed only the named databases (platform, orders,\n" +
-      "              inventory, finance, manufacturing, purchasing). Default: all.\n" +
+      "              inventory, finance, manufacturing, purchasing,\n" +
+      "              telemetry). Default: all.\n" +
       "  --help      Show this help.\n" +
       "\n" +
       "Database URLs come from PLATFORM_DATABASE_URL, ORDERS_DATABASE_URL,\n" +
       "INVENTORY_DATABASE_URL, MANUFACTURING_DATABASE_URL and\n" +
-      "PURCHASING_DATABASE_URL, FINANCE_DATABASE_URL (defaults match the\n" +
-      "compose demo passwords).",
+      "PURCHASING_DATABASE_URL, FINANCE_DATABASE_URL and\n" +
+      "TELEMETRY_DATABASE_URL (defaults match the compose demo passwords).",
   );
 }
 
@@ -239,7 +252,15 @@ function parseArgs(argv) {
         .slice("--only=".length)
         .split(",")
         .map((s) => s.trim());
-      const known = ["platform", "orders", "inventory", "finance", "manufacturing", "purchasing"];
+      const known = [
+        "platform",
+        "orders",
+        "inventory",
+        "finance",
+        "manufacturing",
+        "purchasing",
+        "telemetry",
+      ];
       for (const key of opts.only) {
         if (!known.includes(key)) {
           console.error(`Unknown database in --only: ${key} (expected one of ${known.join(", ")})`);
@@ -596,6 +617,100 @@ function deliveryPlan() {
     collection: { ...DELIVERY.collection },
     ledgerEntry: { ...DELIVERY.ledgerEntry },
     refund: { ...DELIVERY.refund },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// M6 IoT/maintenance slice (GOAL-010).
+//
+// Device sim-may-01 on machine MAY-01 (T1) with threshold rule
+// TEMP-HIGH v1 (temperature > 80, effective long before the readings),
+// five readings seq 1..5 whose last temperature (86) breaches the
+// rule, device state pinned at seq 5, and the resulting open
+// maintenance ticket BT-000001 (one breach). The ticket code counter
+// is advanced past 1 (GREATEST, never rewound) and the duplicates
+// counter starts at 0. The telemetry tables land with the M6
+// migration: every part is seeded only when its table exists and
+// skipped with a log line on a pre-M6 database (older check scripts
+// seed against a telemetry DB that has no M6 tables yet), like the
+// M2-M5 slices. Column names follow the M6 contracts in snake_case;
+// the seeder introspects information_schema (names AND types, since a
+// device_id column may be the text device id or a uuid FK) and only
+// writes columns that exist. Unlike the reset-to-baseline slices,
+// telemetry rows are insert-if-missing only: re-seeding a live stack
+// must never regress device state, reopen a resolved ticket or zero
+// the duplicates count.
+// ---------------------------------------------------------------------------
+const TELEMETRY = {
+  tenantId: T1,
+  device: {
+    deviceId: "sim-may-01",
+    machineCode: "MAY-01",
+    name: "Cảm biến máy MAY-01",
+    createdAt: "2026-12-09T07:00:00.000Z",
+  },
+  rule: {
+    code: "TEMP-HIGH",
+    name: "Nhiệt độ cao",
+    metric: "temperature",
+    operator: ">",
+    threshold: 80,
+    version: 1,
+    effectiveFrom: "2026-01-01T00:00:00.000Z",
+  },
+  // seq, temperature, measuredAt (receivedAt = measuredAt + 2s).
+  readings: [
+    { seq: 1, temperature: 62, measuredAt: "2026-12-09T08:00:00.000Z" },
+    { seq: 2, temperature: 65, measuredAt: "2026-12-09T08:01:00.000Z" },
+    { seq: 3, temperature: 68, measuredAt: "2026-12-09T08:02:00.000Z" },
+    { seq: 4, temperature: 74, measuredAt: "2026-12-09T08:03:00.000Z" },
+    { seq: 5, temperature: 86, measuredAt: "2026-12-09T08:04:00.000Z" },
+  ],
+  ticket: {
+    code: "BT-000001",
+    status: "open",
+    title: "Nhiệt độ máy MAY-01 vượt ngưỡng",
+    breachCount: 1,
+  },
+  // Per-tenant code/stat counters (GREATEST upsert, never rewound).
+  counters: [
+    { name: "ticket", atLeast: 1 },
+    { name: "duplicates", atLeast: 0 },
+  ],
+};
+
+/** Structured telemetry plan (pure: shared by dry-run, seeders, tests). */
+function telemetryPlan() {
+  const readings = TELEMETRY.readings.map((r) => ({
+    seq: r.seq,
+    temperature: r.temperature,
+    status: "running",
+    counter: r.seq,
+    measuredAt: r.measuredAt,
+    receivedAt: new Date(Date.parse(r.measuredAt) + 2000).toISOString(),
+  }));
+  const last = readings[readings.length - 1];
+  return {
+    tenantId: TELEMETRY.tenantId,
+    device: { ...TELEMETRY.device },
+    rule: { ...TELEMETRY.rule },
+    readings,
+    deviceState: { ...last },
+    ticket: {
+      ...TELEMETRY.ticket,
+      deviceId: TELEMETRY.device.deviceId,
+      machineCode: TELEMETRY.device.machineCode,
+      ruleCode: TELEMETRY.rule.code,
+      ruleVersion: TELEMETRY.rule.version,
+      metric: TELEMETRY.rule.metric,
+      operator: TELEMETRY.rule.operator,
+      threshold: TELEMETRY.rule.threshold,
+      firstBreachAt: last.measuredAt,
+      lastBreachAt: last.measuredAt,
+      maxValue: last.temperature,
+    },
+    counters: TELEMETRY.counters.map((c) => ({ ...c })),
+    duplicates: 0,
   };
 }
 
@@ -2059,6 +2174,377 @@ async function seedFinance(client, Client) {
   return "seeded";
 }
 
+// ---------------------------------------------------------------------------
+// M6 telemetry seeders (GOAL-010). Same guard pattern as M4/M5: each
+// table is seeded only when it exists (information_schema), so seeding
+// a pre-M6 telemetry database (outbox only) skips this slice instead
+// of failing. Rows are insert-if-missing by their unique key, so
+// running the seed twice yields exactly one device/rule/state/ticket
+// and five readings, and a live stack is never regressed.
+// ---------------------------------------------------------------------------
+
+/** First existing table from `candidates`, with column names + types. */
+async function tableInfo(client, candidates) {
+  for (const table of candidates) {
+    const res = await client.query(
+      "SELECT c.column_name, c.data_type FROM information_schema.columns c " +
+        "JOIN information_schema.tables t ON t.table_schema = c.table_schema " +
+        "AND t.table_name = c.table_name AND t.table_type = 'BASE TABLE' " +
+        "WHERE c.table_schema = 'public' AND c.table_name = $1",
+      [table],
+    );
+    if (res.rows.length > 0) {
+      return {
+        table,
+        columns: new Set(res.rows.map((r) => r.column_name)),
+        types: new Map(res.rows.map((r) => [r.column_name, r.data_type])),
+      };
+    }
+  }
+  return null;
+}
+
+/** First candidate column that exists on the table, or null. */
+function pickColumn(info, candidates) {
+  return candidates.find((col) => info.columns.has(col)) ?? null;
+}
+
+/**
+ * Lookup-first insert: return the existing row for `keyColumns`
+ * untouched, otherwise insert `values` (only columns that exist) and
+ * return the new row. Unlike upsertAdaptive this never updates, so
+ * live telemetry state/tickets survive a reseed.
+ */
+async function insertIfMissing(client, info, keyColumns, values) {
+  const entries = Object.entries(values).filter(([col]) => info.columns.has(col));
+  const where = keyColumns.map((col, i) => `${col} = $${i + 1}`).join(" AND ");
+  const keyParams = keyColumns.map((col) => values[col]);
+  const found = await client.query(`SELECT * FROM ${info.table} WHERE ${where}`, keyParams);
+  if (found.rows.length > 0) return found.rows[0];
+  const cols = entries.map(([col]) => col);
+  const placeholders = entries.map((_, i) => `$${i + 1}`).join(", ");
+  await client.query(
+    `INSERT INTO ${info.table} (${cols.join(", ")}) VALUES (${placeholders})`,
+    entries.map(([, v]) => v),
+  );
+  const again = await client.query(`SELECT * FROM ${info.table} WHERE ${where}`, keyParams);
+  return again.rows[0] ?? null;
+}
+
+/**
+ * The device-reference column/value for a telemetry table: a uuid
+ * device_id is an FK to the device row, a text one carries the
+ * device id itself (the M6 contract shape).
+ */
+function deviceRef(info, planned, deviceRowId) {
+  const column = pickColumn(info, ["device_id", "device_code"]);
+  if (!column) return null;
+  const value =
+    column === "device_id" && info.types.get(column) === "uuid"
+      ? deviceRowId
+      : planned.device.deviceId;
+  return { column, value };
+}
+
+async function seedTelemetry(client) {
+  const planned = telemetryPlan();
+  const devices = await tableInfo(client, ["devices", "telemetry_devices", "device_registry"]);
+  const rules = await tableInfo(client, [
+    "threshold_rules",
+    "alert_rules",
+    "telemetry_threshold_rules",
+  ]);
+  const readings = await tableInfo(client, ["readings", "telemetry_readings", "device_readings"]);
+  const state = await tableInfo(client, ["device_state", "device_states", "current_device_state"]);
+  const tickets = await tableInfo(client, ["tickets", "maintenance_tickets"]);
+  if (!devices && !rules && !readings && !state && !tickets) {
+    console.log("  telemetry: M6 tables not present (pre-M6 DB) — skipping telemetry slice");
+    return "skipped";
+  }
+
+  let deviceRowId = deterministicUuid(
+    `telemetry-device:${planned.tenantId}:${planned.device.deviceId}`,
+  );
+  const deviceColumn = devices ? pickColumn(devices, ["device_id", "device_code", "code"]) : null;
+  if (!devices || !devices.columns.has("tenant_id") || !deviceColumn) {
+    console.log("  telemetry: devices table/columns not present — skipping device sim-may-01");
+  } else {
+    const row = await insertIfMissing(client, devices, ["tenant_id", deviceColumn], {
+      id: deviceRowId,
+      tenant_id: planned.tenantId,
+      device_id: planned.device.deviceId,
+      device_code: planned.device.deviceId,
+      code: planned.device.deviceId,
+      machine_code: planned.device.machineCode,
+      machine_id: planned.device.machineCode,
+      name: planned.device.name,
+      display_name: planned.device.name,
+      created_at: planned.device.createdAt,
+      updated_at: planned.device.createdAt,
+    });
+    if (row?.id) deviceRowId = row.id;
+  }
+
+  let ruleRowId = deterministicUuid(
+    `threshold-rule:${planned.tenantId}:${planned.rule.code}:v${planned.rule.version}`,
+  );
+  if (!rules || !rules.columns.has("tenant_id") || !rules.columns.has("code")) {
+    console.log("  telemetry: threshold rules table/columns not present — skipping TEMP-HIGH");
+  } else {
+    const versionColumn = pickColumn(rules, ["version", "rule_version"]);
+    const keyColumns = versionColumn ? ["tenant_id", "code", versionColumn] : ["tenant_id", "code"];
+    const row = await insertIfMissing(client, rules, keyColumns, {
+      id: ruleRowId,
+      tenant_id: planned.tenantId,
+      code: planned.rule.code,
+      name: planned.rule.name,
+      metric: planned.rule.metric,
+      metric_name: planned.rule.metric,
+      operator: planned.rule.operator,
+      comparison_operator: planned.rule.operator,
+      comparison: planned.rule.operator,
+      threshold: planned.rule.threshold,
+      threshold_value: planned.rule.threshold,
+      value: planned.rule.threshold,
+      limit_value: planned.rule.threshold,
+      version: planned.rule.version,
+      rule_version: planned.rule.version,
+      effective_from: planned.rule.effectiveFrom,
+      effective_at: planned.rule.effectiveFrom,
+      valid_from: planned.rule.effectiveFrom,
+      created_at: planned.rule.effectiveFrom,
+      updated_at: planned.rule.effectiveFrom,
+    });
+    if (row?.id) ruleRowId = row.id;
+  }
+
+  const readingValues = (reading) => ({
+    tenant_id: planned.tenantId,
+    device_code: planned.device.deviceId,
+    machine_code: planned.device.machineCode,
+    seq: reading.seq,
+    sequence: reading.seq,
+    sequence_number: reading.seq,
+    status: reading.status,
+    state: reading.status,
+    temperature: reading.temperature,
+    temperature_c: reading.temperature,
+    value: reading.temperature,
+    counter: reading.counter,
+    production_counter: reading.counter,
+    counter_value: reading.counter,
+    measured_at: reading.measuredAt,
+    measured_time: reading.measuredAt,
+    received_at: reading.receivedAt,
+    received_time: reading.receivedAt,
+    ingested_at: reading.receivedAt,
+    topic: `factorymesh/${planned.tenantId}/devices/${planned.device.deviceId}/telemetry`,
+    payload: JSON.stringify({
+      deviceId: planned.device.deviceId,
+      tenantId: planned.tenantId,
+      machineCode: planned.device.machineCode,
+      seq: reading.seq,
+      measuredAt: reading.measuredAt,
+      status: reading.status,
+      temperature: reading.temperature,
+      counter: reading.counter,
+    }),
+    created_at: reading.receivedAt,
+    updated_at: reading.receivedAt,
+  });
+
+  const readingsRef = readings ? deviceRef(readings, planned, deviceRowId) : null;
+  const seqColumn = readings ? pickColumn(readings, ["seq", "sequence", "sequence_number"]) : null;
+  if (!readings || !readings.columns.has("tenant_id") || !readingsRef || !seqColumn) {
+    console.log("  telemetry: readings table/columns not present — skipping seed readings");
+  } else {
+    for (const reading of planned.readings) {
+      await insertIfMissing(client, readings, ["tenant_id", readingsRef.column, seqColumn], {
+        id: deterministicUuid(
+          `telemetry-reading:${planned.tenantId}:${planned.device.deviceId}:${reading.seq}`,
+        ),
+        ...readingValues(reading),
+        [readingsRef.column]: readingsRef.value,
+      });
+    }
+  }
+
+  const stateRef = state ? deviceRef(state, planned, deviceRowId) : null;
+  if (!state || !state.columns.has("tenant_id") || !stateRef) {
+    console.log("  telemetry: device_state table/columns not present — skipping device state");
+  } else {
+    await insertIfMissing(client, state, ["tenant_id", stateRef.column], {
+      id: deterministicUuid(`device-state:${planned.tenantId}:${planned.device.deviceId}`),
+      ...readingValues(planned.deviceState),
+      [stateRef.column]: stateRef.value,
+      last_seen_at: planned.deviceState.receivedAt,
+      last_received_at: planned.deviceState.receivedAt,
+      duplicates: planned.duplicates,
+      duplicate_count: planned.duplicates,
+      duplicates_count: planned.duplicates,
+      quarantined: 0,
+      quarantine_count: 0,
+    });
+  }
+
+  const ticketRef = tickets ? deviceRef(tickets, planned, deviceRowId) : null;
+  if (!tickets || !tickets.columns.has("tenant_id") || !tickets.columns.has("code")) {
+    console.log("  telemetry: tickets table/columns not present — skipping BT-000001");
+  } else {
+    const t = planned.ticket;
+    await insertIfMissing(client, tickets, ["tenant_id", "code"], {
+      id: deterministicUuid(`maintenance-ticket:${planned.tenantId}:${t.code}`),
+      tenant_id: planned.tenantId,
+      code: t.code,
+      ...(ticketRef ? { [ticketRef.column]: ticketRef.value } : {}),
+      device_code: t.deviceId,
+      machine_code: t.machineCode,
+      rule_code: t.ruleCode,
+      rule_id: ruleRowId,
+      threshold_rule_id: ruleRowId,
+      rule_version: t.ruleVersion,
+      version: t.ruleVersion,
+      metric: t.metric,
+      metric_name: t.metric,
+      operator: t.operator,
+      comparison_operator: t.operator,
+      threshold: t.threshold,
+      threshold_value: t.threshold,
+      status: t.status,
+      title: t.title,
+      name: t.title,
+      description: t.title,
+      reason: t.title,
+      first_breach_at: t.firstBreachAt,
+      first_breached_at: t.firstBreachAt,
+      breach_started_at: t.firstBreachAt,
+      last_breach_at: t.lastBreachAt,
+      last_breached_at: t.lastBreachAt,
+      breach_count: t.breachCount,
+      breaches: t.breachCount,
+      max_value: t.maxValue,
+      peak_value: t.maxValue,
+      max_temperature: t.maxValue,
+      breach_value: t.maxValue,
+      resolved_at: null,
+      resolved_by: null,
+      resolution_note: null,
+      closed_at: null,
+      closed_by: null,
+      close_note: null,
+      created_at: t.firstBreachAt,
+      updated_at: t.lastBreachAt,
+    });
+  }
+
+  // Ticket code counter past BT-000001 + duplicates at 0 (GREATEST
+  // upsert: a live counter is never rewound by a reseed).
+  for (const counter of planned.counters) {
+    await advanceCounter(client, planned.tenantId, counter.name, counter.atLeast);
+  }
+  // If ingestion stats live in their own table, seed the tenant row
+  // (insert-if-missing: never zero a live duplicates count).
+  const stats = await tableInfo(client, ["telemetry_stats", "ingestion_stats", "device_stats"]);
+  if (stats?.columns.has("tenant_id") && stats.columns.has("duplicates")) {
+    await insertIfMissing(client, stats, ["tenant_id"], {
+      id: deterministicUuid(`telemetry-stats:${planned.tenantId}`),
+      tenant_id: planned.tenantId,
+      duplicates: planned.duplicates,
+      duplicate_count: planned.duplicates,
+      quarantined: 0,
+      quarantine_count: 0,
+      created_at: planned.device.createdAt,
+      updated_at: planned.device.createdAt,
+    });
+  }
+  return "seeded";
+}
+
+// Presence-based verification for the seeded telemetry slice (assert
+// the SEEDED rows exist, never exact table totals; pre-M6 tables skip).
+async function verifyTelemetryCounts(client) {
+  const planned = telemetryPlan();
+  const countWhere = async (info, conditions) => {
+    const entries = Object.entries(conditions).filter(([col]) => info.columns.has(col));
+    const where = entries.map(([col], i) => `${col} = $${i + 1}`).join(" AND ");
+    const res = await client.query(
+      `SELECT COUNT(*) AS count FROM ${info.table} WHERE ${where}`,
+      entries.map(([, v]) => v),
+    );
+    return Number(res.rows[0].count);
+  };
+  const mustBe = (actual, expected, what) => {
+    if (actual !== expected) {
+      throw new Error(`seed verification failed: expected ${expected} ${what}, got ${actual}`);
+    }
+  };
+  const devices = await tableInfo(client, ["devices", "telemetry_devices", "device_registry"]);
+  const deviceColumn = devices ? pickColumn(devices, ["device_id", "device_code", "code"]) : null;
+  let deviceRowId = deterministicUuid(
+    `telemetry-device:${planned.tenantId}:${planned.device.deviceId}`,
+  );
+  if (devices?.columns.has("tenant_id") && deviceColumn) {
+    const count = await countWhere(devices, {
+      tenant_id: planned.tenantId,
+      [deviceColumn]: planned.device.deviceId,
+    });
+    console.log(`  telemetry: devices=${count}`);
+    mustBe(count, 1, "seeded device sim-may-01");
+    const res = await client.query(
+      `SELECT * FROM ${devices.table} WHERE tenant_id = $1 AND ${deviceColumn} = $2`,
+      [planned.tenantId, planned.device.deviceId],
+    );
+    if (res.rows[0]?.id) deviceRowId = res.rows[0].id;
+  }
+  const rules = await tableInfo(client, [
+    "threshold_rules",
+    "alert_rules",
+    "telemetry_threshold_rules",
+  ]);
+  if (rules?.columns.has("tenant_id") && rules.columns.has("code")) {
+    const versionColumn = pickColumn(rules, ["version", "rule_version"]);
+    const count = await countWhere(rules, {
+      tenant_id: planned.tenantId,
+      code: planned.rule.code,
+      ...(versionColumn ? { [versionColumn]: planned.rule.version } : {}),
+    });
+    console.log(`  telemetry: threshold_rules=${count}`);
+    mustBe(count, 1, "seeded threshold rule TEMP-HIGH v1");
+  }
+  const readings = await tableInfo(client, ["readings", "telemetry_readings", "device_readings"]);
+  const readingsRef = readings ? deviceRef(readings, planned, deviceRowId) : null;
+  const seqColumn = readings ? pickColumn(readings, ["seq", "sequence", "sequence_number"]) : null;
+  if (readings?.columns.has("tenant_id") && readingsRef && seqColumn) {
+    const res = await client.query(
+      `SELECT COUNT(*) AS count FROM ${readings.table} ` +
+        `WHERE tenant_id = $1 AND ${readingsRef.column} = $2 AND ${seqColumn} BETWEEN 1 AND 5`,
+      [planned.tenantId, readingsRef.value],
+    );
+    const count = Number(res.rows[0].count);
+    console.log(`  telemetry: readings=${count}`);
+    mustBe(count, planned.readings.length, "seeded readings seq 1..5 for sim-may-01");
+  }
+  const state = await tableInfo(client, ["device_state", "device_states", "current_device_state"]);
+  const stateRef = state ? deviceRef(state, planned, deviceRowId) : null;
+  if (state?.columns.has("tenant_id") && stateRef) {
+    const count = await countWhere(state, {
+      tenant_id: planned.tenantId,
+      [stateRef.column]: stateRef.value,
+    });
+    console.log(`  telemetry: device_state=${count}`);
+    mustBe(count, 1, "seeded device state for sim-may-01");
+  }
+  const tickets = await tableInfo(client, ["tickets", "maintenance_tickets"]);
+  if (tickets?.columns.has("tenant_id") && tickets.columns.has("code")) {
+    const count = await countWhere(tickets, {
+      tenant_id: planned.tenantId,
+      code: planned.ticket.code,
+    });
+    console.log(`  telemetry: maintenance_tickets=${count}`);
+    mustBe(count, 1, "seeded maintenance ticket BT-000001");
+  }
+}
+
 // Presence-based verification for the seeded purchasing slice (same
 // rule as verifySalesCounts: assert the SEEDED rows exist, never exact
 // table totals).
@@ -2426,6 +2912,19 @@ async function main() {
     console.log(
       `  finance DH-001: deposit ${delivery.collection.amount} VND (order total snapshot ${delivery.collection.orderTotalSnapshot}), ledger +${delivery.ledgerEntry.amount}, pending refund ${delivery.refund.amount} VND`,
     );
+    const telemetry = telemetryPlan();
+    console.log(
+      `  telemetry device: ${telemetry.device.deviceId} on ${telemetry.device.machineCode} (${telemetry.device.name})`,
+    );
+    console.log(
+      `  telemetry rule: ${telemetry.rule.code} v${telemetry.rule.version} ${telemetry.rule.metric} ${telemetry.rule.operator} ${telemetry.rule.threshold} effective ${telemetry.rule.effectiveFrom}`,
+    );
+    console.log(
+      `  telemetry readings: seq 1..${telemetry.readings.length} temps ${telemetry.readings.map((r) => r.temperature).join(", ")} (last breaches), device state at seq ${telemetry.deviceState.seq}, duplicates ${telemetry.duplicates}`,
+    );
+    console.log(
+      `  telemetry ticket: ${telemetry.ticket.code} ${telemetry.ticket.status} for ${telemetry.ticket.deviceId}/${telemetry.ticket.machineCode} (${telemetry.ticket.ruleCode} v${telemetry.ticket.ruleVersion}, max ${telemetry.ticket.maxValue})`,
+    );
     for (const db of DATABASES) {
       const masked = db.url.replace(/:\/\/[^@]+@/, "://***@");
       console.log(`  ${db.key}: ${masked}`);
@@ -2441,6 +2940,7 @@ async function main() {
     finance: (client) => seedFinance(client, Client),
     manufacturing: (client) => seedManufacturing(client, Client),
     purchasing: (client) => seedPurchasing(client, Client),
+    telemetry: (client) => seedTelemetry(client),
   };
   let Client;
   try {
@@ -2451,6 +2951,7 @@ async function main() {
   }
   let purchasingSlice = "seeded";
   let financeSlice = "seeded";
+  let telemetrySlice = "seeded";
   for (const db of DATABASES) {
     if (opts.only && !opts.only.includes(db.key)) continue;
     const client = new Client({ connectionString: db.url });
@@ -2477,6 +2978,16 @@ async function main() {
         financeSlice = "skipped";
         continue;
       }
+      // Same rule for telemetry: the seed never connected to it before
+      // M6, so an unreachable telemetry DB warns instead of failing
+      // (older check scripts seed without the M6 stack).
+      if (db.key === "telemetry") {
+        console.log(
+          `  telemetry: database unreachable (${db.url.replace(/:\/\/[^@]+@/, "://***@")}) — skipping telemetry slice (pre-M6 stack?)`,
+        );
+        telemetrySlice = "skipped";
+        continue;
+      }
       console.error(
         `Cannot connect to ${db.key} database (${db.url.replace(/:\/\/[^@]+@/, "://***@")}): ${err.message}`,
       );
@@ -2490,6 +3001,9 @@ async function main() {
       }
       if (db.key === "finance" && seederResult === "skipped") {
         financeSlice = "skipped";
+      }
+      if (db.key === "telemetry" && seederResult === "skipped") {
+        telemetrySlice = "skipped";
       }
       await verifyCounts(client, db.key);
       if (db.key === "orders") {
@@ -2509,6 +3023,9 @@ async function main() {
       if (db.key === "purchasing") {
         await verifyPurchasingCounts(client);
       }
+      if (db.key === "telemetry") {
+        await verifyTelemetryCounts(client);
+      }
     } catch (err) {
       console.error(`Seeding ${db.key} failed: ${err.message}`);
       process.exit(1);
@@ -2517,13 +3034,21 @@ async function main() {
     }
   }
   console.log(
-    `PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present, sales slice seeded, purchasing slice ${purchasingSlice}, finance slice ${financeSlice}, manufacturing slice seeded where M4 tables exist, delivery slice seeded where M5 tables exist)`,
+    `PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present, sales slice seeded, purchasing slice ${purchasingSlice}, finance slice ${financeSlice}, manufacturing slice seeded where M4 tables exist, delivery slice seeded where M5 tables exist, telemetry slice ${telemetrySlice})`,
   );
 }
 
 // Exported for unit tests (scripts/seed-demo.test.mjs). Importing this
 // module must NOT run the seed — main() only runs when invoked directly.
-export { deliveryPlan, deterministicUuid, manufacturingPlan, plan, purchasingPlan, salesPlan };
+export {
+  deliveryPlan,
+  deterministicUuid,
+  manufacturingPlan,
+  plan,
+  purchasingPlan,
+  salesPlan,
+  telemetryPlan,
+};
 
 const invokedAsMain =
   process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);

@@ -7,6 +7,7 @@ import {
   KNOWN_EVENT_TYPES,
   ORDERS_EVENTS_QUEUE,
   SHARED_EVENTS_QUEUE,
+  TELEMETRY_EVENTS_QUEUE,
   queueForEventType,
 } from "./saga.js";
 
@@ -24,6 +25,7 @@ describe("queueForEventType", () => {
       INVENTORY_EVENTS_QUEUE,
       FINANCE_EVENTS_QUEUE,
       BFF_EVENTS_QUEUE,
+      TELEMETRY_EVENTS_QUEUE,
     ]);
     for (const type of KNOWN_EVENT_TYPES) {
       const queue = queueForEventType(type);
@@ -43,6 +45,10 @@ describe("queueForEventType", () => {
     expect(queueForEventType("finance.payment.failed")).toBe(ORDERS_EVENTS_QUEUE);
     expect(queueForEventType("platform.member.revoked")).toBe(BFF_EVENTS_QUEUE);
     expect(queueForEventType("platform.member.role_changed")).toBe(BFF_EVENTS_QUEUE);
+    // Telemetry audit events (M6) route to the telemetry queue; no
+    // consumer/relay yet, but they must not fall back to shared.
+    expect(queueForEventType("telemetry.ticket_created")).toBe(TELEMETRY_EVENTS_QUEUE);
+    expect(queueForEventType("telemetry.device_registered")).toBe(TELEMETRY_EVENTS_QUEUE);
   });
 
   it("falls back to the shared queue for types with no handler", () => {

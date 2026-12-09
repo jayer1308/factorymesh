@@ -1,18 +1,25 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "pg";
 
+/** Apply every drizzle/*.sql migration in filename order (idempotent SQL). */
 async function main(): Promise<void> {
   const url = process.env.DATABASE_URL;
   if (!url) {
     console.error("DATABASE_URL is not set");
     process.exit(1);
   }
-  const sql = readFileSync(join(__dirname, "..", "drizzle", "0001_init.sql"), "utf8");
+  const dir = join(__dirname, "..", "drizzle");
+  const files = readdirSync(dir)
+    .filter((name) => name.endsWith(".sql"))
+    .sort();
   const client = new Client({ connectionString: url });
   await client.connect();
   try {
-    await client.query(sql);
+    for (const file of files) {
+      await client.query(readFileSync(join(dir, file), "utf8"));
+      console.log(`applied ${file}`);
+    }
     console.log("OK");
   } finally {
     await client.end();

@@ -4,7 +4,14 @@
 // main() behind an invoked-as-script check.)
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { deliveryPlan, deterministicUuid, plan, purchasingPlan, salesPlan } from "./seed-demo.mjs";
+import {
+  deliveryPlan,
+  deterministicUuid,
+  plan,
+  purchasingPlan,
+  salesPlan,
+  telemetryPlan,
+} from "./seed-demo.mjs";
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -264,5 +271,70 @@ describe("deliveryPlan (M5 slice)", () => {
       delivery.refund.idempotencyKey,
     ];
     assert.equal(new Set(keys).size, 3);
+  });
+});
+
+describe("telemetryPlan (M6 slice)", () => {
+  it("plans device sim-may-01 on MAY-01 and rule TEMP-HIGH v1 (temperature > 80)", () => {
+    const telemetry = telemetryPlan();
+    assert.equal(telemetry.tenantId, "10000000-0000-4000-8000-000000000001");
+    assert.equal(telemetry.device.deviceId, "sim-may-01");
+    assert.equal(telemetry.device.machineCode, "MAY-01");
+    assert.equal(telemetry.device.name, "Cảm biến máy MAY-01");
+    assert.deepEqual(
+      {
+        code: telemetry.rule.code,
+        metric: telemetry.rule.metric,
+        operator: telemetry.rule.operator,
+        threshold: telemetry.rule.threshold,
+        version: telemetry.rule.version,
+      },
+      { code: "TEMP-HIGH", metric: "temperature", operator: ">", threshold: 80, version: 1 },
+    );
+    // Effective before every seeded reading, so evaluation picks v1.
+    assert.ok(telemetry.rule.effectiveFrom < telemetry.readings[0].measuredAt);
+  });
+
+  it("plans readings seq 1..5 below threshold then one breach; state at seq 5", () => {
+    const telemetry = telemetryPlan();
+    assert.deepEqual(
+      telemetry.readings.map((r) => r.seq),
+      [1, 2, 3, 4, 5],
+    );
+    for (const reading of telemetry.readings.slice(0, 4)) {
+      assert.ok(reading.temperature <= telemetry.rule.threshold);
+    }
+    const last = telemetry.readings[4];
+    assert.ok(last.temperature > telemetry.rule.threshold);
+    // Measured times increase; received is measured + 2s; counter monotonic.
+    for (let i = 1; i < telemetry.readings.length; i++) {
+      assert.ok(telemetry.readings[i].measuredAt > telemetry.readings[i - 1].measuredAt);
+      assert.ok(telemetry.readings[i].counter >= telemetry.readings[i - 1].counter);
+    }
+    for (const reading of telemetry.readings) {
+      assert.equal(Date.parse(reading.receivedAt) - Date.parse(reading.measuredAt), 2000);
+      assert.equal(reading.status, "running");
+    }
+    assert.deepEqual(telemetry.deviceState, last);
+    assert.equal(telemetry.duplicates, 0);
+  });
+
+  it("plans open ticket BT-000001 for the breach and counters past 1 / duplicates 0", () => {
+    const telemetry = telemetryPlan();
+    const last = telemetry.readings[telemetry.readings.length - 1];
+    assert.equal(telemetry.ticket.code, "BT-000001");
+    assert.equal(telemetry.ticket.status, "open");
+    assert.equal(telemetry.ticket.deviceId, "sim-may-01");
+    assert.equal(telemetry.ticket.machineCode, "MAY-01");
+    assert.equal(telemetry.ticket.ruleCode, "TEMP-HIGH");
+    assert.equal(telemetry.ticket.ruleVersion, 1);
+    assert.equal(telemetry.ticket.threshold, 80);
+    assert.equal(telemetry.ticket.firstBreachAt, last.measuredAt);
+    assert.equal(telemetry.ticket.lastBreachAt, last.measuredAt);
+    assert.equal(telemetry.ticket.breachCount, 1);
+    assert.equal(telemetry.ticket.maxValue, last.temperature);
+    const counters = Object.fromEntries(telemetry.counters.map((c) => [c.name, c.atLeast]));
+    assert.equal(counters.ticket, 1);
+    assert.equal(counters.duplicates, 0);
   });
 });
