@@ -1,6 +1,6 @@
 # GOAL-006 v1: A receipt above the ordered quantity but within an approved, versioned tolerance policy, supplied with a reason, is accepted with the full quantity entering QC-hold and the over-quantity, reason and policy version recorded and audited; beyond the tolerance, or without a reason, it is refused with 400 and creates no stock.
 
-Status: approved
+Status: executing
 
 ```json
 {
