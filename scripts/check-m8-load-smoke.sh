@@ -102,7 +102,11 @@ PY
 export LOAD_PASSWORD
 
 echo "== API load smoke: 10 VU x 60s (warm-up 10s), 60/25/15 mix =="
-docker compose -f "$COMPOSE_FILE" --profile load run --rm -T \
+# --user 0: gate checks run in an isolated worktree under /tmp,
+# whose default ACL makes the bind-mounted /scripts unreadable
+# to the k6 image user (stat permission denied, CHK-7 gate RED).
+# Root in the throwaway smoke container only reads the scripts.
+docker compose -f "$COMPOSE_FILE" --profile load run --rm -T --user 0 \
   -e LOAD_PROFILE=smoke -e VUS=10 -e DURATION_SECONDS=60 -e WARMUP_SECONDS=10 \
   -e LOAD_PASSWORD -e TENANT_ID="$TENANT_ID" \
   k6 run /scripts/api-load.js 2>&1 | tee "$OUT_DIR/api.log"
@@ -133,7 +137,7 @@ pnpm --filter @factorymesh/telemetry run simulator -- \
   --seconds 20 --interval-ms 1000 --seed 42 --start-seq "$START_SEQ" \
   >"$OUT_DIR/simulator.log" 2>&1 &
 SIM_PID=$!
-docker compose -f "$COMPOSE_FILE" --profile load run --rm -T \
+docker compose -f "$COMPOSE_FILE" --profile load run --rm -T --user 0 \
   -e LOAD_PROFILE=smoke -e DEVICES=5 -e DURATION_SECONDS=20 \
   -e LOAD_PASSWORD -e TENANT_ID="$TENANT_ID" \
   k6 run /scripts/iot-load.js 2>&1 | tee "$OUT_DIR/iot.log"

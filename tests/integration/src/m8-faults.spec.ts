@@ -685,7 +685,14 @@ describe("m8-faults", () => {
           });
           let client = await connectMqtt();
           try {
-            await publishReading(client, reading(1, new Date()));
+            // Story timeline (compressed like M6): seq 1 is the last
+            // pre-offline reading, measured at the start of the
+            // 10-minute offline window; seq 2-11 are buffered during
+            // it and backfilled on reconnect; seq 12 is live again.
+            // Measured times must increase with seq or history order
+            // by measuredAt can never be 1..12.
+            const offlineStart = Date.now() - 10 * 60_000;
+            await publishReading(client, reading(1, new Date(offlineStart + 30_000)));
             await pollReadings(auth, deviceId, (rows) => rows.length >= 1, 60_000);
             // Device goes offline: drop the MQTT connection. The
             // readings it buffers meanwhile carry measured times
@@ -693,7 +700,6 @@ describe("m8-faults", () => {
             // the wall-clock offline wait is kept short for gate
             // quota; measured-vs-received lag is what is asserted).
             await client.endAsync();
-            const offlineStart = Date.now() - 10 * 60_000;
             await sleep(3_000);
             client = await connectMqtt();
             ctx.healedAt = Date.now();
