@@ -107,6 +107,24 @@ describe("resolveProxyTarget", () => {
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/qc/audit`)).toBe("manufacturing");
   });
 
+  it("routes M4 manufacturing resources to manufacturing, stock lots to inventory", () => {
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/machines`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/machines/m1/failure`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/machines/m1/repair`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/work-orders`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/work-orders/wo1/schedule`)).toBe(
+      "manufacturing",
+    );
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/work-orders/wo1/material-events`)).toBe(
+      "manufacturing",
+    );
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/production/plans`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/serials/SN-000001`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/lots`)).toBe("manufacturing");
+    // Lot stock levels live in inventory under the /stock resource.
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/stock/lots`)).toBe("inventory");
+  });
+
   it("routes all other tenant paths and non-tenant paths to platform", () => {
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/org-units`)).toBe("platform");
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/members/me`)).toBe("platform");

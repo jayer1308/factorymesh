@@ -95,6 +95,12 @@ export const StockMovementKindSchema = z.enum([
   "qc_hold",
   "qc_release",
   "qc_dispose",
+  /** M4 production: lot allocation / consumption / return / scrap / output. */
+  "production_allocate",
+  "production_consume",
+  "production_return",
+  "production_scrap",
+  "production_output",
 ]);
 export type StockMovementKind = z.infer<typeof StockMovementKindSchema>;
 
@@ -288,3 +294,93 @@ export const SagaCompensatePayloadSchema = z.object({
   reason: z.string().min(1).optional(),
 });
 export type SagaCompensatePayload = z.infer<typeof SagaCompensatePayloadSchema>;
+
+// --- Stock lots & production (M4) ---
+
+/** One physical lot of an item in a warehouse. qtyQcHold is never allocatable. */
+export const StockLotSchema = z.object({
+  id: z.string().uuid(),
+  tenantId: z.string().uuid(),
+  itemId: z.string().uuid(),
+  warehouseId: z.string().uuid(),
+  lotCode: z.string().min(1),
+  sourceType: z.string().min(1),
+  sourceId: z.string().min(1).nullable(),
+  qtyOnHand: z.number().int().nonnegative(),
+  qtyAllocated: z.number().int().nonnegative(),
+  qtyQcHold: z.number().int().nonnegative(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type StockLot = z.infer<typeof StockLotSchema>;
+
+export const AllocateStockLotsLineSchema = z.object({
+  itemId: z.string().uuid(),
+  warehouseId: z.string().uuid(),
+  qty: z.number().int().positive(),
+  lotId: z.string().uuid().optional(),
+});
+export type AllocateStockLotsLine = z.infer<typeof AllocateStockLotsLineSchema>;
+
+/** POST /stock/lots/allocate (Manufacturing allocates for a work order). */
+export const AllocateStockLotsSchema = z.object({
+  workOrderId: z.string().uuid(),
+  idempotencyKey: z.string().min(1).max(200),
+  lines: z.array(AllocateStockLotsLineSchema).min(1),
+});
+export type AllocateStockLots = z.infer<typeof AllocateStockLotsSchema>;
+
+export const StockLotAllocationSchema = z.object({
+  id: z.string().uuid(),
+  lotId: z.string().uuid(),
+  lotCode: z.string().min(1),
+  itemId: z.string().uuid(),
+  warehouseId: z.string().uuid(),
+  qtyAllocated: z.number().int().nonnegative(),
+  qtyConsumed: z.number().int().nonnegative(),
+  qtyReturned: z.number().int().nonnegative(),
+  qtyScrapped: z.number().int().nonnegative(),
+});
+export type StockLotAllocation = z.infer<typeof StockLotAllocationSchema>;
+
+export const AllocateStockLotsResultSchema = z.object({
+  allocations: z.array(StockLotAllocationSchema),
+});
+export type AllocateStockLotsResult = z.infer<typeof AllocateStockLotsResultSchema>;
+
+export const SettleStockLotsLineSchema = z
+  .object({
+    /** Inventory lot-allocation id. */
+    allocationId: z.string().uuid(),
+    kind: z.enum(["consume", "scrap", "return"]),
+    qty: z.number().int().positive(),
+    reason: z.string().min(1).max(500).optional(),
+  })
+  .refine((v) => v.kind !== "scrap" || (v.reason !== undefined && v.reason.length > 0), {
+    message: "scrap requires a reason",
+  });
+export type SettleStockLotsLine = z.infer<typeof SettleStockLotsLineSchema>;
+
+/** POST /stock/lots/settle — record consume/scrap/return against allocations. */
+export const SettleStockLotsSchema = z.object({
+  workOrderId: z.string().uuid(),
+  idempotencyKey: z.string().min(1).max(200),
+  lines: z.array(SettleStockLotsLineSchema).min(1),
+});
+export type SettleStockLots = z.infer<typeof SettleStockLotsSchema>;
+
+/** POST /stock/production-output — finished goods enter usable stock as a lot. */
+export const ProductionOutputSchema = z.object({
+  workOrderId: z.string().uuid(),
+  itemId: z.string().uuid(),
+  warehouseId: z.string().uuid(),
+  qty: z.number().int().positive(),
+  idempotencyKey: z.string().min(1).max(200),
+});
+export type ProductionOutput = z.infer<typeof ProductionOutputSchema>;
+
+export const ProductionOutputResultSchema = z.object({
+  lot: StockLotSchema,
+  stock: StockLevelSchema,
+});
+export type ProductionOutputResult = z.infer<typeof ProductionOutputResultSchema>;

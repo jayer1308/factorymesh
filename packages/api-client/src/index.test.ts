@@ -621,3 +621,150 @@ describe("api-client over-receipt tolerance (Intervention 2, GOAL-006)", () => {
     });
   });
 });
+
+import {
+  allocateWorkOrder,
+  cancelWorkOrder,
+  completeWorkOrder,
+  createMachine,
+  createWorkOrder,
+  getSerial,
+  getWorkOrder,
+  listMachines,
+  listStockLots,
+  listWorkOrders,
+  machineFailure,
+  machineRepair,
+  materialEvents,
+  moveWorkOrder,
+  planProduction,
+  produceWorkOrder,
+  scheduleWorkOrder,
+  startWorkOrder,
+} from "./index.js";
+
+describe("api-client M4 manufacturing (GOAL-007)", () => {
+  const T1 = "10000000-0000-4000-8000-000000000001";
+
+  function stubJson(body: unknown, status = 200) {
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  function bodyOf(fetchMock: ReturnType<typeof stubJson>, call = 0): unknown {
+    const init = (fetchMock.mock.calls[call] as [string, Record<string, unknown>])[1];
+    return init.body === undefined ? undefined : JSON.parse(String(init.body));
+  }
+
+  it("machines: list/create/failure/repair hit the tenant machine paths", async () => {
+    const fetchMock = stubJson({ id: "m1", code: "MAY-01", status: "active" }, 201);
+    await listMachines("", T1);
+    await createMachine("", T1, { code: "MAY-01", name: "May lap rap 01" }, "csrf-1");
+    await machineFailure("", T1, "m1", { reason: "Hong dong co" }, "csrf-1");
+    await machineRepair("", T1, "m1", "csrf-1");
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `/api/v1/tenants/${T1}/machines`,
+      `/api/v1/tenants/${T1}/machines`,
+      `/api/v1/tenants/${T1}/machines/m1/failure`,
+      `/api/v1/tenants/${T1}/machines/m1/repair`,
+    ]);
+    expect(bodyOf(fetchMock, 1)).toEqual({ code: "MAY-01", name: "May lap rap 01" });
+    expect(bodyOf(fetchMock, 2)).toEqual({ reason: "Hong dong co" });
+    expect(bodyOf(fetchMock, 3)).toBeUndefined();
+    const init = (fetchMock.mock.calls[1] as [string, Record<string, unknown>])[1];
+    expect(init.headers).toMatchObject({ "X-CSRF-Token": "csrf-1" });
+  });
+
+  it("work orders: list/get/create/plan hit the tenant paths", async () => {
+    const fetchMock = stubJson([], 201);
+    await listWorkOrders("", T1);
+    await getWorkOrder("", T1, "wo1");
+    await createWorkOrder("", T1, { itemId: "i1", warehouseId: "w1", qtyPlanned: 5 }, "csrf-1");
+    await planProduction("", T1, { warehouseId: "w1", maxWorkOrderQty: 100 }, "csrf-1");
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `/api/v1/tenants/${T1}/work-orders`,
+      `/api/v1/tenants/${T1}/work-orders/wo1`,
+      `/api/v1/tenants/${T1}/work-orders`,
+      `/api/v1/tenants/${T1}/production/plans`,
+    ]);
+    expect(bodyOf(fetchMock, 2)).toEqual({ itemId: "i1", warehouseId: "w1", qtyPlanned: 5 });
+    expect(bodyOf(fetchMock, 3)).toEqual({ warehouseId: "w1", maxWorkOrderQty: 100 });
+  });
+
+  it("work-order transitions post to their action endpoints", async () => {
+    const fetchMock = stubJson({ id: "wo1", status: "running" });
+    await scheduleWorkOrder(
+      "",
+      T1,
+      "wo1",
+      {
+        machineId: "m1",
+        scheduledStart: "2026-12-10T08:00:00.000Z",
+        scheduledEnd: "2026-12-10T16:00:00.000Z",
+      },
+      "csrf-1",
+    );
+    await startWorkOrder("", T1, "wo1", "csrf-1");
+    await allocateWorkOrder("", T1, "wo1", "csrf-1");
+    await materialEvents(
+      "",
+      T1,
+      "wo1",
+      {
+        lines: [{ allocationId: "a1", kind: "scrap", qty: 1, reason: "Hong" }],
+        idempotencyKey: "me-1",
+      },
+      "csrf-1",
+    );
+    await produceWorkOrder("", T1, "wo1", { qty: 3, idempotencyKey: "p-1" }, "csrf-1");
+    await completeWorkOrder("", T1, "wo1", "csrf-1");
+    await moveWorkOrder("", T1, "wo1", { machineId: "m2" }, "csrf-1");
+    await cancelWorkOrder("", T1, "wo1", { reason: "Khach huy" }, "csrf-1");
+    const base = `/api/v1/tenants/${T1}/work-orders/wo1`;
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `${base}/schedule`,
+      `${base}/start`,
+      `${base}/allocate`,
+      `${base}/material-events`,
+      `${base}/produce`,
+      `${base}/complete`,
+      `${base}/move`,
+      `${base}/cancel`,
+    ]);
+    expect(bodyOf(fetchMock, 2)).toEqual({ idempotencyKey: expect.any(String) });
+    expect(bodyOf(fetchMock, 3)).toEqual({
+      idempotencyKey: "me-1",
+      lines: [{ allocationId: "a1", kind: "scrap", qty: 1, reason: "Hong" }],
+    });
+    expect(bodyOf(fetchMock, 4)).toEqual({ qty: 3, idempotencyKey: "p-1" });
+    expect(bodyOf(fetchMock, 6)).toEqual({ machineId: "m2" });
+    expect(bodyOf(fetchMock, 7)).toEqual({ reason: "Khach huy" });
+    for (const call of fetchMock.mock.calls) {
+      expect((call as [string, Record<string, unknown>])[1].method).toBe("POST");
+    }
+  });
+
+  it("getSerial encodes the serial and listStockLots hits inventory lots", async () => {
+    const fetchMock = stubJson({
+      serial: "SN 1/2",
+      workOrderCode: "WO-000001",
+      itemId: "i1",
+      producedAt: "2026-12-10T09:00:00.000Z",
+      consumedLots: [{ itemId: "i2", lotId: "l1", lotCode: "LOT-FM02-SEED", qty: 1 }],
+    });
+    const trace = await getSerial("", T1, "SN 1/2");
+    expect(trace.consumedLots[0].lotCode).toBe("LOT-FM02-SEED");
+    await listStockLots("", T1);
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `/api/v1/tenants/${T1}/serials/SN%201%2F2`,
+      `/api/v1/tenants/${T1}/stock/lots`,
+    ]);
+  });
+});

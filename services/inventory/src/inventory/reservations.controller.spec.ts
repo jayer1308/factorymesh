@@ -14,6 +14,9 @@ const WH = "00000000-0000-4000-8000-000000000201";
 const ORDER = "00000000-0000-4000-8000-000000000301";
 const LINE = "00000000-0000-4000-8000-000000000401";
 const RES = "00000000-0000-4000-8000-000000000501";
+const WO = "00000000-0000-4000-8000-000000000901";
+const LOT = "00000000-0000-4000-8000-000000000801";
+const ALLOC = "00000000-0000-4000-8000-000000000902";
 
 const STOCK_ROW = {
   tenant_id: T1,
@@ -44,6 +47,41 @@ function qcHoldRow(): Record<string, unknown> {
   };
 }
 
+function lotRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: LOT,
+    tenant_id: T1,
+    item_id: ITEM,
+    warehouse_id: WH,
+    lot_code: "LOT-00000000",
+    source_type: "receipt",
+    source_id: LINE,
+    qty_on_hand: 10,
+    qty_allocated: 0,
+    qty_qc_hold: 0,
+    created_at: new Date("2026-12-07T09:00:00.000Z"),
+    updated_at: new Date("2026-12-07T09:00:00.000Z"),
+    ...overrides,
+  };
+}
+
+let currentAllocation: Record<string, unknown> = {
+  id: ALLOC,
+  tenant_id: T1,
+  work_order_id: WO,
+  lot_id: LOT,
+  item_id: ITEM,
+  warehouse_id: WH,
+  qty_allocated: 5,
+  qty_consumed: 0,
+  qty_returned: 0,
+  qty_scrapped: 0,
+  idempotency_key: "alloc-1",
+  lot_code: "LOT-00000000",
+  created_at: new Date("2026-12-09T09:00:00.000Z"),
+  updated_at: new Date("2026-12-09T09:00:00.000Z"),
+};
+
 let currentReservation = {
   id: RES,
   tenant_id: T1,
@@ -73,6 +111,9 @@ const checkMembership = async (tenantId: string, token: string) => {
   }
   if (token === "warehouse-token") {
     return { userId: "u-warehouse", tenantId, role: "warehouse" };
+  }
+  if (token === "production-token") {
+    return { userId: "u-production", tenantId, role: "production" };
   }
   if (token === "exec-token") {
     return { userId: "u-exec", tenantId, role: "executive" };
@@ -114,6 +155,9 @@ function makePoolQuery() {
       return { rows: currentQcHold ? [currentQcHold] : [], rowCount: currentQcHold ? 1 : 0 };
     }
     if (sql.startsWith("INSERT INTO stock (")) {
+      if (sql.includes("on_hand = stock.on_hand")) {
+        return { rows: [{ ...STOCK_ROW, on_hand: params?.[3] }], rowCount: 1 };
+      }
       return { rows: [{ ...STOCK_ROW, qc_hold: 10 }], rowCount: 1 };
     }
     if (sql.startsWith("INSERT INTO qc_hold_receipts")) {
@@ -134,6 +178,59 @@ function makePoolQuery() {
     if (sql.includes("UPDATE qc_hold_receipts SET qty_scrapped")) {
       currentQcHold = { ...currentQcHold, qty_scrapped: params?.[1], status: params?.[2] };
       return { rows: [currentQcHold], rowCount: 1 };
+    }
+    if (sql.includes("FROM stock_lot_allocations")) {
+      if (sql.includes("a.idempotency_key = $2")) return { rows: [], rowCount: 0 };
+      return { rows: [currentAllocation], rowCount: 1 };
+    }
+    if (sql.startsWith("INSERT INTO stock_lot_allocations")) {
+      currentAllocation = {
+        ...currentAllocation,
+        work_order_id: params?.[1],
+        lot_id: params?.[2],
+        qty_allocated: params?.[5],
+        qty_consumed: 0,
+        qty_returned: 0,
+        qty_scrapped: 0,
+        idempotency_key: params?.[6],
+      };
+      return { rows: [currentAllocation], rowCount: 1 };
+    }
+    if (sql.startsWith("UPDATE stock_lot_allocations")) {
+      const column = /SET (qty_\w+) =/.exec(sql)?.[1] as string;
+      currentAllocation = {
+        ...currentAllocation,
+        [column]: (currentAllocation[column] as number) + (params?.[1] as number),
+      };
+      return { rows: [currentAllocation], rowCount: 1 };
+    }
+    if (sql.includes("FROM stock_lot_settlements")) return { rows: [], rowCount: 0 };
+    if (sql.startsWith("INSERT INTO stock_lot_settlements")) return { rows: [], rowCount: 1 };
+    if (sql.includes("FROM production_outputs")) return { rows: [], rowCount: 0 };
+    if (sql.startsWith("INSERT INTO production_outputs")) return { rows: [], rowCount: 1 };
+    if (sql.includes("UPDATE stock SET on_hand = on_hand -")) {
+      return { rows: [STOCK_ROW], rowCount: 1 };
+    }
+    if (sql.startsWith("INSERT INTO stock_lots")) {
+      return {
+        rows: [
+          lotRow({
+            lot_code: params?.[3],
+            source_type: sql.includes("'receipt'") ? "receipt" : "work_order",
+            source_id: params?.[4],
+            qty_on_hand: sql.includes("'receipt'") ? 0 : params?.[5],
+            qty_qc_hold: sql.includes("'receipt'") ? params?.[5] : 0,
+          }),
+        ],
+        rowCount: 1,
+      };
+    }
+    if (sql.startsWith("UPDATE stock_lots")) {
+      return { rows: [lotRow()], rowCount: 1 };
+    }
+    if (sql.includes("FROM stock_lots")) {
+      if (sql.includes("lot_code = $2")) return { rows: [], rowCount: 0 };
+      return { rows: [lotRow()], rowCount: 1 };
     }
     if (sql.includes("FROM stock_movements")) {
       return { rows: [], rowCount: 0 };
@@ -174,6 +271,7 @@ describe("ReservationsController auth + roles (HTTP)", () => {
 
   beforeEach(() => {
     currentQcHold = null;
+    currentAllocation = { ...currentAllocation, qty_consumed: 0, qty_returned: 0, qty_scrapped: 0 };
     currentReservation = {
       id: RES,
       tenant_id: T1,
@@ -359,6 +457,66 @@ describe("ReservationsController auth + roles (HTTP)", () => {
       .expect((res) => {
         expect(res.body).toHaveLength(1);
         expect(res.body[0].status).toBe("closed");
+      });
+  });
+
+  it("lots: production may allocate/settle/output; sales may not allocate; any member lists lots", async () => {
+    await request(app.getHttpServer())
+      .post(`/api/v1/tenants/${T1}/stock/lots/allocate`)
+      .set("Authorization", "Bearer production-token")
+      .send({
+        workOrderId: WO,
+        idempotencyKey: "alloc-1",
+        lines: [{ itemId: ITEM, warehouseId: WH, qty: 5 }],
+      })
+      .expect(201)
+      .expect((res) => {
+        expect(res.body.allocations).toHaveLength(1);
+        expect(res.body.allocations[0].lotCode).toBe("LOT-00000000");
+        expect(res.body.allocations[0].qtyAllocated).toBe(5);
+      });
+    await request(app.getHttpServer())
+      .post(`/api/v1/tenants/${T1}/stock/lots/allocate`)
+      .set("Authorization", "Bearer sales-token")
+      .send({
+        workOrderId: WO,
+        idempotencyKey: "alloc-2",
+        lines: [{ itemId: ITEM, warehouseId: WH, qty: 1 }],
+      })
+      .expect(403)
+      .expect((res) => expect(res.body.code).toBe("ROLE_FORBIDDEN"));
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/tenants/${T1}/stock/lots/settle`)
+      .set("Authorization", "Bearer warehouse-token")
+      .send({
+        workOrderId: WO,
+        idempotencyKey: "settle-1",
+        lines: [{ allocationId: ALLOC, kind: "consume", qty: 5 }],
+      })
+      .expect(200)
+      .expect((res) => {
+        expect(res.body.allocations[0].qtyConsumed).toBe(5);
+      });
+
+    await request(app.getHttpServer())
+      .post(`/api/v1/tenants/${T1}/stock/production-output`)
+      .set("Authorization", "Bearer production-token")
+      .send({ workOrderId: WO, itemId: ITEM, warehouseId: WH, qty: 40, idempotencyKey: "out-1" })
+      .expect(201)
+      .expect((res) => {
+        expect(res.body.lot.lotCode).toBe(`FG-${WO.slice(0, 8).toUpperCase()}`);
+        expect(res.body.lot.qtyOnHand).toBe(40);
+        expect(res.body.stock.onHand).toBe(40);
+      });
+
+    await request(app.getHttpServer())
+      .get(`/api/v1/tenants/${T1}/stock/lots?itemId=${ITEM}`)
+      .set("Authorization", "Bearer exec-token")
+      .expect(200)
+      .expect((res) => {
+        expect(res.body).toHaveLength(1);
+        expect(res.body[0].lotCode).toBe("LOT-00000000");
       });
   });
 });

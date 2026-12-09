@@ -1,20 +1,28 @@
 import { randomUUID } from "node:crypto";
 import { HttpException, HttpStatus, Inject, Injectable, Logger } from "@nestjs/common";
 import {
+  AllocateStockLotsSchema,
   ConsumeReservationSchema,
   CreateReservationSchema,
   QcDisposeRequestSchema,
   QcHoldRequestSchema,
+  ProductionOutputSchema,
   QcReleaseRequestSchema,
   ReservationCreatedPayloadSchema,
   ReservationFailedPayloadSchema,
   ReservationReleasedPayloadSchema,
+  SettleStockLotsSchema,
   StockShippedPayloadSchema,
   type OrderConfirmedLine,
   type QcHoldReceipt,
   type QcHoldStatus,
+  type AllocateStockLotsResult,
+  type ProductionOutputResult,
   type Reservation,
+  type SettleStockLotsLine,
   type StockLevel,
+  type StockLot,
+  type StockLotAllocation,
   type StockMovement,
 } from "@factorymesh/contracts";
 import type { Pool, PoolClient } from "pg";
@@ -103,6 +111,58 @@ function qcHoldStatusAfter(receipt: QcHoldReceipt): QcHoldStatus {
   return "held";
 }
 
+// --- Stock lots (M4, GOAL-007) ---
+// Shapes come from @factorymesh/contracts (StockLot, StockLotAllocation,
+// Allocate/Settle/ProductionOutput schemas); this service owns the tables.
+
+export type { StockLot, StockLotAllocation };
+export type LotSettleKind = SettleStockLotsLine["kind"];
+
+function mapStockLot(row: Row): StockLot {
+  return {
+    id: row["id"] as string,
+    tenantId: row["tenant_id"] as string,
+    itemId: row["item_id"] as string,
+    warehouseId: row["warehouse_id"] as string,
+    lotCode: row["lot_code"] as string,
+    sourceType: row["source_type"] as string,
+    sourceId: (row["source_id"] as string | null) ?? null,
+    qtyOnHand: toInt(row["qty_on_hand"]),
+    qtyAllocated: toInt(row["qty_allocated"]),
+    qtyQcHold: toInt(row["qty_qc_hold"]),
+    createdAt: toIso(row["created_at"]),
+    updatedAt: toIso(row["updated_at"]),
+  };
+}
+
+function mapLotAllocation(row: Row): StockLotAllocation {
+  return {
+    id: row["id"] as string,
+    lotId: row["lot_id"] as string,
+    lotCode: row["lot_code"] as string,
+    itemId: row["item_id"] as string,
+    warehouseId: row["warehouse_id"] as string,
+    qtyAllocated: toInt(row["qty_allocated"]),
+    qtyConsumed: toInt(row["qty_consumed"]),
+    qtyReturned: toInt(row["qty_returned"]),
+    qtyScrapped: toInt(row["qty_scrapped"]),
+  };
+}
+
+/** Deterministic receipt lot code for a receipt line. */
+function receiptLotCode(receiptLineId: string): string {
+  return `LOT-${receiptLineId.slice(0, 8).toUpperCase()}`;
+}
+
+/** Deterministic finished-goods lot code for a work order (one lot per WO). */
+function finishedLotCode(workOrderId: string): string {
+  return `FG-${workOrderId.slice(0, 8).toUpperCase()}`;
+}
+
+function idempotencyConflict(message: string): HttpException {
+  return new HttpException({ code: "IDEMPOTENCY_CONFLICT", message }, HttpStatus.CONFLICT);
+}
+
 function mapMovement(row: Row): StockMovement {
   return {
     id: row["id"] as string,
@@ -176,6 +236,11 @@ const QC_HOLD_COLUMNS =
   "id, tenant_id, receipt_line_id, item_id, warehouse_id, qty_received, qty_released, qty_returned, qty_scrapped, status, created_at, updated_at";
 const MOVEMENT_COLUMNS =
   "id, tenant_id, item_id, warehouse_id, kind, qty, ref_type, ref_id, correlation_id, occurred_at";
+const LOT_COLUMNS =
+  "id, tenant_id, item_id, warehouse_id, lot_code, source_type, source_id, qty_on_hand, qty_allocated, qty_qc_hold, created_at, updated_at";
+/** Allocation columns qualified with alias a, plus the lot code. */
+const ALLOCATION_COLUMNS =
+  "a.id, a.tenant_id, a.work_order_id, a.lot_id, a.item_id, a.warehouse_id, a.qty_allocated, a.qty_consumed, a.qty_returned, a.qty_scrapped, a.idempotency_key, a.created_at, a.updated_at, l.lot_code";
 
 export const INVENTORY_EVENT_TYPES = [
   "orders.order.confirmed",
@@ -354,6 +419,19 @@ export class InventoryService {
         // but fail closed rather than shipping phantom stock.
         throw insufficientStock("stock row cannot cover the consume");
       }
+      // Lot ledger (M4): shipping draws lot qty_on_hand down FIFO
+      // (oldest lot first) in the same TX, so finished-goods / material
+      // lots track what actually left. Legacy aggregate-only stock (no
+      // lot rows, e.g. seeded before M4) may not cover the shipped qty:
+      // decrement what lots exist and proceed — shipping must not break
+      // because the lot ledger is incomplete.
+      await this.decrementLotsFifo(
+        client,
+        tenantId,
+        reservation.itemId,
+        reservation.warehouseId,
+        qty,
+      );
       const consumedQty = reservation.consumedQty + qty;
       const status = consumedQty === reservation.qty ? "consumed" : "active";
       const saved = await client.query<Row>(
@@ -441,6 +519,11 @@ export class InventoryService {
         "qc_hold",
         "qc_release",
         "qc_dispose",
+        "production_allocate",
+        "production_consume",
+        "production_return",
+        "production_scrap",
+        "production_output",
       ];
       if (!kinds.includes(filters.kind)) throw validationFailed("unknown movement kind");
       params.push(filters.kind);
@@ -515,6 +598,26 @@ export class InventoryService {
           [tenantId, input.receiptLineId, input.itemId, input.warehouseId, input.qty],
         );
         const receipt = mapQcHoldReceipt(inserted.rows[0] as Row);
+        // Lot ledger (M4): the receipt is born as a lot in QC-hold.
+        // This runs only for a NEW hold (replays return above), so the
+        // upsert increment cannot double-count a replay; it only covers
+        // a lot_code collision with an existing lot.
+        await client.query(
+          `INSERT INTO stock_lots
+             (tenant_id, item_id, warehouse_id, lot_code, source_type, source_id, qty_qc_hold)
+           VALUES ($1, $2, $3, $4, 'receipt', $5, $6)
+           ON CONFLICT (tenant_id, lot_code)
+           DO UPDATE SET qty_qc_hold = stock_lots.qty_qc_hold + EXCLUDED.qty_qc_hold,
+                         updated_at = now()`,
+          [
+            tenantId,
+            input.itemId,
+            input.warehouseId,
+            receiptLotCode(input.receiptLineId),
+            input.receiptLineId,
+            input.qty,
+          ],
+        );
         await this.insertMovement(client, {
           tenantId,
           itemId: input.itemId,
@@ -591,6 +694,9 @@ export class InventoryService {
         // closed rather than releasing phantom stock.
         throw qcHoldInsufficient("QC-hold stock cannot cover the release");
       }
+      // Lot ledger (M4): qty_qc_hold -> qty_on_hand on the receipt lot
+      // (created on the spot for a legacy pre-M4 hold).
+      await this.moveQcLot(client, receipt, remaining, input.qty, "release");
       const after: QcHoldReceipt = {
         ...receipt,
         qtyReleased: receipt.qtyReleased + input.qty,
@@ -650,6 +756,9 @@ export class InventoryService {
       if ((updated.rowCount ?? 0) === 0) {
         throw qcHoldInsufficient("QC-hold stock cannot cover the disposal");
       }
+      // Lot ledger (M4): qty_qc_hold down on the receipt lot (created
+      // on the spot for a legacy pre-M4 hold); usable lot qty untouched.
+      await this.moveQcLot(client, receipt, remaining, input.qty, "dispose");
       const after: QcHoldReceipt =
         input.disposition === "return"
           ? { ...receipt, qtyReturned: receipt.qtyReturned + input.qty }
@@ -732,6 +841,638 @@ export class InventoryService {
       [tenantId, receiptLineId],
     );
     return found.rows[0];
+  }
+
+  // ---------------------------------------------------------- stock lots
+
+  /**
+   * Stock lots (M4). Aggregate semantics: stock.on_hand is usable,
+   * UNALLOCATED stock. Allocation decrements on_hand (only from
+   * available = on_hand - reserved, so reserved units are never
+   * allocated) and moves lot qty_on_hand -> qty_allocated. Consume /
+   * scrap settle out of qty_allocated with the aggregate unchanged
+   * (those units already left usable stock at allocation); return
+   * settles lot qty_allocated -> qty_on_hand and increments the
+   * aggregate. Production output increments the aggregate and the
+   * work order's finished-goods lot. QC-hold lot quantity
+   * (qty_qc_hold) is never allocatable: only qty_on_hand counts.
+   *
+   * Movement sign convention: production_allocate -qty (usable stock
+   * leaves into allocation), production_consume -qty and
+   * production_scrap -qty (allocated stock leaves for good — the
+   * ledger records the allocated quantity leaving, even though usable
+   * stock already dropped at allocation), production_return +qty
+   * (allocated stock returns to usable), production_output +qty
+   * (finished goods enter usable stock). ref_type 'work_order',
+   * correlation_id = the request idempotency key.
+   */
+
+  /** List lots, oldest first, optionally filtered by item/warehouse. */
+  async listStockLots(
+    tenantId: string,
+    filters: { itemId?: string; warehouseId?: string },
+  ): Promise<StockLot[]> {
+    const conditions: string[] = ["tenant_id = $1"];
+    const params: unknown[] = [tenantId];
+    if (filters.itemId !== undefined) {
+      if (!isUuid(filters.itemId)) throw validationFailed("itemId must be a uuid");
+      params.push(filters.itemId);
+      conditions.push(`item_id = $${params.length}`);
+    }
+    if (filters.warehouseId !== undefined) {
+      if (!isUuid(filters.warehouseId)) throw validationFailed("warehouseId must be a uuid");
+      params.push(filters.warehouseId);
+      conditions.push(`warehouse_id = $${params.length}`);
+    }
+    const result = await this.pool.query<Row>(
+      `SELECT ${LOT_COLUMNS} FROM stock_lots WHERE ${conditions.join(" AND ")}
+       ORDER BY created_at ASC, id ASC LIMIT 500`,
+      params,
+    );
+    return result.rows.map(mapStockLot);
+  }
+
+  /**
+   * Allocate lot quantities to a work order, all lines in one TX.
+   * Explicit lotId draws only from that lot (must match item/warehouse
+   * and cover the qty from qty_on_hand — QC-hold never counts);
+   * otherwise FIFO across lots (oldest first). The aggregate guard is
+   * a conditional UPDATE per item/warehouse: (on_hand - reserved) must
+   * cover the total, and on_hand drops by the allocated total.
+   * Idempotent on (tenant, idempotencyKey): a replay returns the
+   * existing allocations unchanged.
+   */
+  async allocateLots(tenantId: string, body: unknown): Promise<AllocateStockLotsResult> {
+    const parsed = AllocateStockLotsSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationFailed(parsed.error.issues[0]?.message ?? "invalid allocate request");
+    }
+    const { workOrderId, idempotencyKey, lines } = parsed.data;
+    return this.withTx(async (client) => {
+      await this.advisoryLock(client, `${tenantId}:allocate:${idempotencyKey}`);
+      const existing = await client.query<Row>(
+        `SELECT ${ALLOCATION_COLUMNS} FROM stock_lot_allocations a
+          JOIN stock_lots l ON l.id = a.lot_id
+          WHERE a.tenant_id = $1 AND a.idempotency_key = $2
+          ORDER BY a.created_at ASC, a.id ASC`,
+        [tenantId, idempotencyKey],
+      );
+      if (existing.rows.length > 0) {
+        if (existing.rows.some((row) => row["work_order_id"] !== workOrderId)) {
+          throw idempotencyConflict(
+            `idempotencyKey ${idempotencyKey} was already used for another work order`,
+          );
+        }
+        return { allocations: existing.rows.map(mapLotAllocation) };
+      }
+
+      // Aggregate guard first (also locks the stock rows before the lot
+      // rows, the same lock order as consume / QC / output).
+      const totals = new Map<string, { itemId: string; warehouseId: string; qty: number }>();
+      for (const line of lines) {
+        const key = `${line.itemId}|${line.warehouseId}`;
+        const total = totals.get(key) ?? {
+          itemId: line.itemId,
+          warehouseId: line.warehouseId,
+          qty: 0,
+        };
+        total.qty += line.qty;
+        totals.set(key, total);
+      }
+      const sortedTotals = [...totals.values()].sort((a, b) =>
+        `${a.itemId}|${a.warehouseId}`.localeCompare(`${b.itemId}|${b.warehouseId}`),
+      );
+      for (const total of sortedTotals) {
+        const updated = await client.query<Row>(
+          `UPDATE stock SET on_hand = on_hand - $4, updated_at = now()
+            WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
+              AND (on_hand - reserved) >= $4
+            RETURNING ${STOCK_COLUMNS}`,
+          [tenantId, total.itemId, total.warehouseId, total.qty],
+        );
+        if ((updated.rowCount ?? 0) === 0) {
+          throw insufficientStock(
+            `insufficient available stock to allocate ${total.qty} units of item ${total.itemId}`,
+          );
+        }
+      }
+
+      // Plan lot chunks, merging repeated draws on the same lot (the
+      // allocation unique key is per lot). Planned quantities reduce
+      // what later lines in this request may take from a lot.
+      const planned = new Map<string, { lot: StockLot; qty: number }>();
+      const plannedQty = (lotId: string): number => planned.get(lotId)?.qty ?? 0;
+      const planChunk = (lot: StockLot, qty: number): void => {
+        const entry = planned.get(lot.id) ?? { lot, qty: 0 };
+        entry.qty += qty;
+        planned.set(lot.id, entry);
+      };
+      for (const line of lines) {
+        if (line.lotId !== undefined) {
+          const found = await client.query<Row>(
+            `SELECT ${LOT_COLUMNS} FROM stock_lots
+              WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+            [tenantId, line.lotId],
+          );
+          const row = found.rows[0];
+          if (!row) {
+            throw new HttpException(
+              { code: "NOT_FOUND", message: `stock lot ${line.lotId} not found` },
+              HttpStatus.NOT_FOUND,
+            );
+          }
+          const lot = mapStockLot(row);
+          if (
+            lot.itemId !== line.itemId ||
+            lot.warehouseId !== line.warehouseId ||
+            lot.qtyOnHand - plannedQty(lot.id) < line.qty
+          ) {
+            throw insufficientStock(
+              `lot ${lot.lotCode} cannot cover ${line.qty} units for this allocation`,
+            );
+          }
+          planChunk(lot, line.qty);
+          continue;
+        }
+        const found = await client.query<Row>(
+          `SELECT ${LOT_COLUMNS} FROM stock_lots
+            WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
+              AND qty_on_hand > 0
+            ORDER BY created_at ASC, id ASC FOR UPDATE`,
+          [tenantId, line.itemId, line.warehouseId],
+        );
+        let remaining = line.qty;
+        for (const row of found.rows) {
+          if (remaining === 0) break;
+          const lot = mapStockLot(row);
+          const take = Math.min(lot.qtyOnHand - plannedQty(lot.id), remaining);
+          if (take <= 0) continue;
+          planChunk(lot, take);
+          remaining -= take;
+        }
+        if (remaining > 0) {
+          throw insufficientStock(
+            `insufficient lot stock to allocate ${line.qty} units of item ${line.itemId}`,
+          );
+        }
+      }
+
+      const allocations: StockLotAllocation[] = [];
+      for (const { lot, qty } of planned.values()) {
+        const updated = await client.query<Row>(
+          `UPDATE stock_lots
+              SET qty_on_hand = qty_on_hand - $2, qty_allocated = qty_allocated + $2,
+                  updated_at = now()
+            WHERE id = $1 AND qty_on_hand >= $2
+            RETURNING ${LOT_COLUMNS}`,
+          [lot.id, qty],
+        );
+        if ((updated.rowCount ?? 0) === 0) {
+          throw insufficientStock(`lot ${lot.lotCode} cannot cover ${qty} units`);
+        }
+        const inserted = await client.query<Row>(
+          `INSERT INTO stock_lot_allocations
+             (tenant_id, work_order_id, lot_id, item_id, warehouse_id, qty_allocated, idempotency_key)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           RETURNING id, tenant_id, work_order_id, lot_id, item_id, warehouse_id,
+                     qty_allocated, qty_consumed, qty_returned, qty_scrapped,
+                     idempotency_key, created_at, updated_at`,
+          [tenantId, workOrderId, lot.id, lot.itemId, lot.warehouseId, qty, idempotencyKey],
+        );
+        allocations.push(mapLotAllocation({ ...(inserted.rows[0] as Row), lot_code: lot.lotCode }));
+      }
+      for (const total of sortedTotals) {
+        await this.insertMovement(client, {
+          tenantId,
+          itemId: total.itemId,
+          warehouseId: total.warehouseId,
+          kind: "production_allocate",
+          qty: -total.qty,
+          refType: "work_order",
+          refId: workOrderId,
+          correlationId: idempotencyKey,
+        });
+      }
+      return { allocations };
+    });
+  }
+
+  /**
+   * Settle allocated quantities: consume / scrap (lot qty_allocated
+   * down, aggregate unchanged) or return (lot qty_allocated ->
+   * qty_on_hand, aggregate on_hand up). Cumulative
+   * consumed + returned + scrapped may never exceed allocated (409).
+   * Idempotent per (tenant, idempotencyKey, allocation, kind): a
+   * replay returns the current allocations without double-applying.
+   */
+  async settleLots(tenantId: string, body: unknown): Promise<AllocateStockLotsResult> {
+    const parsed = SettleStockLotsSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationFailed(parsed.error.issues[0]?.message ?? "invalid settle request");
+    }
+    const { workOrderId, idempotencyKey, lines } = parsed.data;
+    const settleColumn: Record<LotSettleKind, string> = {
+      consume: "qty_consumed",
+      scrap: "qty_scrapped",
+      return: "qty_returned",
+    };
+    const movementKind: Record<LotSettleKind, string> = {
+      consume: "production_consume",
+      scrap: "production_scrap",
+      return: "production_return",
+    };
+    return this.withTx(async (client) => {
+      await this.advisoryLock(client, `${tenantId}:settle:${idempotencyKey}`);
+      // Pre-read the allocations (404 for unknown / other work order),
+      // then lock return-settle stock rows before allocation/lot rows
+      // (same stock-before-lot lock order as allocate / consume).
+      const known = new Map<string, StockLotAllocation>();
+      for (const line of lines) {
+        if (known.has(line.allocationId)) continue;
+        const found = await client.query<Row>(
+          `SELECT ${ALLOCATION_COLUMNS} FROM stock_lot_allocations a
+            JOIN stock_lots l ON l.id = a.lot_id
+            WHERE a.tenant_id = $1 AND a.id = $2 AND a.work_order_id = $3`,
+          [tenantId, line.allocationId, workOrderId],
+        );
+        const row = found.rows[0];
+        if (!row) {
+          throw new HttpException(
+            { code: "NOT_FOUND", message: `lot allocation ${line.allocationId} not found` },
+            HttpStatus.NOT_FOUND,
+          );
+        }
+        known.set(line.allocationId, mapLotAllocation(row));
+      }
+      const stockKeys = new Map<string, { itemId: string; warehouseId: string }>();
+      for (const line of lines) {
+        if (line.kind !== "return") continue;
+        const allocation = known.get(line.allocationId) as StockLotAllocation;
+        stockKeys.set(`${allocation.itemId}|${allocation.warehouseId}`, {
+          itemId: allocation.itemId,
+          warehouseId: allocation.warehouseId,
+        });
+      }
+      for (const key of [...stockKeys.keys()].sort()) {
+        const { itemId, warehouseId } = stockKeys.get(key) as {
+          itemId: string;
+          warehouseId: string;
+        };
+        await client.query(
+          `SELECT ${STOCK_COLUMNS} FROM stock
+            WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3 FOR UPDATE`,
+          [tenantId, itemId, warehouseId],
+        );
+      }
+
+      const result = new Map<string, StockLotAllocation>();
+      for (const line of lines) {
+        const locked = await client.query<Row>(
+          `SELECT ${ALLOCATION_COLUMNS} FROM stock_lot_allocations a
+            JOIN stock_lots l ON l.id = a.lot_id
+            WHERE a.tenant_id = $1 AND a.id = $2 AND a.work_order_id = $3
+            FOR UPDATE OF a`,
+          [tenantId, line.allocationId, workOrderId],
+        );
+        const row = locked.rows[0];
+        if (!row) {
+          throw new HttpException(
+            { code: "NOT_FOUND", message: `lot allocation ${line.allocationId} not found` },
+            HttpStatus.NOT_FOUND,
+          );
+        }
+        const allocation = mapLotAllocation(row);
+        const settled = await client.query<Row>(
+          `SELECT id FROM stock_lot_settlements
+            WHERE tenant_id = $1 AND idempotency_key = $2 AND allocation_id = $3 AND kind = $4`,
+          [tenantId, idempotencyKey, line.allocationId, line.kind],
+        );
+        if (settled.rows.length > 0) {
+          // Replay of an already-applied settlement: no double-apply.
+          result.set(line.allocationId, allocation);
+          continue;
+        }
+        const alreadySettled =
+          allocation.qtyConsumed + allocation.qtyReturned + allocation.qtyScrapped;
+        if (alreadySettled + line.qty > allocation.qtyAllocated) {
+          throw new HttpException(
+            {
+              code: "ALLOCATION_OVER_SETTLED",
+              message:
+                `cannot ${line.kind} ${line.qty} units: allocation ${line.allocationId} ` +
+                `has ${allocation.qtyAllocated - alreadySettled} of ${allocation.qtyAllocated} unsettled`,
+            },
+            HttpStatus.CONFLICT,
+          );
+        }
+        const lotUpdated = await client.query<Row>(
+          line.kind === "return"
+            ? `UPDATE stock_lots
+                  SET qty_allocated = qty_allocated - $2, qty_on_hand = qty_on_hand + $2,
+                      updated_at = now()
+                WHERE id = $1 AND qty_allocated >= $2
+                RETURNING ${LOT_COLUMNS}`
+            : `UPDATE stock_lots
+                  SET qty_allocated = qty_allocated - $2, updated_at = now()
+                WHERE id = $1 AND qty_allocated >= $2
+                RETURNING ${LOT_COLUMNS}`,
+          [allocation.lotId, line.qty],
+        );
+        if ((lotUpdated.rowCount ?? 0) === 0) {
+          throw insufficientStock(`lot ${allocation.lotCode} allocated qty cannot cover settle`);
+        }
+        if (line.kind === "return") {
+          await client.query(
+            `INSERT INTO stock (tenant_id, item_id, warehouse_id, on_hand, reserved, qc_hold)
+             VALUES ($1, $2, $3, $4, 0, 0)
+             ON CONFLICT (tenant_id, item_id, warehouse_id)
+             DO UPDATE SET on_hand = stock.on_hand + EXCLUDED.on_hand, updated_at = now()`,
+            [tenantId, allocation.itemId, allocation.warehouseId, line.qty],
+          );
+        }
+        const saved = await client.query<Row>(
+          `UPDATE stock_lot_allocations
+              SET ${settleColumn[line.kind]} = ${settleColumn[line.kind]} + $2, updated_at = now()
+            WHERE id = $1
+            RETURNING id, tenant_id, work_order_id, lot_id, item_id, warehouse_id,
+                      qty_allocated, qty_consumed, qty_returned, qty_scrapped,
+                      idempotency_key, created_at, updated_at`,
+          [line.allocationId, line.qty],
+        );
+        await client.query(
+          `INSERT INTO stock_lot_settlements
+             (tenant_id, idempotency_key, allocation_id, kind, qty, reason)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [tenantId, idempotencyKey, line.allocationId, line.kind, line.qty, line.reason ?? null],
+        );
+        await this.insertMovement(client, {
+          tenantId,
+          itemId: allocation.itemId,
+          warehouseId: allocation.warehouseId,
+          kind: movementKind[line.kind],
+          qty: line.kind === "return" ? line.qty : -line.qty,
+          refType: "work_order",
+          refId: workOrderId,
+          correlationId: idempotencyKey,
+        });
+        result.set(
+          line.allocationId,
+          mapLotAllocation({ ...(saved.rows[0] as Row), lot_code: allocation.lotCode }),
+        );
+      }
+      return { allocations: [...result.values()] };
+    });
+  }
+
+  /**
+   * Record finished-goods output of a work order: aggregate on_hand up
+   * and the work order's FG lot (one lot per work order, incremented)
+   * up by the same qty, in one TX. Idempotent on
+   * (tenant, idempotencyKey): a replay returns the lot and current
+   * stock without double-counting.
+   */
+  async productionOutput(tenantId: string, body: unknown): Promise<ProductionOutputResult> {
+    const parsed = ProductionOutputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationFailed(
+        parsed.error.issues[0]?.message ?? "invalid production-output request",
+      );
+    }
+    const { workOrderId, itemId, warehouseId, qty, idempotencyKey } = parsed.data;
+    return this.withTx(async (client) => {
+      await this.advisoryLock(client, `${tenantId}:output-wo:${workOrderId}`);
+      await this.advisoryLock(client, `${tenantId}:output:${idempotencyKey}`);
+      const existing = await client.query<Row>(
+        `SELECT id, tenant_id, work_order_id, item_id, warehouse_id, lot_id, qty,
+                idempotency_key, created_at
+           FROM production_outputs
+          WHERE tenant_id = $1 AND idempotency_key = $2`,
+        [tenantId, idempotencyKey],
+      );
+      const prior = existing.rows[0];
+      if (prior) {
+        if (
+          prior["work_order_id"] !== workOrderId ||
+          prior["item_id"] !== itemId ||
+          prior["warehouse_id"] !== warehouseId ||
+          toInt(prior["qty"]) !== qty
+        ) {
+          throw idempotencyConflict(
+            `idempotencyKey ${idempotencyKey} was already used for a different production output`,
+          );
+        }
+        const lot = await this.lotById(client, tenantId, prior["lot_id"] as string);
+        const stock = await this.stockLevel(client, tenantId, itemId, warehouseId);
+        return { lot, stock };
+      }
+
+      const stockUpdated = await client.query<Row>(
+        `INSERT INTO stock (tenant_id, item_id, warehouse_id, on_hand, reserved, qc_hold)
+         VALUES ($1, $2, $3, $4, 0, 0)
+         ON CONFLICT (tenant_id, item_id, warehouse_id)
+         DO UPDATE SET on_hand = stock.on_hand + EXCLUDED.on_hand, updated_at = now()
+         RETURNING ${STOCK_COLUMNS}`,
+        [tenantId, itemId, warehouseId, qty],
+      );
+      const stock = mapStockLevel(stockUpdated.rows[0] as Row);
+
+      const lotCode = finishedLotCode(workOrderId);
+      const foundLot = await client.query<Row>(
+        `SELECT ${LOT_COLUMNS} FROM stock_lots
+          WHERE tenant_id = $1 AND lot_code = $2 FOR UPDATE`,
+        [tenantId, lotCode],
+      );
+      let lot: StockLot;
+      const lotRow = foundLot.rows[0];
+      if (lotRow) {
+        const current = mapStockLot(lotRow);
+        if (
+          current.itemId !== itemId ||
+          current.warehouseId !== warehouseId ||
+          current.sourceType !== "work_order" ||
+          current.sourceId !== workOrderId
+        ) {
+          throw idempotencyConflict(
+            `finished-goods lot ${lotCode} already exists for a different item, warehouse or work order`,
+          );
+        }
+        const updated = await client.query<Row>(
+          `UPDATE stock_lots SET qty_on_hand = qty_on_hand + $2, updated_at = now()
+            WHERE id = $1 RETURNING ${LOT_COLUMNS}`,
+          [current.id, qty],
+        );
+        lot = mapStockLot(updated.rows[0] as Row);
+      } else {
+        const inserted = await client.query<Row>(
+          `INSERT INTO stock_lots
+             (tenant_id, item_id, warehouse_id, lot_code, source_type, source_id, qty_on_hand)
+           VALUES ($1, $2, $3, $4, 'work_order', $5, $6)
+           RETURNING ${LOT_COLUMNS}`,
+          [tenantId, itemId, warehouseId, lotCode, workOrderId, qty],
+        );
+        lot = mapStockLot(inserted.rows[0] as Row);
+      }
+      await client.query(
+        `INSERT INTO production_outputs
+           (tenant_id, work_order_id, item_id, warehouse_id, lot_id, qty, idempotency_key)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [tenantId, workOrderId, itemId, warehouseId, lot.id, qty, idempotencyKey],
+      );
+      await this.insertMovement(client, {
+        tenantId,
+        itemId,
+        warehouseId,
+        kind: "production_output",
+        qty,
+        refType: "work_order",
+        refId: workOrderId,
+        correlationId: idempotencyKey,
+      });
+      return { lot, stock };
+    });
+  }
+
+  /** Serialize same-key idempotent requests inside their transactions. */
+  private async advisoryLock(client: PoolClient, key: string): Promise<void> {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [key]);
+  }
+
+  private async lotById(client: PoolClient, tenantId: string, lotId: string): Promise<StockLot> {
+    const found = await client.query<Row>(
+      `SELECT ${LOT_COLUMNS} FROM stock_lots WHERE tenant_id = $1 AND id = $2`,
+      [tenantId, lotId],
+    );
+    const row = found.rows[0];
+    if (!row) {
+      throw new HttpException(
+        { code: "NOT_FOUND", message: `stock lot ${lotId} not found` },
+        HttpStatus.NOT_FOUND,
+      );
+    }
+    return mapStockLot(row);
+  }
+
+  private async stockLevel(
+    client: PoolClient,
+    tenantId: string,
+    itemId: string,
+    warehouseId: string,
+  ): Promise<StockLevel> {
+    const found = await client.query<Row>(
+      `SELECT ${STOCK_COLUMNS} FROM stock
+        WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3`,
+      [tenantId, itemId, warehouseId],
+    );
+    const row = found.rows[0];
+    if (!row) {
+      return { tenantId, itemId, warehouseId, onHand: 0, reserved: 0, qcHold: 0, available: 0 };
+    }
+    return mapStockLevel(row);
+  }
+
+  /**
+   * Shipping lot draw-down (M4): decrement lot qty_on_hand FIFO
+   * (oldest created_at first). If lots cover less than qty (legacy
+   * aggregate-only stock), decrement what exists and proceed — the
+   * aggregate stock row, already updated by the caller, is the
+   * shipping authority; the lot ledger must not break shipping.
+   */
+  private async decrementLotsFifo(
+    client: PoolClient,
+    tenantId: string,
+    itemId: string,
+    warehouseId: string,
+    qty: number,
+  ): Promise<void> {
+    const found = await client.query<Row>(
+      `SELECT id, qty_on_hand FROM stock_lots
+        WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
+          AND qty_on_hand > 0
+        ORDER BY created_at ASC, id ASC FOR UPDATE`,
+      [tenantId, itemId, warehouseId],
+    );
+    let remaining = qty;
+    for (const row of found.rows) {
+      if (remaining === 0) break;
+      const take = Math.min(toInt(row["qty_on_hand"]), remaining);
+      if (take <= 0) continue;
+      await client.query(
+        `UPDATE stock_lots SET qty_on_hand = qty_on_hand - $2, updated_at = now()
+          WHERE id = $1 AND qty_on_hand >= $2`,
+        [row["id"], take],
+      );
+      remaining -= take;
+    }
+  }
+
+  /**
+   * Move a QC-hold quantity on the receipt lot: release moves
+   * qty_qc_hold -> qty_on_hand, dispose moves qty_qc_hold down only.
+   * A legacy hold (recorded before M4, so no lot row) gets its lot
+   * created here with qty_qc_hold = the ledger remaining before this
+   * move, so the lot can never go negative; likewise a lot whose
+   * qty_qc_hold drifted below the ledger remaining is reconciled up
+   * to the ledger (the qc_hold_receipts ledger is the authority).
+   */
+  private async moveQcLot(
+    client: PoolClient,
+    receipt: QcHoldReceipt,
+    remainingBefore: number,
+    qty: number,
+    mode: "release" | "dispose",
+  ): Promise<void> {
+    const found = await client.query<Row>(
+      `SELECT ${LOT_COLUMNS} FROM stock_lots
+        WHERE tenant_id = $1 AND source_type = 'receipt' AND source_id = $2 FOR UPDATE`,
+      [receipt.tenantId, receipt.receiptLineId],
+    );
+    let lotId: string;
+    const row = found.rows[0];
+    if (!row) {
+      const inserted = await client.query<Row>(
+        `INSERT INTO stock_lots
+           (tenant_id, item_id, warehouse_id, lot_code, source_type, source_id, qty_qc_hold)
+         VALUES ($1, $2, $3, $4, 'receipt', $5, $6)
+         ON CONFLICT (tenant_id, lot_code)
+         DO UPDATE SET qty_qc_hold = GREATEST(stock_lots.qty_qc_hold, EXCLUDED.qty_qc_hold),
+                       updated_at = now()
+         RETURNING ${LOT_COLUMNS}`,
+        [
+          receipt.tenantId,
+          receipt.itemId,
+          receipt.warehouseId,
+          receiptLotCode(receipt.receiptLineId),
+          receipt.receiptLineId,
+          remainingBefore,
+        ],
+      );
+      lotId = (inserted.rows[0] as Row)["id"] as string;
+    } else {
+      const lot = mapStockLot(row);
+      lotId = lot.id;
+      if (lot.qtyQcHold < qty) {
+        await client.query(
+          `UPDATE stock_lots SET qty_qc_hold = $2, updated_at = now() WHERE id = $1`,
+          [lotId, remainingBefore],
+        );
+      }
+    }
+    const updated = await client.query<Row>(
+      mode === "release"
+        ? `UPDATE stock_lots
+              SET qty_qc_hold = qty_qc_hold - $2, qty_on_hand = qty_on_hand + $2,
+                  updated_at = now()
+            WHERE id = $1 AND qty_qc_hold >= $2
+            RETURNING ${LOT_COLUMNS}`
+        : `UPDATE stock_lots
+              SET qty_qc_hold = qty_qc_hold - $2, updated_at = now()
+            WHERE id = $1 AND qty_qc_hold >= $2
+            RETURNING ${LOT_COLUMNS}`,
+      [lotId, qty],
+    );
+    if ((updated.rowCount ?? 0) === 0) {
+      throw qcHoldInsufficient("QC-hold lot cannot cover the move");
+    }
   }
 
   // ------------------------------------------------------- saga consumer

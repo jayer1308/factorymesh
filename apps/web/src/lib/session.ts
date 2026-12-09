@@ -52,6 +52,9 @@ export function useSelectTenant() {
       void queryClient.invalidateQueries({ queryKey: ["prs"] });
       void queryClient.invalidateQueries({ queryKey: ["pos"] });
       void queryClient.invalidateQueries({ queryKey: ["qc-audit"] });
+      void queryClient.invalidateQueries({ queryKey: ["machines"] });
+      void queryClient.invalidateQueries({ queryKey: ["work-orders"] });
+      void queryClient.invalidateQueries({ queryKey: ["stock-lots"] });
     },
   });
 }
@@ -154,6 +157,20 @@ export function canInspectQc(me: AuthMeResponse | undefined): boolean {
   }
   const role = selectedRole(me);
   return role === "quality" || role === "company_admin";
+}
+
+/**
+ * M4 manufacturing roles (GOAL-007): the `production` role +
+ * company_admin plan/schedule/run work orders and record machine
+ * failures; executive and every other role are read-only.
+ * platform_admin keeps full access (M1 model).
+ */
+export function canWriteProduction(me: AuthMeResponse | undefined): boolean {
+  if (me?.isPlatformAdmin) {
+    return true;
+  }
+  const role = selectedRole(me);
+  return role === "production" || role === "company_admin";
 }
 
 export function selectedTenantName(me: AuthMeResponse | undefined): string | undefined {

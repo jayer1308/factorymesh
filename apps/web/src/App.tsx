@@ -9,6 +9,7 @@ import NewQuotePage from "./pages/NewQuotePage.js";
 import OrderDetailPage from "./pages/OrderDetailPage.js";
 import PurchasingPage from "./pages/PurchasingPage.js";
 import PurchaseOrderDetailPage from "./pages/PurchaseOrderDetailPage.js";
+import ManufacturingPage from "./pages/ManufacturingPage.js";
 import OfflinePanel from "./pwa/OfflinePanel.js";
 
 const queryClient = new QueryClient();
@@ -40,6 +41,9 @@ export default function App() {
             <Link to="/purchasing" className="text-slate-700 hover:text-slate-900">
               Mua hàng
             </Link>
+            <Link to="/manufacturing" className="text-slate-700 hover:text-slate-900">
+              Sản xuất
+            </Link>
           </nav>
         </header>
         <OfflinePanel />
@@ -53,6 +57,7 @@ export default function App() {
           <Route path="/sales/orders/:orderId" element={<OrderDetailPage />} />
           <Route path="/purchasing" element={<PurchasingPage />} />
           <Route path="/purchasing/pos/:poId" element={<PurchaseOrderDetailPage />} />
+          <Route path="/manufacturing" element={<ManufacturingPage />} />
         </Routes>
       </BrowserRouter>
     </QueryClientProvider>
