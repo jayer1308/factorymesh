@@ -1023,6 +1023,37 @@ export interface ReceivePoLineInput {
   uom?: DocumentLineUom;
 }
 
+export interface ReceivePoInput {
+  lines: ReceivePoLineInput[];
+  /**
+   * Intervention 2 (GOAL-006): required by the backend iff a line
+   * over-receives (within the tenant's tolerance policy); omit otherwise.
+   */
+  overReceiptReason?: string;
+}
+
+/**
+ * Over-receipt tolerance policy, purchasing service (GOAL-006).
+ * Tenant-scoped; `version` increments on every change. No policy
+ * configured means zero tolerance (GET answers 404).
+ */
+export interface OverReceiptPolicy {
+  tenantId: string;
+  /** Allowed over-receipt as a percent of the ordered qty, 0..100. */
+  tolerancePercent: number;
+  /** Absolute cap on the over-received qty; null = no cap. */
+  maxOverQty: number | null;
+  version: number;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OverReceiptPolicyInput {
+  tolerancePercent: number;
+  maxOverQty?: number | null;
+}
+
 export interface CancelPoLineInput {
   itemId: string;
   qty: number;
@@ -1050,6 +1081,15 @@ export interface ReceiptLine extends LineConversion {
   reason: string | null;
   createdAt: string;
   updatedAt: string;
+  /**
+   * Intervention 2 (GOAL-006): present only when the line was
+   * over-received within the tolerance policy; absent otherwise.
+   */
+  qtyOrdered?: number;
+  qtyOverReceived?: number;
+  overReceiptReason?: string;
+  tolerancePolicyVersion?: number;
+  tolerancePercent?: number;
 }
 
 /** Receipt, purchasing service. */
@@ -1200,13 +1240,16 @@ export async function createPo(
 /**
  * POST /api/v1/tenants/:tenantId/pos/:poId/receive.
  * Goods land in QC-hold (never usable stock) until they pass QC.
- * A receipt above the ordered quantity is refused with 400 (R-4).
+ * Over-receipt (GOAL-006): within the tenant's tolerance policy and
+ * with `overReceiptReason` it is accepted; beyond the tolerance (or
+ * with no policy) it fails 400 OVER_RECEIPT, and within tolerance
+ * without a reason 400 OVER_RECEIPT_REASON_REQUIRED.
  */
 export async function receivePo(
   baseUrl: string,
   tenantId: string,
   poId: string,
-  input: { lines: ReceivePoLineInput[] },
+  input: ReceivePoInput,
   csrfToken: string,
 ): Promise<Receipt> {
   return requestJson<Receipt>(baseUrl, `/api/v1/tenants/${tenantId}/pos/${poId}/receive`, {
@@ -1232,6 +1275,39 @@ export async function cancelPo(
     body: JSON.stringify(input),
     csrfToken,
   });
+}
+
+/* Over-receipt tolerance policy (GOAL-006) ---------------------------- */
+
+/**
+ * GET /api/v1/tenants/:tenantId/over-receipt-policy.
+ * Throws ApiClientError with status 404 when no policy is configured
+ * (zero tolerance). The BFF also exposes the session-tenant alias
+ * GET /api/purchasing/over-receipt-policy for the same resource.
+ */
+export async function getOverReceiptPolicy(
+  baseUrl: string,
+  tenantId: string,
+): Promise<OverReceiptPolicy> {
+  return requestJson<OverReceiptPolicy>(baseUrl, `/api/v1/tenants/${tenantId}/over-receipt-policy`);
+}
+
+/**
+ * PUT /api/v1/tenants/:tenantId/over-receipt-policy.
+ * Backend restricts this to company_admin + approver; the returned
+ * policy carries the incremented version.
+ */
+export async function upsertOverReceiptPolicy(
+  baseUrl: string,
+  tenantId: string,
+  input: OverReceiptPolicyInput,
+  csrfToken: string,
+): Promise<OverReceiptPolicy> {
+  return requestJson<OverReceiptPolicy>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/over-receipt-policy`,
+    { method: "PUT", body: JSON.stringify(input), csrfToken },
+  );
 }
 
 /* Receipts ------------------------------------------------------------ */

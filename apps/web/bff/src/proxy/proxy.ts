@@ -13,6 +13,9 @@ import type { BffSession } from "../auth/session.js";
  *
  * M3 adds: /prs, /pos, /receipts -> purchasing :3009;
  * /qc/* (inspections, audit) -> manufacturing :3003.
+ * Intervention 2 (GOAL-006) adds /over-receipt-policy -> purchasing,
+ * plus the session-tenant alias GET/PUT /api/purchasing/over-receipt-policy,
+ * rewritten to /api/v1/tenants/<selectedTenantId>/over-receipt-policy.
  *
  * Enforcement, before any forward:
  *  - a logged-in session with an access token (401 otherwise);
@@ -50,8 +53,14 @@ export function serviceBaseUrl(service: ProxyServiceName): string {
   return process.env[SERVICE_ENV_VARS[service]] ?? SERVICE_BASE_URLS[service];
 }
 
+/** Session-tenant alias for the over-receipt tolerance policy (GOAL-006). */
+export const OVER_RECEIPT_POLICY_ALIAS = "/api/purchasing/over-receipt-policy";
+
 /** Resolve which backend service owns a /api/v1/... path. */
 export function resolveProxyTarget(pathname: string): ProxyServiceName | null {
+  if (pathname === OVER_RECEIPT_POLICY_ALIAS) {
+    return "purchasing";
+  }
   if (!pathname.startsWith("/api/v1/")) {
     return null;
   }
@@ -80,7 +89,12 @@ export function resolveProxyTarget(pathname: string): ProxyServiceName | null {
   if (resource === "payments") {
     return "finance";
   }
-  if (resource === "prs" || resource === "pos" || resource === "receipts") {
+  if (
+    resource === "prs" ||
+    resource === "pos" ||
+    resource === "receipts" ||
+    resource === "over-receipt-policy"
+  ) {
     return "purchasing";
   }
   return "platform";
@@ -135,9 +149,11 @@ export interface ProxyOptions {
 export function createProxyMiddleware(options: ProxyOptions = {}) {
   const fetchFn = options.fetchFn ?? fetch;
   return async (req: Request, res: ExpressResponse, next: NextFunction): Promise<void> => {
-    // Mounted without a path prefix: only /api/v1/* is proxied.
+    // Mounted without a path prefix: /api/v1/* plus the over-receipt
+    // policy alias are proxied.
     const fullPath = req.path;
-    if (!fullPath.startsWith("/api/v1/")) {
+    const isPolicyAlias = fullPath === OVER_RECEIPT_POLICY_ALIAS;
+    if (!fullPath.startsWith("/api/v1/") && !isPolicyAlias) {
       next();
       return;
     }
@@ -156,10 +172,20 @@ export function createProxyMiddleware(options: ProxyOptions = {}) {
       res.status(403).json({ code: "TENANT_FORBIDDEN", message: "Không thuộc tổ chức này." });
       return;
     }
+    // The alias carries no tenant in the path: the session's selected
+    // tenant scopes it, exactly like the tenant check above.
+    let upstreamPath = fullPath;
+    if (isPolicyAlias) {
+      if (!session.selectedTenantId) {
+        res.status(403).json({ code: "TENANT_FORBIDDEN", message: "Vui lòng chọn một tổ chức." });
+        return;
+      }
+      upstreamPath = `/api/v1/tenants/${session.selectedTenantId}/over-receipt-policy`;
+    }
     const query = req.originalUrl.includes("?")
       ? req.originalUrl.slice(req.originalUrl.indexOf("?"))
       : "";
-    const upstreamUrl = `${serviceBaseUrl(target)}${fullPath}${query}`;
+    const upstreamUrl = `${serviceBaseUrl(target)}${upstreamPath}${query}`;
     let body: Buffer | undefined;
     try {
       body = await readRequestBody(req);

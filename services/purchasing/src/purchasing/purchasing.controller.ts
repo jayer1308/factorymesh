@@ -7,6 +7,7 @@ import {
   Inject,
   Param,
   Post,
+  Put,
   Query,
   Req,
   UseGuards,
@@ -39,7 +40,8 @@ function bearerOf(authorization: string | undefined): string {
  * company_admin + approver approve PRs; warehouse may also receive;
  * quality + company_admin decide QC and disposition (called by
  * Manufacturing's QC endpoints with the user's Bearer token forwarded);
- * reads require any member.
+ * company_admin + approver set the over-receipt tolerance policy
+ * (GOAL-006); reads require any member.
  */
 @Controller("api/v1/tenants/:tenantId")
 @UseGuards(TenantAuthGuard)
@@ -48,6 +50,26 @@ export class PurchasingController {
     @Inject(PurchasingService)
     private readonly purchasing: PurchasingService,
   ) {}
+
+  // -- over-receipt tolerance policy (GOAL-006) ----------------------------
+
+  @Get("over-receipt-policy")
+  @ApiOperation({ summary: "Get the tenant over-receipt tolerance policy (404 when none)" })
+  getOverReceiptPolicy(@Param("tenantId") tenantId: string) {
+    return this.purchasing.getOverReceiptPolicy(tenantId);
+  }
+
+  @Put("over-receipt-policy")
+  @RequireRoles("company_admin", "approver")
+  @HttpCode(200)
+  @ApiOperation({ summary: "Create/replace the over-receipt policy (company_admin or approver)" })
+  upsertOverReceiptPolicy(
+    @Param("tenantId") tenantId: string,
+    @Body() body: unknown,
+    @Req() req: AuthedRequest,
+  ) {
+    return this.purchasing.upsertOverReceiptPolicy(tenantId, body, actorOf(req));
+  }
 
   // -- purchase requisitions ----------------------------------------------
 
@@ -109,7 +131,9 @@ export class PurchasingController {
   @Post("pos/:poId/receive")
   @RequireRoles("purchasing", "warehouse", "company_admin")
   @HttpCode(201)
-  @ApiOperation({ summary: "Receive goods against a PO into QC-hold (over-receipt -> 400)" })
+  @ApiOperation({
+    summary: "Receive goods against a PO into QC-hold (over-receipt beyond tolerance -> 400)",
+  })
   receivePo(
     @Param("tenantId") tenantId: string,
     @Param("poId") poId: string,

@@ -680,4 +680,368 @@ describe("PurchasingService — PR → PO → receive → QC → usable stock", 
     const fetchedReceipt = await service.getReceipt(T1, receipt.id);
     expect(fetchedReceipt.lines.map((l) => l.itemId)).toEqual([ITEM_B, ITEM_A]);
   });
+
+  // -- intervention 2 (GOAL-006): over-receipt tolerance ------------------
+  // makePo(): ITEM_A ordered 10, ITEM_B ordered 5.
+
+  it("has no policy by default (404) and versions + audits policy changes", async () => {
+    const missing = service.getOverReceiptPolicy(T1);
+    await expect(missing).rejects.toMatchObject({
+      response: { code: "NOT_FOUND" },
+      status: 404,
+    });
+    const created = await service.upsertOverReceiptPolicy(T1, { tolerancePercent: 10 }, ADMIN);
+    expect(created).toMatchObject({
+      tenantId: T1,
+      tolerancePercent: 10,
+      maxOverQty: null,
+      version: 1,
+      updatedBy: "u-admin",
+    });
+    const updated = await service.upsertOverReceiptPolicy(
+      T1,
+      { tolerancePercent: 20, maxOverQty: 3 },
+      { userId: "u-appr", role: "approver" },
+    );
+    expect(updated).toMatchObject({ tolerancePercent: 20, maxOverQty: 3, version: 2 });
+    expect(await service.getOverReceiptPolicy(T1)).toMatchObject({ version: 2 });
+    const audit = await service.listAudit(T1, T1);
+    const changes = audit.filter((a) => a.action === "purchasing.over_receipt_policy.updated");
+    expect(changes).toHaveLength(2);
+    expect(changes[0]).toMatchObject({
+      resourceType: "over_receipt_policy",
+      resourceId: T1,
+      details: { tolerancePercent: 20, maxOverQty: 3, version: 2 },
+    });
+    // Out-of-range policy values are refused.
+    const badPercent = service.upsertOverReceiptPolicy(T1, { tolerancePercent: 101 }, ADMIN);
+    await expect(badPercent).rejects.toMatchObject({ response: { code: "VALIDATION_FAILED" } });
+    const badCap = service.upsertOverReceiptPolicy(
+      T1,
+      { tolerancePercent: 10, maxOverQty: 0 },
+      ADMIN,
+    );
+    await expect(badCap).rejects.toMatchObject({ response: { code: "VALIDATION_FAILED" } });
+  });
+
+  it("accepts over-receipt within tolerance + reason, records + audits it, QC-holds full qty", async () => {
+    await service.upsertOverReceiptPolicy(T1, { tolerancePercent: 10 }, ADMIN);
+    const po = await makePo();
+    const receipt = await service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [
+          { itemId: ITEM_A, qty: 11, warehouseId: WH },
+          { itemId: ITEM_B, qty: 5, warehouseId: WH },
+        ],
+        overReceiptReason: "supplier shipped one extra",
+      },
+      PURCHASER,
+      "token",
+    );
+    const [over, ordinary] = receipt.lines;
+    expect(over).toMatchObject({
+      qtyReceived: 11,
+      qtyOrdered: 10,
+      qtyOverReceived: 1,
+      overReceiptReason: "supplier shipped one extra",
+      tolerancePolicyVersion: 1,
+      tolerancePercent: 10,
+    });
+    // Ordinary line carries none of the over-receipt fields.
+    expect(ordinary?.qtyReceived).toBe(5);
+    expect(ordinary).not.toHaveProperty("qtyOverReceived");
+    expect(ordinary).not.toHaveProperty("overReceiptReason");
+    expect(db.receiptLines[0]).toMatchObject({
+      qty_ordered: 10,
+      qty_over_received: 1,
+      over_receipt_reason: "supplier shipped one extra",
+      tolerance_policy_version: 1,
+      tolerance_percent: 10,
+    });
+    expect(db.receiptLines[1]).toMatchObject({
+      qty_ordered: null,
+      qty_over_received: null,
+      over_receipt_reason: null,
+      tolerance_policy_version: null,
+      tolerance_percent: null,
+    });
+    // Full quantity (over portion included) lands in QC-hold.
+    expect(inventoryCalls.map((c) => [c.op, c.qty])).toEqual([
+      ["qc-hold", 11],
+      ["qc-hold", 5],
+    ]);
+    const after = await service.getPo(T1, po.id);
+    expect(after.status).toBe("fully_received");
+    expect(after.lines[0]?.qtyReceived).toBe(11);
+    // One audit row for the over-received line, with full details.
+    const audit = await service.listAudit(T1, receipt.id);
+    const overs = audit.filter((a) => a.action === "purchasing.receipt.over_received");
+    expect(overs).toHaveLength(1);
+    expect(overs[0]).toMatchObject({
+      resourceType: "receipt",
+      resourceId: receipt.id,
+      reason: "supplier shipped one extra",
+      details: {
+        itemId: ITEM_A,
+        poId: po.id,
+        poLineId: po.lines[0]?.id,
+        qtyOrdered: 10,
+        qtyReceivedBefore: 0,
+        qtyReceived: 11,
+        qtyOverReceived: 1,
+        tolerancePercent: 10,
+        maxOverQty: null,
+        allowedOverQty: 1,
+        policyVersion: 1,
+        reason: "supplier shipped one extra",
+      },
+    });
+    // Record survives a re-read.
+    const fetched = await service.getReceipt(T1, receipt.id);
+    expect(fetched.lines[0]?.qtyOverReceived).toBe(1);
+  });
+
+  it("refuses beyond tolerance with OVER_RECEIPT and no writes", async () => {
+    await service.upsertOverReceiptPolicy(T1, { tolerancePercent: 10 }, ADMIN);
+    const po = await makePo();
+    const over = service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [{ itemId: ITEM_A, qty: 12, warehouseId: WH }],
+        overReceiptReason: "two extra",
+      },
+      PURCHASER,
+      "token",
+    );
+    await expect(over).rejects.toMatchObject({
+      response: { code: "OVER_RECEIPT" },
+      status: 400,
+    });
+    expect(db.receipts).toHaveLength(0);
+    expect(db.receiptLines).toHaveLength(0);
+    expect(inventoryCalls).toHaveLength(0);
+    expect(
+      db.auditLog.filter((r) => r["action"] === "purchasing.receipt.over_received"),
+    ).toHaveLength(0);
+    expect((await service.getPo(T1, po.id)).lines[0]?.qtyReceived).toBe(0);
+  });
+
+  it("refuses within tolerance without a reason (missing or blank), no writes", async () => {
+    await service.upsertOverReceiptPolicy(T1, { tolerancePercent: 10 }, ADMIN);
+    const po = await makePo();
+    const missing = service.receivePo(
+      T1,
+      po.id,
+      { lines: [{ itemId: ITEM_A, qty: 11, warehouseId: WH }] },
+      PURCHASER,
+      "token",
+    );
+    await expect(missing).rejects.toMatchObject({
+      response: { code: "OVER_RECEIPT_REASON_REQUIRED" },
+      status: 400,
+    });
+    const blank = service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [{ itemId: ITEM_A, qty: 11, warehouseId: WH }],
+        overReceiptReason: "   ",
+      },
+      PURCHASER,
+      "token",
+    );
+    await expect(blank).rejects.toMatchObject({
+      response: { code: "OVER_RECEIPT_REASON_REQUIRED" },
+    });
+    expect(db.receipts).toHaveLength(0);
+    expect(inventoryCalls).toHaveLength(0);
+    // A reason with no over-receipt is harmless and records nothing.
+    const receipt = await service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [{ itemId: ITEM_A, qty: 10, warehouseId: WH }],
+        overReceiptReason: "not needed",
+      },
+      PURCHASER,
+      "token",
+    );
+    expect(receipt.lines[0]).not.toHaveProperty("qtyOverReceived");
+    expect(
+      db.auditLog.filter((r) => r["action"] === "purchasing.receipt.over_received"),
+    ).toHaveLength(0);
+  });
+
+  it("absolute cap binds below the percent allowance", async () => {
+    // 50% of 10 = 5, capped at 2.
+    await service.upsertOverReceiptPolicy(T1, { tolerancePercent: 50, maxOverQty: 2 }, ADMIN);
+    const po = await makePo();
+    const over = service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [{ itemId: ITEM_A, qty: 13, warehouseId: WH }],
+        overReceiptReason: "three extra",
+      },
+      PURCHASER,
+      "token",
+    );
+    await expect(over).rejects.toMatchObject({ response: { code: "OVER_RECEIPT" } });
+    const receipt = await service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [{ itemId: ITEM_A, qty: 12, warehouseId: WH }],
+        overReceiptReason: "two extra",
+      },
+      PURCHASER,
+      "token",
+    );
+    expect(receipt.lines[0]).toMatchObject({ qtyReceived: 12, qtyOverReceived: 2 });
+    const audit = await service.listAudit(T1, receipt.id);
+    expect(
+      audit.find((a) => a.action === "purchasing.receipt.over_received")?.details,
+    ).toMatchObject({ maxOverQty: 2, allowedOverQty: 2 });
+  });
+
+  it("box-of-10 over-receipt converts first, tolerance math in base units", async () => {
+    // Box PO: ITEM_A ordered 20 base (2 boxes). 50% allowance = 10 base.
+    await service.upsertOverReceiptPolicy(T1, { tolerancePercent: 50 }, ADMIN);
+    const { po } = await makeBoxPo();
+    const receipt = await service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [{ itemId: ITEM_A, qty: 3, uom: "box-of-10", warehouseId: WH }],
+        overReceiptReason: "one extra box",
+      },
+      PURCHASER,
+      "token",
+    );
+    expect(receipt.lines[0]).toMatchObject({
+      qtyReceived: 30,
+      uom: "box-of-10",
+      conversionFactor: 10,
+      uomQty: 3,
+      baseQty: 30,
+      qtyOrdered: 20,
+      qtyOverReceived: 10,
+      overReceiptReason: "one extra box",
+      tolerancePolicyVersion: 1,
+      tolerancePercent: 50,
+    });
+    expect(inventoryCalls.map((c) => [c.op, c.qty])).toEqual([["qc-hold", 30]]);
+    const audit = await service.listAudit(T1, receipt.id);
+    // Conversion audit preserved alongside the over-receipt audit.
+    expect(audit.filter((a) => a.action === "unit_conversion.recorded")).toHaveLength(1);
+    expect(
+      audit.find((a) => a.action === "purchasing.receipt.over_received")?.details,
+    ).toMatchObject({ qtyOrdered: 20, qtyReceived: 30, qtyOverReceived: 10, allowedOverQty: 10 });
+  });
+
+  it("fully_received PO: PO_STATE_INVALID without policy, receives within tolerance with one", async () => {
+    const po = await makePo();
+    await service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [
+          { itemId: ITEM_A, qty: 10, warehouseId: WH },
+          { itemId: ITEM_B, qty: 5, warehouseId: WH },
+        ],
+      },
+      PURCHASER,
+      "token",
+    );
+    expect((await service.getPo(T1, po.id)).status).toBe("fully_received");
+    const noPolicy = service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [{ itemId: ITEM_A, qty: 1, warehouseId: WH }],
+        overReceiptReason: "one extra",
+      },
+      PURCHASER,
+      "token",
+    );
+    await expect(noPolicy).rejects.toMatchObject({ response: { code: "PO_STATE_INVALID" } });
+    // 20% of 10 = 2 allowed on ITEM_A.
+    await service.upsertOverReceiptPolicy(T1, { tolerancePercent: 20 }, ADMIN);
+    const receipt = await service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [{ itemId: ITEM_A, qty: 2, warehouseId: WH }],
+        overReceiptReason: "two extra",
+      },
+      PURCHASER,
+      "token",
+    );
+    expect(receipt.lines[0]).toMatchObject({ qtyReceived: 2, qtyOverReceived: 2 });
+    const after = await service.getPo(T1, po.id);
+    expect(after.status).toBe("fully_received");
+    expect(after.lines[0]?.qtyReceived).toBe(12);
+    // One more is beyond the cumulative allowance.
+    const beyond = service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [{ itemId: ITEM_A, qty: 1, warehouseId: WH }],
+        overReceiptReason: "one more",
+      },
+      PURCHASER,
+      "token",
+    );
+    await expect(beyond).rejects.toMatchObject({ response: { code: "OVER_RECEIPT" } });
+  });
+
+  it("partial receipts: cumulative overage is capped across receipts", async () => {
+    // 20% of 10 = 2 cumulative allowed on ITEM_A.
+    await service.upsertOverReceiptPolicy(T1, { tolerancePercent: 20 }, ADMIN);
+    const po = await makePo();
+    const first = await service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [{ itemId: ITEM_A, qty: 11, warehouseId: WH }],
+        overReceiptReason: "one extra",
+      },
+      PURCHASER,
+      "token",
+    );
+    expect(first.lines[0]?.qtyOverReceived).toBe(1);
+    // +2 more would make the cumulative overage 3 > 2.
+    const over = service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [{ itemId: ITEM_A, qty: 2, warehouseId: WH }],
+        overReceiptReason: "two more",
+      },
+      PURCHASER,
+      "token",
+    );
+    await expect(over).rejects.toMatchObject({ response: { code: "OVER_RECEIPT" } });
+    expect(db.receipts).toHaveLength(1);
+    // +1 reaches exactly the allowance; the whole unit is over-received.
+    const second = await service.receivePo(
+      T1,
+      po.id,
+      {
+        lines: [{ itemId: ITEM_A, qty: 1, warehouseId: WH }],
+        overReceiptReason: "one more",
+      },
+      PURCHASER,
+      "token",
+    );
+    expect(second.lines[0]).toMatchObject({ qtyReceived: 1, qtyOverReceived: 1 });
+    const audit = await service.listAudit(T1, second.id);
+    expect(
+      audit.find((a) => a.action === "purchasing.receipt.over_received")?.details,
+    ).toMatchObject({ qtyReceivedBefore: 11, qtyReceived: 1, qtyOverReceived: 1 });
+    expect((await service.getPo(T1, po.id)).lines[0]?.qtyReceived).toBe(12);
+  });
 });

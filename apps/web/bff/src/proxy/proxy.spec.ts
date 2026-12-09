@@ -98,6 +98,8 @@ describe("resolveProxyTarget", () => {
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/pos/po1/receive`)).toBe("purchasing");
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/pos/po1/cancel`)).toBe("purchasing");
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/receipts`)).toBe("purchasing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/over-receipt-policy`)).toBe("purchasing");
+    expect(resolveProxyTarget("/api/purchasing/over-receipt-policy")).toBe("purchasing");
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/qc/inspections`)).toBe("manufacturing");
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/qc/inspections/i1/decide`)).toBe(
       "manufacturing",
@@ -308,6 +310,53 @@ describe("createProxyMiddleware", () => {
     expect(url).toBe(`http://localhost:3001/api/v1/tenants/${T1}/orders/o1/ship`);
     expect(res.statusCode).toBe(409);
     expect(JSON.parse(String(res.body))).toEqual(conflictBody);
+  });
+
+  it("rewrites the over-receipt-policy alias to the session tenant (GOAL-006)", async () => {
+    const fetchFn = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ tenantId: T1, tolerancePercent: 10, version: 2 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    const middleware = createProxyMiddleware({ fetchFn });
+    const req = mockReq(
+      {
+        method: "PUT",
+        path: "/api/purchasing/over-receipt-policy",
+        originalUrl: "/api/purchasing/over-receipt-policy",
+        headers: { "content-type": "application/json" },
+        session,
+      },
+      JSON.stringify({ tolerancePercent: 10, maxOverQty: null }),
+    );
+    const res = mockRes();
+    await middleware(req as never, res as never, vi.fn());
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchFn.mock.calls[0] as [string, Record<string, unknown>];
+    expect(url).toBe(`http://localhost:3009/api/v1/tenants/${T1}/over-receipt-policy`);
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(Buffer.from(init.body as Uint8Array).toString("utf8"))).toEqual({
+      tolerancePercent: 10,
+      maxOverQty: null,
+    });
+    expect(res.statusCode).toBe(200);
+  });
+
+  it("rejects the over-receipt-policy alias without a selected tenant", async () => {
+    const fetchFn = vi.fn();
+    const middleware = createProxyMiddleware({ fetchFn });
+    const req = mockReq({
+      method: "GET",
+      path: "/api/purchasing/over-receipt-policy",
+      originalUrl: "/api/purchasing/over-receipt-policy",
+      session: { ...session, selectedTenantId: null },
+    });
+    const res = mockRes();
+    await middleware(req as never, res as never, vi.fn());
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(403);
+    expect(res.body).toMatchObject({ code: "TENANT_FORBIDDEN" });
   });
 
   it("returns 502 when the upstream is unreachable", async () => {

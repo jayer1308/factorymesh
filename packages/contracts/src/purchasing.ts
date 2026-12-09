@@ -116,9 +116,10 @@ export const PoLineSchema = z
     lineTotal: z.number().nonnegative(),
     ...lineConversionFields,
   })
-  .refine((v) => v.qtyReceived + v.qtyCancelled <= v.qtyOrdered, {
-    message: "received + cancelled must not exceed ordered",
-  })
+  // No received+cancelled <= ordered refine: over-receipt within the
+  // tenant's tolerance policy (GOAL-006) legitimately makes
+  // qtyReceived exceed qtyOrdered. The Purchasing service enforces
+  // the tolerance bound at receive time.
   .refine((v) => v.qtyQcPassed + v.qtyQcFailed <= v.qtyReceived, {
     message: "QC-passed + QC-failed must not exceed received",
   });
@@ -163,8 +164,57 @@ export type ReceivePoLine = z.infer<typeof ReceivePoLineSchema>;
 
 export const ReceivePoSchema = z.object({
   lines: z.array(ReceivePoLineSchema).min(1),
+  /**
+   * Why goods beyond the ordered quantity are being accepted.
+   * Required iff any line over-receives (portion beyond remaining
+   * ordered-cancelled, in base units after box-of-10 conversion);
+   * the service refuses with OVER_RECEIPT_REASON_REQUIRED when an
+   * over-receipt within tolerance arrives without it.
+   */
+  overReceiptReason: z.string().min(1).max(500).optional(),
 });
 export type ReceivePo = z.infer<typeof ReceivePoSchema>;
+
+// --- over-receipt tolerance policy (GOAL-006) ----------------------------
+
+/**
+ * Tenant-scoped over-receipt tolerance. Allowed cumulative
+ * over-received quantity per PO line =
+ * min(floor(qtyOrdered * tolerancePercent / 100), maxOverQty if set).
+ * No policy configured = zero tolerance (exact M3 refusal).
+ * Version starts at 1 and increments on every change; receipt lines
+ * snapshot the version/percent they were accepted under.
+ */
+export const OverReceiptPolicySchema = z.object({
+  tenantId: z.string().uuid(),
+  tolerancePercent: z.number().min(0).max(100),
+  maxOverQty: z.number().int().positive().nullable(),
+  version: z.number().int().positive(),
+  updatedBy: z.string().min(1),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type OverReceiptPolicy = z.infer<typeof OverReceiptPolicySchema>;
+
+/** PUT over-receipt-policy body (full replacement of the policy). */
+export const UpsertOverReceiptPolicySchema = z.object({
+  tolerancePercent: z.number().min(0).max(100),
+  maxOverQty: z.number().int().positive().nullable().optional(),
+});
+export type UpsertOverReceiptPolicy = z.infer<typeof UpsertOverReceiptPolicySchema>;
+
+/**
+ * Allowed cumulative over-received quantity (base units) for a PO
+ * line ordered at `qtyOrdered` under `policy`. No policy = 0.
+ */
+export function overReceiptAllowance(
+  qtyOrdered: number,
+  policy: Pick<OverReceiptPolicy, "tolerancePercent" | "maxOverQty"> | null | undefined,
+): number {
+  if (!policy) return 0;
+  const byPercent = Math.floor((qtyOrdered * policy.tolerancePercent) / 100);
+  return policy.maxOverQty == null ? byPercent : Math.min(byPercent, policy.maxOverQty);
+}
 
 export const CancelPoLineSchema = z.object({
   itemId: z.string().uuid(),
@@ -205,6 +255,19 @@ export const ReceiptLineSchema = z.object({
   /** Who decided the QC outcome / disposition (from the request body). */
   decidedBy: z.string().min(1).nullable(),
   reason: z.string().min(1).nullable(),
+  /**
+   * Over-receipt record (GOAL-006), present only on lines that
+   * over-received: the PO line's ordered quantity snapshot, the
+   * portion of THIS receipt beyond remaining ordered-cancelled
+   * (base units), the reason given, and the tolerance policy
+   * version/percent in force. Absent on every other line, so
+   * pre-GOAL-006 documents stay byte-identical.
+   */
+  qtyOrdered: z.number().int().positive().optional(),
+  qtyOverReceived: z.number().int().positive().optional(),
+  overReceiptReason: z.string().min(1).max(500).optional(),
+  tolerancePolicyVersion: z.number().int().positive().optional(),
+  tolerancePercent: z.number().min(0).max(100).optional(),
   ...lineConversionFields,
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),

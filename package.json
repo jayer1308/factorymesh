@@ -23,7 +23,7 @@
     "format": "prettier --check .",
     "format:write": "prettier --write .",
     "install:all": "pnpm install",
-    "integration": "bash scripts/check-compose.sh && bash scripts/check-db-isolation.sh && bash scripts/check-m2-integration.sh && bash scripts/check-m3-integration.sh && bash scripts/check-int1-integration.sh",
+    "integration": "bash scripts/check-compose.sh && bash scripts/check-db-isolation.sh && bash scripts/check-m2-integration.sh && bash scripts/check-m3-integration.sh && bash scripts/check-int1-integration.sh && bash scripts/check-int2-integration.sh",
     "lint": "pnpm -r run lint",
     "test": "pnpm -r --filter=!@factorymesh/e2e run test",
     "typecheck": "pnpm -r run typecheck",

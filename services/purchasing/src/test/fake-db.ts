@@ -18,6 +18,7 @@ export interface FakeDb {
   receiptLines: Row[];
   auditLog: Row[];
   outbox: Row[];
+  overReceiptPolicies: Row[];
 }
 
 const FIXED_NOW = new Date("2026-12-04T00:00:00.000Z");
@@ -32,6 +33,7 @@ export function createFakeDb(): FakeDb {
     receiptLines: [],
     auditLog: [],
     outbox: [],
+    overReceiptPolicies: [],
   };
 }
 
@@ -69,7 +71,7 @@ export function fakePool(db: FakeDb): Pool {
     params: unknown[] = [],
   ): Promise<{ rows: Row[]; rowCount: number }> => {
     const normalized = sql.replace(/\s+/g, " ").trim();
-    const [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11] = params as unknown[];
+    const [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14] = params as unknown[];
 
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(normalized)) return { rows: [], rowCount: 0 };
 
@@ -261,6 +263,11 @@ export function fakePool(db: FakeDb): Pool {
         conversion_factor: p7 ?? null,
         uom_qty: p8 ?? null,
         base_qty: p9 ?? null,
+        qty_ordered: p10 ?? null,
+        qty_over_received: p11 ?? null,
+        over_receipt_reason: p12 ?? null,
+        tolerance_policy_version: p13 ?? null,
+        tolerance_percent: p14 ?? null,
         qty_qc_passed: 0,
         qty_qc_failed: 0,
         qty_disposed: 0,
@@ -328,6 +335,35 @@ export function fakePool(db: FakeDb): Pool {
       row["status"] = p1;
       row["updated_at"] = FIXED_NOW;
       return { rows: [row], rowCount: 1 };
+    }
+
+    // -- over-receipt policy ----------------------------------------------
+    if (normalized.startsWith("INSERT INTO over_receipt_policies")) {
+      // Upsert: version starts at 1, increments on every change.
+      const existing = db.overReceiptPolicies.find((r) => r["tenant_id"] === p0);
+      if (existing) {
+        existing["tolerance_percent"] = p1;
+        existing["max_over_qty"] = p2 ?? null;
+        existing["version"] = Number(existing["version"]) + 1;
+        existing["updated_by"] = p3;
+        existing["updated_at"] = FIXED_NOW;
+        return { rows: [existing], rowCount: 1 };
+      }
+      const row: Row = {
+        tenant_id: p0,
+        tolerance_percent: p1,
+        max_over_qty: p2 ?? null,
+        version: 1,
+        updated_by: p3,
+        created_at: FIXED_NOW,
+        updated_at: FIXED_NOW,
+      };
+      db.overReceiptPolicies.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (normalized.startsWith("SELECT * FROM over_receipt_policies WHERE tenant_id = $1")) {
+      const rows = db.overReceiptPolicies.filter((r) => r["tenant_id"] === p0);
+      return { rows, rowCount: rows.length };
     }
 
     // -- audit log --------------------------------------------------------

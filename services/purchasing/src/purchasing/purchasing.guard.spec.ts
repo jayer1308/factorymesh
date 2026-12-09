@@ -172,4 +172,41 @@ describe("PurchasingController auth + roles (HTTP)", () => {
     expect(over.status).toBe(400);
     expect(over.body.code).toBe("OVER_RECEIPT");
   });
+
+  it("over-receipt policy: GET 404 then any member; PUT company_admin/approver only", async () => {
+    const missing = await request(app.getHttpServer())
+      .get(`/api/v1/tenants/${T1}/over-receipt-policy`)
+      .set("Authorization", "Bearer exec-token");
+    expect(missing.status).toBe(404);
+    expect(missing.body.code).toBe("NOT_FOUND");
+    const denied = await request(app.getHttpServer())
+      .put(`/api/v1/tenants/${T1}/over-receipt-policy`)
+      .set("Authorization", "Bearer purchasing-token")
+      .send({ tolerancePercent: 10 });
+    expect(denied.status).toBe(403);
+    expect(denied.body.code).toBe("ROLE_FORBIDDEN");
+    const created = await request(app.getHttpServer())
+      .put(`/api/v1/tenants/${T1}/over-receipt-policy`)
+      .set("Authorization", "Bearer approver-token")
+      .send({ tolerancePercent: 10 });
+    expect(created.status).toBe(200);
+    expect(created.body).toMatchObject({
+      tenantId: T1,
+      tolerancePercent: 10,
+      maxOverQty: null,
+      version: 1,
+      updatedBy: "u-appr",
+    });
+    const updated = await request(app.getHttpServer())
+      .put(`/api/v1/tenants/${T1}/over-receipt-policy`)
+      .set("Authorization", "Bearer admin-token")
+      .send({ tolerancePercent: 20, maxOverQty: 3 });
+    expect(updated.status).toBe(200);
+    expect(updated.body).toMatchObject({ tolerancePercent: 20, maxOverQty: 3, version: 2 });
+    const fetched = await request(app.getHttpServer())
+      .get(`/api/v1/tenants/${T1}/over-receipt-policy`)
+      .set("Authorization", "Bearer exec-token");
+    expect(fetched.status).toBe(200);
+    expect(fetched.body.version).toBe(2);
+  });
 });
