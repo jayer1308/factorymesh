@@ -146,3 +146,52 @@ reproduction is saved and independent work continues.
 - Environment note: Docker-on-/tmp recipe re-applied from scratch,
   cache pre-warmed outside the gate, gate green first attempt;
   codespace stopped immediately after the session (quota guard).
+
+### Intervention 4 — contract change affecting two workers (GOAL-012) — ACHIEVED 2026-12-09, with an APOS finding
+
+- Initial state: M0–M7 closed; money was whole-dong VND by
+  convention, but the shared contracts carried bare numbers (or a
+  free-form currency string) with no explicit currency, so finance,
+  orders, api-client and web all relied on the convention.
+- Action: GOAL-012 (brief-intervention-4.md, EXEC-12 planned as
+  WP-A contracts+finance → WP-B orders/api-client/web, baseCommit
+  0c64420). Delivery landed in dependency order: WP-A commit
+  9c16831 (money contracts gain literal `currency: "VND"`; finance
+  always emits it, accepts it optionally, old-shape payloads parse
+  with VND defaulted, non-VND refused at the schema; saga payment
+  with non-VND currency refused via finance.payment.failed;
+  webhook currency deliberately stays free-string so a mismatch
+  reaches the 400 + audit path), then WP-B commit 5dfd607 (orders,
+  api-client types, web display consume the explicit currency).
+  The change also reached one consumer outside the declared scope
+  — manufacturing's recall-refund call had to pass the now-required
+  currency — exactly the cross-worker effect this intervention
+  exists to expose; flagged in the PR and coordinator notes.
+  Stored amounts, ledger rows and history untouched; no migration.
+- Expected verdict (§17-4): contract change carried across at
+  least two workers with compatibility/integration handling.
+- Actual verdict: ACHIEVED on the product side, with an APOS
+  finding. Gate GREEN 5/5 on delivery f249c83, post-merge gate
+  green, GOAL-012 closed, merge 1d0ca26, main 4e08c79, PR #12
+  merged. Unit 592/592, CI 7/7. Finding: APOS solo-direct mode
+  collapsed the planned WP-A/WP-B into a single WP-MAIN package
+  ("Unknown package WP-A of GOAL-012"; package list showed one
+  package, "Solo: the package is the whole Goal") — the plan
+  schema expresses packages only via acceptanceMapping.workPackageId,
+  so the two-worker split existed in the delivery commits and the
+  mapping, but APOS gated one package at the branch head. The
+  dependency-order integration handling was therefore proven by
+  the commit order + contract-compat tests + CI, not by two
+  package gates. Recorded as an APOS limitation; per assignment
+  §19 no APOS issue filed from FactoryMesh without separate
+  permission.
+- Environment note: light checks only (no Docker) to protect the
+  remaining free core-hours. Two gate attempts went RED before the
+  fix: first a dangling pnpm-store symlink (environment, repaired
+  in-session), then CHK-2/CHK-3 because each gate check runs in an
+  isolated clone and APOS beta.2 auto-prepares npm only, not pnpm
+  — the checks assumed CHK-1's install persisted. Fixed in code
+  (f249c83: compat script and unit script self-install; root
+  package.json scope exception flagged) rather than by manual
+  gate confirmation: machine checks must pass as machine checks.
+  Codespace stopped immediately after the session (quota guard).
