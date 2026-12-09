@@ -9,11 +9,29 @@ import {
   Param,
   Patch,
   Post,
+  Req,
   UseGuards,
 } from "@nestjs/common";
 import { ApiOperation, ApiResponse } from "@nestjs/swagger";
 import { RequireWrite, TenantAuthGuard } from "../auth/tenant-auth.guard";
-import { BomsService } from "./boms.service";
+import { BomsService, type BomActor } from "./boms.service";
+
+type AuthedRequest = {
+  membership?: { userId: string; tenantId: string; role: string };
+  userId?: string;
+};
+
+/** Actor for the BOM audit trail (same shape as production.controller). */
+function actorOf(req: AuthedRequest): BomActor {
+  const membership = req.membership;
+  if (!membership) {
+    throw new HttpException(
+      { code: "NOT_MEMBER", message: "not a member of this tenant" },
+      HttpStatus.FORBIDDEN,
+    );
+  }
+  return { userId: req.userId ?? membership.userId, role: membership.role };
+}
 
 /**
  * BOM versions (manufacturing service). Tenant-scoped by the :tenantId
@@ -35,8 +53,8 @@ export class BomsController {
   @HttpCode(201)
   @ApiOperation({ summary: "Create a BOM (version 1, company_admin only)" })
   @ApiResponse({ status: 201, description: "BOM created at version 1." })
-  create(@Param("tenantId") tenantId: string, @Body() body: unknown) {
-    return this.boms.create(tenantId, body);
+  create(@Param("tenantId") tenantId: string, @Body() body: unknown, @Req() req: AuthedRequest) {
+    return this.boms.create(tenantId, body, actorOf(req));
   }
 
   @Get()
@@ -79,7 +97,8 @@ export class BomsController {
     @Param("tenantId") tenantId: string,
     @Param("bomId") bomId: string,
     @Body() body: unknown,
+    @Req() req: AuthedRequest,
   ) {
-    return this.boms.update(tenantId, bomId, body);
+    return this.boms.update(tenantId, bomId, body, actorOf(req));
   }
 }

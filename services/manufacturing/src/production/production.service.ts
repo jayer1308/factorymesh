@@ -374,9 +374,19 @@ export class ProductionService {
     await client.query(
       `INSERT INTO production_audit_log
          (tenant_id, actor_user_id, actor_role, action, resource_type,
-          resource_id, reason, correlation_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, NULL)`,
-      [tenantId, actor.userId, actor.role, action, resourceType, resourceId, reason],
+          resource_id, reason, correlation_id, details)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        tenantId,
+        actor.userId,
+        actor.role,
+        action,
+        resourceType,
+        resourceId,
+        reason,
+        null,
+        JSON.stringify(payload),
+      ],
     );
     const envelope: EventEnvelope = {
       eventId: randomUUID(),
@@ -639,7 +649,7 @@ export class ProductionService {
       `SELECT l.* FROM bom_lines l
          JOIN bom_versions v ON v.id = l.bom_version_id
          JOIN boms b ON b.id = v.bom_id
-        WHERE b.tenant_id = $1 ORDER BY l.id ASC`,
+        WHERE b.tenant_id = $1 ORDER BY l.position ASC NULLS LAST, l.id ASC`,
       [tenantId],
     );
     return {
@@ -1853,6 +1863,12 @@ export class ProductionService {
       reason: (row["reason"] as string | null) ?? null,
       correlationId: (row["correlation_id"] as string | null) ?? null,
       occurredAt: toIso(row["occurred_at"]),
+      // jsonb comes back as an object from pg; null for pre-0005 rows.
+      // (String form tolerated like purchasing's mapAudit.)
+      details:
+        typeof row["details"] === "string"
+          ? (JSON.parse(row["details"]) as Record<string, unknown>)
+          : ((row["details"] as Record<string, unknown> | null) ?? null),
     }));
   }
 }

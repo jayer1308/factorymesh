@@ -79,7 +79,11 @@ function fakePool() {
       const columns = (insert[2] as string).split(",").map((c) => c.trim());
       const row: Row = {};
       columns.forEach((col, i) => {
-        row[col] = params[i] ?? null;
+        // pg returns jsonb as a parsed object; mirror that for details.
+        row[col] =
+          col === "details" && typeof params[i] === "string"
+            ? (JSON.parse(params[i] as string) as unknown)
+            : (params[i] ?? null);
       });
       if (row["id"] === undefined) row["id"] = `row-${++seq}`;
       if (table === "production_audit_log" && row["occurred_at"] === undefined) {
@@ -550,6 +554,12 @@ describe("ProductionService (M4)", () => {
     expect(audit.map((a) => a.action)).toContain("production.machine.failed");
     expect(audit.map((a) => a.action)).toContain("production.work_order.moved");
     expect(tables["outbox"]?.length).toBe(audit.length);
+    // int3: audit() stores its extra payload in details, listAudit returns it.
+    const failed = audit.find((a) => a.action === "production.machine.failed");
+    expect(failed?.details).toMatchObject({ pausedWorkOrderId: wo.id });
+    for (const entry of audit) {
+      expect(entry.details).not.toBeUndefined();
+    }
   });
 
   it("produce requires consumption and assigns lots to serials FIFO, lookup both ways", async () => {

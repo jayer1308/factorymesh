@@ -719,23 +719,35 @@ async function seedManufacturing(client, Client) {
     updateSql: null,
     updateParams: [],
   });
-  for (const [componentId, qty] of [
+  // bom_lines.position exists from manufacturing migration 0005 (int3);
+  // older DBs seeded before it keep NULL positions (reads sort NULLS LAST).
+  const bomLineCols = await client.query(
+    "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'bom_lines'",
+  );
+  const bomLinesHavePosition = bomLineCols.rows.some((row) => row.column_name === "position");
+  for (const [index, [componentId, qty]] of [
     [fm02Id, 1],
     [fm03Id, 1],
-  ]) {
+  ].entries()) {
     await upsertRow(client, {
       keySql: "SELECT id FROM bom_lines WHERE bom_version_id = $1 AND component_item_id = $2",
       keyParams: [versionId, componentId],
-      insertSql:
-        "INSERT INTO bom_lines (id, bom_version_id, component_item_id, qty, uom) VALUES ($1, $2, $3, $4, 'cai')",
-      insertParams: [
-        deterministicUuid(`bom-line:${versionId}:${componentId}`),
-        versionId,
-        componentId,
-        qty,
-      ],
-      updateSql: "UPDATE bom_lines SET qty = $1, uom = 'cai' WHERE id = $2",
-      updateParams: [qty],
+      insertSql: bomLinesHavePosition
+        ? "INSERT INTO bom_lines (id, bom_version_id, component_item_id, qty, uom, position) VALUES ($1, $2, $3, $4, 'cai', $5)"
+        : "INSERT INTO bom_lines (id, bom_version_id, component_item_id, qty, uom) VALUES ($1, $2, $3, $4, 'cai')",
+      insertParams: bomLinesHavePosition
+        ? [
+            deterministicUuid(`bom-line:${versionId}:${componentId}`),
+            versionId,
+            componentId,
+            qty,
+            index,
+          ]
+        : [deterministicUuid(`bom-line:${versionId}:${componentId}`), versionId, componentId, qty],
+      updateSql: bomLinesHavePosition
+        ? "UPDATE bom_lines SET qty = $1, uom = 'cai', position = $2 WHERE id = $3"
+        : "UPDATE bom_lines SET qty = $1, uom = 'cai' WHERE id = $2",
+      updateParams: bomLinesHavePosition ? [qty, index] : [qty],
     });
   }
   await seedProductionManufacturing(client, Client, {

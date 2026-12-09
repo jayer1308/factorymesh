@@ -76,6 +76,31 @@ describe("platform contracts", () => {
     ).toBe("member.revoked");
   });
 
+  it("accepts an audit entry with structured details, null details, or none", () => {
+    const base = {
+      id: "50000000-0000-4000-8000-000000000001",
+      tenantId: "10000000-0000-4000-8000-000000000001",
+      actorUserId: "00000000-0000-4000-8000-000000000002",
+      actorRole: "company_admin",
+      action: "bom.version_created",
+      resourceType: "bom",
+      resourceId: "60000000-0000-4000-8000-000000000001",
+      reason: null,
+      correlationId: null,
+      occurredAt: "2026-12-09T00:00:00.000Z",
+    };
+    const details = {
+      itemId: "00000000-0000-4000-8000-000000000002",
+      fromVersion: 1,
+      toVersion: 2,
+      before: [{ componentItemId: "00000000-0000-4000-8000-000000000003", qty: 1, uom: "cai" }],
+      after: [{ componentItemId: "00000000-0000-4000-8000-000000000003", qty: 2, uom: "cai" }],
+    };
+    expect(AuditEntrySchema.parse({ ...base, details }).details).toEqual(details);
+    expect(AuditEntrySchema.parse({ ...base, details: null }).details).toBeNull();
+    expect(AuditEntrySchema.parse(base).details).toBeUndefined();
+  });
+
   it("rejects a platform_admin tenant invite (platform_admin is global)", () => {
     expect(
       CreateOrgUnitSchema.safeParse({ kind: "factory", parentId: null, name: "NM", code: "NM-01" })
