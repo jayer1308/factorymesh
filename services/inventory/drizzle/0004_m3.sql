@@ -55,6 +55,12 @@ CREATE INDEX IF NOT EXISTS qc_hold_receipts_tenant_status_idx
 -- 3. New movement kinds for the hold lifecycle. The kind CHECK from
 -- 0003 is auto-named stock_movements_kind_check; replace it with the
 -- extended set (qc_hold / qc_release / qc_dispose).
+-- GOAL-BUG-001: the kind set below is the FULL UNION of every kind
+-- ever written, not just the kinds known when this file was added.
+-- The migrate runner re-runs every file in order, so re-adding a
+-- narrower set fails constraint validation on a lived-in DB that
+-- already holds newer kinds. When adding a kind, add it to EVERY
+-- file that re-adds this constraint (0004/0005/0006/0007/...).
 ALTER TABLE stock_movements DROP CONSTRAINT IF EXISTS stock_movements_kind_check;
 DO $$
 BEGIN
@@ -63,6 +69,12 @@ BEGIN
   ) THEN
     ALTER TABLE stock_movements ADD CONSTRAINT stock_movements_kind_check
       CHECK (kind IN ('receive', 'reserve', 'release', 'ship', 'adjust',
-                      'expire', 'qc_hold', 'qc_release', 'qc_dispose'));
+                      'expire', 'qc_hold', 'qc_release', 'qc_dispose',
+                      'production_allocate', 'production_consume',
+                      'production_return', 'production_scrap',
+                      'production_output', 'shipment_restore',
+                      'return_quarantine', 'return_release',
+                      'return_scrap', 'return_repair',
+                      'faulty_lot_quarantine'));
   END IF;
 END $$;

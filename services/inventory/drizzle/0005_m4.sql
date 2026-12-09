@@ -110,6 +110,12 @@ CREATE INDEX IF NOT EXISTS production_outputs_tenant_wo_idx
 -- leaves into allocation), production_consume / production_scrap -qty
 -- (allocated stock leaves for good), production_return +qty (allocated
 -- stock returns to usable), production_output +qty (finished goods in).
+-- GOAL-BUG-001: the kind set below is the FULL UNION of every kind
+-- ever written, not just the kinds known when this file was added.
+-- The migrate runner re-runs every file in order, so re-adding a
+-- narrower set fails constraint validation on a lived-in DB that
+-- already holds newer kinds. When adding a kind, add it to EVERY
+-- file that re-adds this constraint (0004/0005/0006/0007/...).
 ALTER TABLE stock_movements DROP CONSTRAINT IF EXISTS stock_movements_kind_check;
 DO $$
 BEGIN
@@ -121,6 +127,9 @@ BEGIN
                       'expire', 'qc_hold', 'qc_release', 'qc_dispose',
                       'production_allocate', 'production_consume',
                       'production_return', 'production_scrap',
-                      'production_output'));
+                      'production_output', 'shipment_restore',
+                      'return_quarantine', 'return_release',
+                      'return_scrap', 'return_repair',
+                      'faulty_lot_quarantine'));
   END IF;
 END $$;

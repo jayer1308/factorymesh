@@ -29,6 +29,12 @@ CREATE INDEX IF NOT EXISTS stock_lots_tenant_faulty_idx
 -- New movement kind for M7. Sign convention (see inventory.service.ts):
 -- faulty_lot_quarantine +qty (usable lot stock into quarantine, same
 -- sign as return_quarantine).
+-- GOAL-BUG-001: the kind set below is the FULL UNION of every kind
+-- ever written, not just the kinds known when this file was added.
+-- The migrate runner re-runs every file in order, so re-adding a
+-- narrower set fails constraint validation on a lived-in DB that
+-- already holds newer kinds. When adding a kind, add it to EVERY
+-- file that re-adds this constraint (0004/0005/0006/0007/...).
 ALTER TABLE stock_movements DROP CONSTRAINT IF EXISTS stock_movements_kind_check;
 DO $$
 BEGIN
