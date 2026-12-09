@@ -17,6 +17,7 @@ import {
   allocate,
   allocationForLot,
   createComponentLot,
+  createMachine,
   createQcHoldOnly,
   createWorkOrder,
   getSerial,
@@ -86,7 +87,10 @@ describe("m4-reconcile", () => {
       expect(Number(allocA.qtyAllocated)).toBe(3);
       expect(Number(allocB.qtyAllocated)).toBe(3);
 
-      await workOrderActionOk(ownerAuth, workOrderId, "start", {});
+      // Start on a machine: a running job always occupies one
+      // (409 MACHINE_REQUIRED otherwise, per the M4 machine model).
+      const machine = await createMachine(ownerAuth);
+      await workOrderActionOk(ownerAuth, workOrderId, "start", { machineId: machine.id });
 
       // Consume A3 + B1 (the 4 units to produce), scrap B1 with reason.
       // One B unit remains unsettled at this point.

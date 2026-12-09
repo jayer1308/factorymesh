@@ -12,6 +12,7 @@ import {
   allocate,
   allocationForLot,
   createComponentLot,
+  createMachine,
   createWorkOrder,
   getSerial,
   getStockLevel,
@@ -65,7 +66,10 @@ describe("m4-cancel", () => {
         { allocationId: String(allocation.id), kind: "consume", qty: 8 },
       ]);
 
-      await workOrderActionOk(ownerAuth, workOrderId, "start", {});
+      // Start on a machine: a running job always occupies one
+      // (409 MACHINE_REQUIRED otherwise, per the M4 machine model).
+      const machine = await createMachine(ownerAuth);
+      await workOrderActionOk(ownerAuth, workOrderId, "start", { machineId: machine.id });
       const { serials } = await produce(ownerAuth, workOrderId, 3);
       expect(serials).toHaveLength(3);
 
