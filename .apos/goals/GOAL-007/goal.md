@@ -1,6 +1,6 @@
 # GOAL-007 v1: Confirmed order demand becomes work orders pinned to an issued BOM version; materials are allocated from specific lots, actually consumed, and reconciled at completion (allocated = consumed + returned + scrap); every produced unit gets a serial recording the work order and the material lots it consumed; a machine runs one job at a time and overlapping schedules are flagged; a machine failure pauses the job, the job moves to another machine, and completion totals stay exact; cancelling a running work order keeps the produced history — end to end, per role, tenant-scoped and audited.
 
-Status: approved
+Status: executing
 
 ```json
 {
