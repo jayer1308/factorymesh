@@ -2,65 +2,47 @@
   "acceptanceMapping": [
     {
       "acceptanceId": "AC-1",
-      "checkCommands": [
-        "pnpm install --frozen-lockfile && pnpm build"
-      ],
+      "verification": "pnpm install --frozen-lockfile && pnpm build",
       "workPackageId": "WP-MAIN"
     },
     {
       "acceptanceId": "AC-2",
-      "checkCommands": [
-        "bash scripts/check-m7-recall.sh"
-      ],
+      "verification": "bash scripts/check-m7-recall.sh",
       "workPackageId": "WP-MAIN"
     },
     {
       "acceptanceId": "AC-3",
-      "checkCommands": [
-        "bash scripts/check-m7-block.sh"
-      ],
+      "verification": "bash scripts/check-m7-block.sh",
       "workPackageId": "WP-MAIN"
     },
     {
       "acceptanceId": "AC-4",
-      "checkCommands": [
-        "bash scripts/check-m7-warranty.sh"
-      ],
+      "verification": "bash scripts/check-m7-warranty.sh",
       "workPackageId": "WP-MAIN"
     },
     {
       "acceptanceId": "AC-5",
-      "checkCommands": [
-        "bash scripts/check-m7-resale.sh"
-      ],
+      "verification": "bash scripts/check-m7-resale.sh",
       "workPackageId": "WP-MAIN"
     },
     {
       "acceptanceId": "AC-6",
-      "checkCommands": [
-        "bash scripts/check-m7-refund.sh"
-      ],
+      "verification": "bash scripts/check-m7-refund.sh",
       "workPackageId": "WP-MAIN"
     },
     {
       "acceptanceId": "AC-7",
-      "checkCommands": [
-        "bash scripts/check-m7-seed.sh"
-      ],
+      "verification": "bash scripts/check-m7-seed.sh",
       "workPackageId": "WP-MAIN"
     },
     {
       "acceptanceId": "AC-8",
-      "checkCommands": [
-        "node scripts/check-versions.mjs"
-      ],
+      "verification": "node scripts/check-versions.mjs",
       "workPackageId": "WP-MAIN"
     },
     {
       "acceptanceId": "AC-9",
-      "checkCommands": [
-        "test $(git ls-files | grep -c -E '(^|/)\\.env$') -eq 0"
-      ],
+      "verification": "test $(git ls-files | grep -c -E '(^|/)\\.env$') -eq 0",
       "workPackageId": "WP-MAIN"
     }
   ],
