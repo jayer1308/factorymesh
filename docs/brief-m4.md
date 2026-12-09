@@ -41,9 +41,9 @@ history — end to end, per role, tenant-scoped and audited.
   returns to usable stock; scrap is recorded with a reason; finished
   output enters usable finished-goods stock. At completion the
   reconciliation holds per material: allocated = consumed + returned
-  + scrap, and output quantity equals the serials issued. A
-  completion that does not reconcile is refused, not silently
-  adjusted.
+  - scrap, and output quantity equals the serials issued. A
+    completion that does not reconcile is refused, not silently
+    adjusted.
 - R-3 (M4): One running job per machine; shift-overlap detection.
   A machine has at most one running job; starting a second job on a
   busy machine is refused. A schedule proposal that overlaps an
