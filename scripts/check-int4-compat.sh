@@ -12,6 +12,9 @@ cd "$ROOT"
 
 # Frozen install is proven by CHK-1; this script only needs the
 # contracts build (contracts resolves to dist/) + the compat tests.
+# Gate checks run in isolated clones, so install must happen here too
+# (CHK-1's install does not persist across checks).
+pnpm install --frozen-lockfile
 pnpm --filter @factorymesh/contracts build
 pnpm --filter @factorymesh/contracts exec vitest run src/currency-compat.test.ts
 
