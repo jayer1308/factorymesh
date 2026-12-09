@@ -1,4 +1,4 @@
-# Pinned versions (M0)
+# Pinned versions
 
 Every version below is pinned and verified. Image tags must match
 `infra/compose/docker-compose.yml` exactly; `scripts/check-versions.mjs`
@@ -19,6 +19,7 @@ re-check locally once the coordinator has loaded the images).
 | OpenTelemetry Collector (contrib) | 0.166.0        | otel/opentelemetry-collector-contrib:0.166.0 | sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f | Docker Hub API, 2026-12-03   |
 | Prometheus                        | v3.16.0        | prom/prometheus:v3.16.0                      | sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06 | Docker Hub API, 2026-12-03   |
 | Grafana                           | 12.4.16        | grafana/grafana:12.4.16                      | sha256:982fa6bf18cc38280a30bf08c3b673486067d4805b25a9d4756688a689a993c7 | Docker Hub API, 2026-12-03   |
+| k6 (load harness, M8)             | 2.4.0          | grafana/k6:2.4.0                             | sha256:d41bb79cd8de5a7ad619b53570e3712633e8bff0937010a5c6c57a4747e7a276 | Docker Hub API, 2026-12-09   |
 
 Notes:
 
@@ -28,5 +29,9 @@ Notes:
 - Keycloak: the canonical upstream image is `quay.io/keycloak/keycloak`;
   the `keycloak/keycloak` Docker Hub mirror carries the same 26.8.2 tag and
   digest above.
+- k6 (M8, GOAL-013): load-harness only, compose profile `load`; not part
+  of the running product stack. Tag 2.4.0 is the current release line
+  (Nov 2026); digest verified against the Docker Hub API by
+  `scripts/check-versions.mjs` on 2026-12-09.
 - Node.js / pnpm have no image digest: they are host tooling, pinned via
   `engines` / `packageManager` in the root `package.json`.
