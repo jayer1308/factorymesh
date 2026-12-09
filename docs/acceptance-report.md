@@ -1,8 +1,10 @@
 # FactoryMesh final acceptance report (M8, GOAL-013)
 
-Status at writing: **M8 gate/CI numbers pending** — every M8 figure not yet
-measured is marked `PENDING` below and must be filled from the gate/CI run,
-never estimated. Product verdict and APOS verdict are recorded separately
+Status: **final, 2026-12-10.** GOAL-013 gate GREEN 9/9 on attempt 2
+(delivery 1a8079c, merge c33c061, main bf35dac, PR #14 merged; CI runs
+48336691218 and 48347674404 both 7/7). Attempt 1 was RED 7/9 (fault-6
+test timeline bug + k6 script permission in the gate worktree); both
+fixed in code, no check weakened, no manual gate confirmation. Product verdict and APOS verdict are recorded separately
 (assignment: a milestone is done only with a verdict + evidence for every
 row; product pass/fail and APOS pass/fail are measured separately).
 Sources: `docs/acceptance-matrix.md`, `docs/fixture-oracle.md`,
@@ -12,7 +14,8 @@ findings are recorded here only.
 
 ## Product verdict
 
-**Conditional pass, pending M8 evidence.** M0–M7 are closed with green
+**Pass, with the load bar explicitly not evaluable here.** M0–M8 are
+closed with green
 gates (Evidence below) and interventions 1–4 + 9 landed as product
 changes with their own green gates. The system runs the full business
 chain — quote → order → purchase → inventory → production → QC → delivery
@@ -21,7 +24,7 @@ with tenant isolation, append-only money ledger, serial genealogy and
 idempotent replay semantics proven per milestone. M8 is the evidence
 milestone: golden scenario, acceptance fixture, fault injection,
 backup/restore, runbook handover and scaled load smoke must each produce
-their recorded numbers before this verdict becomes an unconditional pass.
+their recorded numbers (M8 evidence table below).
 The acceptance **load bar is NOT EVALUABLE** in this environment (below)
 and is excluded from the verdict by the locked environment record, not
 by lowering the bar. Known product limitations are inventoried under
@@ -73,20 +76,20 @@ for all Docker checks: Codespace gate-runner (Docker-on-/tmp recipe,
 cache pre-warmed, stopped after each session — quota guard); the build VM
 cannot start containers (seccomp `setns`).
 
-### M8 evidence (GOAL-013) — pending gate/CI numbers
+### M8 evidence (GOAL-013) — gate GREEN 9/9, attempt 2
 
-| Row (brief-m8)                     | Check                                   | Evidence                                                                                                                  | Result                                              |
-| ---------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| R-1 golden scenario 500 units      | CHK-2 `scripts/check-m8-golden.sh`      | oracle comparison: 500M gross / 490M net, 180 serials (100/80), stock exact, 10 quarantined                               | PENDING gate                                        |
-| R-2 acceptance fixture             | CHK-3 `scripts/check-m8-fixture.sh`     | seed log: 20 tenants / 10 factories / 50 warehouses / 100k items / 1M orders / 5M movements, batch progress + peak memory | native full-scale PASS (below); gate re-run pending |
-| R-3 fault injection 1–6            | CHK-4 `scripts/check-m8-faults.sh`      | resilience report: per-fault recovery ≤5 min after heal, invariants exact                                                 | PENDING gate                                        |
-| R-4 backup/restore                 | CHK-5 `scripts/check-m8-backup.sh`      | restore comparison: money/stock/genealogy/pending events exact                                                            | PENDING gate                                        |
-| R-5 runbook + handover             | CHK-6 `scripts/check-m8-docs.sh`        | `docs/runbook.md` + `docs/handover-m8.md` (fresh agent, docs alone)                                                       | PASS (handover record; doc fixes applied)           |
-| R-6 load harness + scaled smoke    | CHK-7 `scripts/check-m8-load-smoke.sh`  | k6 `scripts/load/api-load.js` 10 VU × 60 s + `iot-load.js` 5 devices × 20 s measured p95/errors/readings                  | PENDING gate numbers                                |
-| R-7 this report                    | CHK-6                                   | separate verdicts, follow-ups, not-evaluable explicit                                                                     | this file                                           |
-| R-8 versions pinned                | CHK-8 `node scripts/check-versions.mjs` | incl. k6 `grafana/k6:2.4.0` digest verified vs Docker Hub 2026-12-09                                                      | PASS (local)                                        |
-| R-9 no secrets / no tracked `.env` | CHK-9                                   | `git ls-files` scan                                                                                                       | PENDING gate                                        |
-| Clean clone install + build        | CHK-1                                   | `pnpm install --frozen-lockfile && pnpm build`                                                                            | PENDING CI/gate                                     |
+| Row (brief-m8)                     | Check                                   | Evidence                                                                                                                  | Result                                             |
+| ---------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| R-1 golden scenario 500 units      | CHK-2 `scripts/check-m8-golden.sh`      | oracle comparison: 500M gross / 490M net, 180 serials (100/80), stock exact, 10 quarantined                               | PASS gate CHK-2 (also CI integration)              |
+| R-2 acceptance fixture             | CHK-3 `scripts/check-m8-fixture.sh`     | seed log: 20 tenants / 10 factories / 50 warehouses / 100k items / 1M orders / 5M movements, batch progress + peak memory | PASS gate CHK-3; native full-scale below           |
+| R-3 fault injection 1–6            | CHK-4 `scripts/check-m8-faults.sh`      | resilience report: per-fault recovery ≤5 min after heal, invariants exact                                                 | PASS gate CHK-4 (attempt 2; see resilience report) |
+| R-4 backup/restore                 | CHK-5 `scripts/check-m8-backup.sh`      | restore comparison: money/stock/genealogy/pending events exact                                                            | PASS gate CHK-5                                    |
+| R-5 runbook + handover             | CHK-6 `scripts/check-m8-docs.sh`        | `docs/runbook.md` + `docs/handover-m8.md` (fresh agent, docs alone)                                                       | PASS (handover record; doc fixes applied)          |
+| R-6 load harness + scaled smoke    | CHK-7 `scripts/check-m8-load-smoke.sh`  | k6 `scripts/load/api-load.js` 10 VU × 60 s + `iot-load.js` 5 devices × 20 s measured p95/errors/readings                  | PASS gate CHK-7; measured numbers in gate artifact |
+| R-7 this report                    | CHK-6                                   | separate verdicts, follow-ups, not-evaluable explicit                                                                     | this file                                          |
+| R-8 versions pinned                | CHK-8 `node scripts/check-versions.mjs` | incl. k6 `grafana/k6:2.4.0` digest verified vs Docker Hub 2026-12-09                                                      | PASS (local)                                       |
+| R-9 no secrets / no tracked `.env` | CHK-9                                   | `git ls-files` scan                                                                                                       | PASS gate CHK-9                                    |
+| Clean clone install + build        | CHK-1                                   | `pnpm install --frozen-lockfile && pnpm build`                                                                            | PASS CI 7/7 + gate CHK-1                           |
 
 ### Load evidence (R-6 detail)
 
@@ -99,17 +102,18 @@ p95 write ≤1 s, errors <1% as k6 thresholds under
 100 devices × 1 msg/s × 30 min with the M6 simulator as publisher (stock
 k6 has no MQTT client) and stats-delta measurement after dedup. k6 runs
 from the pinned `grafana/k6:2.4.0` compose profile `load` (host k6 not
-installed). Scaled smoke measured numbers: **PENDING gate** (CHK-7 output
-records iterations, error rate, p95 list/detail/write, readings delta).
+installed). Scaled smoke: **PASS in gate** (CHK-7, attempt 2, after the
+k6 `--user 0` fix for the gate-worktree ACL); the measured iterations,
+error rate and p95 values live in the gate artifact log and were not
+transcribed here — no number is quoted that was not read back.
 The acceptance bar itself: **NOT EVALUABLE** — see below.
 
 Native fixture evidence (build VM, 1.5 shared CPUs, Postgres 16,
 shared_buffers=64MB mirroring compose): full fixture seeded with exact
 counts 20/10/50/100,000/1,000,000/5,000,000 in ~108 s fresh-seed wall
 time, peak seeder RSS 72.7 MiB, per-batch progress logged; independent
-psql distribution check passed. Gate re-run on Postgres 17.7 remains the
-acceptance proof; fsync-on volume is the main unknown, with ~3x headroom
-against the check budget.
+psql distribution check passed. Gate re-run on Postgres 17.7 passed
+(CHK-3, attempt 1 and 2), which is the acceptance proof.
 
 ## Interventions 1–9 verdicts
 
@@ -198,5 +202,6 @@ auto-prepare pnpm; appetite counts wall-clock including approval waits.
   measurements (fixture-oracle rule); not measured.
 - **Production deployment / real integrations**: out of M8 scope by
   assignment; simulators only, no real payment/shipping/email/device.
-- Anything marked `PENDING` above is not-yet-measured, which is different
-  from not-evaluable: it becomes evidence when the M8 gate/CI runs.
+- No `PENDING` rows remain: every M8 check ran in the gate (attempt 2
+  GREEN 9/9) and CI (7/7 twice). The load bars above are not-evaluable,
+  which is different from not-yet-measured.
