@@ -67,6 +67,7 @@ function stubClient(overrides: Partial<DeliveryClient> = {}) {
       warehouseId: WH,
     })),
     registerWarrantyBatch: vi.fn(async () => ({ ok: true, status: 201 })),
+    markRecallSerialDisposed: vi.fn(async () => ({ ok: true, status: 200 })),
     ...overrides,
   };
   return client;
@@ -466,7 +467,10 @@ function recallPool(db: FakeDb, state: RecallState): Pool {
       row["updated_at"] = NOW;
       return { rows: [row], rowCount: 1 };
     }
-    if (normalized.startsWith("SELECT serial FROM recall_blocked_serials")) {
+    if (
+      normalized.startsWith("SELECT serial FROM recall_blocked_serials") ||
+      normalized.startsWith("SELECT serial, recall_id FROM recall_blocked_serials")
+    ) {
       const serials = Array.isArray(params[1]) ? (params[1] as string[]) : [params[1] as string];
       const rows = state.blocks.filter(
         (b) =>
@@ -765,6 +769,23 @@ describe("DeliveryService recall (M7)", () => {
       expect.objectContaining({ serial: "A-1", disposition: "scrap" }),
       "token",
     );
+    // The recall case is marked disposed synchronously (M7 R-4);
+    // a replay re-asserts the marking without re-disposing stock.
+    expect(client.markRecallSerialDisposed).toHaveBeenCalledWith(
+      T1,
+      expect.objectContaining({ serial: "A-1", returnId: ret.id, disposition: "scrap" }),
+      "token",
+    );
+    const replay = await service.qcReturn(
+      T1,
+      ret.id,
+      { outcome: "fail", disposition: "scrap" },
+      { userId: "qc-1", role: "quality" },
+      "token",
+    );
+    expect(replay.status).toBe("qc_failed");
+    expect(client.markRecallSerialDisposed).toHaveBeenCalledTimes(2);
+    expect(client.quarantineDispose).toHaveBeenCalledTimes(1);
   });
 
   it("QC pass is also refused when only the serial block exists (no recall_id on return)", async () => {
@@ -790,6 +811,13 @@ describe("DeliveryService recall (M7)", () => {
       "token",
     );
     expect(repaired.disposition).toBe("repair");
+    // Block-only linkage (no recall_id on the return) still marks
+    // the recall case disposed.
+    expect(client.markRecallSerialDisposed).toHaveBeenCalledWith(
+      T1,
+      expect.objectContaining({ serial: "A-1", disposition: "repair" }),
+      "token",
+    );
   });
 
   it("a serial in return quarantine cannot ship again before QC (not resalable)", async () => {

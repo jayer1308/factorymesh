@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import { HttpException, HttpStatus, Inject, Injectable } from "@nestjs/common";
 import {
   DeclareRecallSchema,
+  RecallDispositionRequestSchema,
   RecallRefundRequestSchema,
   RecallReturnRequestSchema,
   type EventEnvelope,
   type RecallCase,
+  type RecallDispositionResult,
   type RecallGroup,
   type RecallRefundResult,
   type RecallReturnResult,
@@ -801,6 +803,63 @@ export class RecallService {
     };
     if (orderReturn.code) result.returnCode = orderReturn.code;
     return result;
+  }
+
+  /**
+   * Record the audited QC disposition of a returned recalled serial
+   * (M7 R-4): Orders calls this synchronously from return QC fail
+   * (scrap/repair) so every recall case containing the serial marks
+   * it `disposed` in the same request — the case must reflect the
+   * disposition, never lag behind it. Idempotent: a replay returns
+   * the same result and writes no second audit row.
+   */
+  async recordDisposition(
+    tenantId: string,
+    body: unknown,
+    actor: RecallActor,
+  ): Promise<RecallDispositionResult> {
+    const input = parseBody(RecallDispositionRequestSchema, body);
+    const ctx = await this.loadCtx(this.pool, tenantId);
+    const rows = ctx.recallSerials.filter((s) => s.serial === input.serial);
+    if (rows.length === 0) {
+      throw notFound(
+        "RECALL_SERIAL_NOT_FOUND",
+        `serial ${input.serial} is not part of any recall case`,
+      );
+    }
+    const pending = rows.filter((s) => s.status !== "disposed");
+    if (pending.length > 0) {
+      const ts = nowIso();
+      await this.withTransaction(async (client) => {
+        for (const row of pending) {
+          await client.query(
+            `UPDATE recall_serials SET status = $3, updated_at = $4
+              WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+            [tenantId, row.id, "disposed", ts],
+          );
+          const recallCase = ctx.cases.find((c) => c.id === row.recallId);
+          await this.audit(
+            client,
+            tenantId,
+            actor,
+            "recall.serial_disposed",
+            row.recallId,
+            input.reason ?? null,
+            {
+              code: recallCase?.code ?? null,
+              serial: row.serial,
+              disposition: input.disposition,
+              returnId: input.returnId ?? row.returnId,
+            },
+          );
+        }
+      });
+    }
+    return {
+      serial: input.serial,
+      status: "disposed",
+      recallIds: [...new Set(rows.map((s) => s.recallId))],
+    };
   }
 
   async createRefund(

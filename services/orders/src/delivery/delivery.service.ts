@@ -96,6 +96,22 @@ export interface DeliveryClient {
     input: RegisterWarrantyBatch,
     bearerToken: string,
   ): Promise<DownstreamResult>;
+  /**
+   * Report the audited QC disposition of a returned recalled serial
+   * to Manufacturing (M7 R-4), which marks it disposed in the recall
+   * case synchronously. Required: a missing callback is exactly the
+   * stale-case bug this prevents.
+   */
+  markRecallSerialDisposed(
+    tenantId: string,
+    input: {
+      serial: string;
+      returnId: string;
+      disposition: "scrap" | "repair";
+      reason?: string;
+    },
+    bearerToken: string,
+  ): Promise<DownstreamResult>;
 }
 
 export type { RecallBlockResult, SerialPlacement };
@@ -170,6 +186,12 @@ export const defaultDeliveryClient: DeliveryClient = {
     ),
   registerWarrantyBatch: (tenantId, input, bearerToken) =>
     callDownstream(`${MANUFACTURING_URL()}/api/v1/tenants/${tenantId}/warranty/register-batch`, {
+      method: "POST",
+      bearerToken,
+      body: input,
+    }),
+  markRecallSerialDisposed: (tenantId, input, bearerToken) =>
+    callDownstream(`${MANUFACTURING_URL()}/api/v1/tenants/${tenantId}/recalls/dispositions`, {
       method: "POST",
       bearerToken,
       body: input,
@@ -442,15 +464,59 @@ export class DeliveryService {
     result: DownstreamResult,
     conflictCode: string,
     what: string,
+    unreachableCode = "INVENTORY_UNREACHABLE",
   ): HttpException {
     if (result.status === 409) {
       return conflict(conflictCode, result.message ?? `${what} refused`);
     }
-    return httpError(
-      "INVENTORY_UNREACHABLE",
-      result.message ?? `${what} failed`,
-      HttpStatus.BAD_GATEWAY,
+    return httpError(unreachableCode, result.message ?? `${what} failed`, HttpStatus.BAD_GATEWAY);
+  }
+
+  /**
+   * M7 R-4: after a recalled return is disposed (scrap/repair), tell
+   * Manufacturing synchronously so the recall case marks the serial
+   * disposed in the same request. A return counts as recalled via
+   * its recall_id or an active serial block. Failure aborts the QC
+   * transaction (the inventory dispose is idempotent, so the caller
+   * can retry) rather than leaving the case stale.
+   */
+  private async notifyRecallDisposition(
+    client: PoolClient,
+    tenantId: string,
+    row: Row,
+    current: OrderReturn,
+    disposition: "scrap" | "repair",
+    reason: string | undefined,
+    bearerToken: string,
+  ): Promise<void> {
+    let recalled = row["recall_id"] != null;
+    if (!recalled) {
+      const blocked = await client.query<Row>(
+        `SELECT serial, recall_id FROM recall_blocked_serials
+          WHERE tenant_id = $1 AND serial = $2 AND active = true`,
+        [tenantId, current.serial],
+      );
+      recalled = blocked.rows.length > 0;
+    }
+    if (!recalled) return;
+    const result = await this.client.markRecallSerialDisposed(
+      tenantId,
+      {
+        serial: current.serial,
+        returnId: current.id,
+        disposition,
+        ...(reason ? { reason } : {}),
+      },
+      bearerToken,
     );
+    if (!result.ok) {
+      throw this.downstreamError(
+        result,
+        "RETURN_CONFLICT",
+        "manufacturing recall disposition",
+        "MANUFACTURING_UNREACHABLE",
+      );
+    }
   }
 
   // -- shipments ---------------------------------------------------------
@@ -1215,7 +1281,22 @@ export class DeliveryService {
       if (current.status !== "quarantine") {
         const sameOutcome = current.qcOutcome === input.outcome;
         const sameDisposition = input.outcome === "pass" || current.disposition === disposition;
-        if (sameOutcome && sameDisposition) return current;
+        if (sameOutcome && sameDisposition) {
+          // Replay of a disposition: re-assert the recall marking so
+          // a case left stale by an earlier failure heals here.
+          if (input.outcome === "fail" && disposition) {
+            await this.notifyRecallDisposition(
+              client,
+              tenantId,
+              row,
+              current,
+              disposition,
+              input.reason,
+              bearerToken,
+            );
+          }
+          return current;
+        }
         throw conflict(
           "RETURN_CONFLICT",
           `return ${current.code ?? returnId} already QC ${current.qcOutcome ?? current.status}`,
@@ -1265,6 +1346,17 @@ export class DeliveryService {
             );
       if (!result.ok) {
         throw this.downstreamError(result, "RETURN_CONFLICT", "inventory quarantine QC");
+      }
+      if (input.outcome === "fail" && disposition) {
+        await this.notifyRecallDisposition(
+          client,
+          tenantId,
+          row,
+          current,
+          disposition,
+          input.reason,
+          bearerToken,
+        );
       }
       const updated = await client.query<Row>(
         `UPDATE order_returns

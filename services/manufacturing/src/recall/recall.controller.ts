@@ -24,6 +24,7 @@ import { RecallService, type RecallActor } from "./recall.service";
  * attaches `membership` and `userId`.
  */
 export const RECALL_DECLARE_ROLES = ["company_admin", "production", "quality"] as const;
+export const RECALL_DISPOSITION_ROLES = ["company_admin", "production", "quality"] as const;
 export const RECALL_RETURN_ROLES = ["warehouse", "company_admin", "sales", "production"] as const;
 export const RECALL_REFUND_ROLES = ["finance", "company_admin", "sales"] as const;
 
@@ -125,6 +126,22 @@ export class RecallController {
       body,
       assertRoles(req, RECALL_RETURN_ROLES, "warehouse, company_admin, sales or production"),
       bearerOf(authorization),
+    );
+  }
+
+  @Post("recalls/dispositions")
+  @HttpCode(200)
+  @ApiOperation({ summary: "Mark a returned recalled serial disposed (scrap/repair)" })
+  @ApiResponse({ status: 200, description: "Serial disposed in every containing case." })
+  recordDisposition(
+    @Param("tenantId") tenantId: string,
+    @Body() body: unknown,
+    @Req() req: AuthedRequest,
+  ) {
+    return this.recall.recordDisposition(
+      tenantId,
+      body,
+      assertRoles(req, RECALL_DISPOSITION_ROLES, "company_admin, production or quality"),
     );
   }
 

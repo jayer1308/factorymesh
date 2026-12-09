@@ -108,6 +108,24 @@ export const RecallReturnResultSchema = z.object({
 });
 export type RecallReturnResult = z.infer<typeof RecallReturnResultSchema>;
 
+/** POST /recalls/dispositions body: Orders reports the audited QC
+ * disposition (scrap/repair) of a returned recalled serial, so the
+ * recall case marks it disposed synchronously. Idempotent. */
+export const RecallDispositionRequestSchema = z.object({
+  serial: z.string().min(1).max(200),
+  returnId: z.string().uuid().optional(),
+  disposition: z.enum(["scrap", "repair"]),
+  reason: z.string().min(1).max(500).optional(),
+});
+export type RecallDispositionRequest = z.infer<typeof RecallDispositionRequestSchema>;
+
+export const RecallDispositionResultSchema = z.object({
+  serial: z.string().min(1),
+  status: z.literal("disposed"),
+  recallIds: z.array(z.string().uuid()),
+});
+export type RecallDispositionResult = z.infer<typeof RecallDispositionResultSchema>;
+
 /** POST /recalls/:id/refunds body: refund an affected order through
  * the Finance approved-refund flow (amount in whole VND). */
 export const RecallRefundRequestSchema = z.object({

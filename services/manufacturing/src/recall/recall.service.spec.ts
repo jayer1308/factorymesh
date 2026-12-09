@@ -508,3 +508,48 @@ describe("RecallService refunds (M7)", () => {
     expect(calls.refunds).toHaveLength(0);
   });
 });
+
+describe("RecallService dispositions (M7)", () => {
+  it("marks a returned serial disposed in the case, replay-safe with one audit row", async () => {
+    const { service, tables } = setup();
+    const declared = await service.declareRecall(
+      T1,
+      { lotId: LOT_A, reason: "sensor batch faulty" },
+      ACTOR,
+      "token",
+    );
+    const returned = await service.createReturn(T1, declared.id, { serial: "S1" }, ACTOR, "token");
+    const result = await service.recordDisposition(
+      T1,
+      { serial: "S1", returnId: returned.returnId, disposition: "scrap", reason: "huy bo" },
+      ACTOR,
+    );
+    expect(result).toEqual({ serial: "S1", status: "disposed", recallIds: [declared.id] });
+    const row = tables["recall_serials"]?.find((r) => r["serial"] === "S1");
+    expect(row?.["status"]).toBe("disposed");
+    expect(row?.["return_id"]).toBe(returned.returnId);
+    const view = await service.getRecall(T1, declared.id);
+    expect(view.serials.find((s) => s.serial === "S1")?.status).toBe("disposed");
+    expect(view.serials.find((s) => s.serial === "S2")?.status).toBe("affected");
+
+    const replay = await service.recordDisposition(
+      T1,
+      { serial: "S1", returnId: returned.returnId, disposition: "scrap" },
+      ACTOR,
+    );
+    expect(replay).toEqual(result);
+    expect(
+      tables["production_audit_log"]?.filter((r) => r["action"] === "recall.serial_disposed"),
+    ).toHaveLength(1);
+  });
+
+  it("404s a serial in no recall case", async () => {
+    const { service } = setup();
+    await service.declareRecall(T1, { lotId: LOT_A, reason: "faulty" }, ACTOR, "token");
+    await expectHttp(
+      service.recordDisposition(T1, { serial: "S5", disposition: "repair" }, ACTOR),
+      404,
+      "RECALL_SERIAL_NOT_FOUND",
+    );
+  });
+});
