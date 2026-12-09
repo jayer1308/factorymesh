@@ -9,6 +9,7 @@ describe("HealthController (telemetry)", () => {
 
   beforeAll(async () => {
     delete process.env.DATABASE_URL;
+    process.env.TELEMETRY_MQTT_ENABLED = "false";
     const moduleFixture: TestingModule = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();

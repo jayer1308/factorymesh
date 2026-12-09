@@ -143,6 +143,24 @@ describe("resolveProxyTarget", () => {
     );
   });
 
+  it("routes M6 telemetry resources to telemetry", () => {
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/telemetry/devices`)).toBe("telemetry");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/telemetry/devices/dev-1/state`)).toBe(
+      "telemetry",
+    );
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/telemetry/devices/dev-1/readings`)).toBe(
+      "telemetry",
+    );
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/telemetry/stats`)).toBe("telemetry");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/telemetry/quarantine`)).toBe("telemetry");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/telemetry/threshold-rules`)).toBe("telemetry");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/telemetry/tickets`)).toBe("telemetry");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/telemetry/tickets/tk-1/resolve`)).toBe(
+      "telemetry",
+    );
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/telemetry/audit`)).toBe("telemetry");
+  });
+
   it("routes all other tenant paths and non-tenant paths to platform", () => {
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/org-units`)).toBe("platform");
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/members/me`)).toBe("platform");

@@ -18,6 +18,7 @@ import type { BffSession } from "../auth/session.js";
  * the /stock resource above.)
  * M5 (GOAL-009) adds: /shipments, /returns -> orders :3001;
  * /collections, /refunds, /finance -> finance :3004.
+ * M6 (GOAL-010) adds: /telemetry/* -> telemetry :3005.
  * Intervention 2 (GOAL-006) adds /over-receipt-policy -> purchasing,
  * plus the session-tenant alias GET/PUT /api/purchasing/over-receipt-policy,
  * rewritten to /api/v1/tenants/<selectedTenantId>/over-receipt-policy.
@@ -34,7 +35,7 @@ import type { BffSession } from "../auth/session.js";
  */
 
 export type ProxyServiceName =
-  "platform" | "orders" | "inventory" | "manufacturing" | "finance" | "purchasing";
+  "platform" | "orders" | "inventory" | "manufacturing" | "finance" | "purchasing" | "telemetry";
 
 export const SERVICE_BASE_URLS: Record<ProxyServiceName, string> = {
   platform: "http://localhost:3008",
@@ -43,6 +44,7 @@ export const SERVICE_BASE_URLS: Record<ProxyServiceName, string> = {
   manufacturing: "http://localhost:3003",
   finance: "http://localhost:3004",
   purchasing: "http://localhost:3009",
+  telemetry: "http://localhost:3005",
 };
 
 export const SERVICE_ENV_VARS: Record<ProxyServiceName, string> = {
@@ -52,6 +54,7 @@ export const SERVICE_ENV_VARS: Record<ProxyServiceName, string> = {
   manufacturing: "MANUFACTURING_URL",
   finance: "FINANCE_URL",
   purchasing: "PURCHASING_URL",
+  telemetry: "TELEMETRY_URL",
 };
 
 export function serviceBaseUrl(service: ProxyServiceName): string {
@@ -116,6 +119,9 @@ export function resolveProxyTarget(pathname: string): ProxyServiceName | null {
     resource === "over-receipt-policy"
   ) {
     return "purchasing";
+  }
+  if (resource === "telemetry") {
+    return "telemetry";
   }
   return "platform";
 }

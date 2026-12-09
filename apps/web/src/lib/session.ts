@@ -60,6 +60,13 @@ export function useSelectTenant() {
       void queryClient.invalidateQueries({ queryKey: ["collections"] });
       void queryClient.invalidateQueries({ queryKey: ["refunds"] });
       void queryClient.invalidateQueries({ queryKey: ["money-summary"] });
+      void queryClient.invalidateQueries({ queryKey: ["telemetry-stats"] });
+      void queryClient.invalidateQueries({ queryKey: ["telemetry-devices"] });
+      void queryClient.invalidateQueries({ queryKey: ["telemetry-device-state"] });
+      void queryClient.invalidateQueries({ queryKey: ["telemetry-readings"] });
+      void queryClient.invalidateQueries({ queryKey: ["telemetry-quarantine"] });
+      void queryClient.invalidateQueries({ queryKey: ["threshold-rules"] });
+      void queryClient.invalidateQueries({ queryKey: ["maintenance-tickets"] });
     },
   });
 }
@@ -216,4 +223,19 @@ export function selectedTenantName(me: AuthMeResponse | undefined): string | und
   }
   const membership = me.memberships.find((m) => m.tenantId === me.selectedTenantId);
   return membership?.tenantName ?? membership?.tenantCode ?? me.selectedTenantId;
+}
+
+/**
+ * M6 IoT + maintenance roles (GOAL-010): registering devices, creating
+ * threshold rules and resolving/closing maintenance tickets are
+ * `production` + company_admin; executive and every other role are
+ * read-only. platform_admin keeps full access (M1 model). The server
+ * stays the authority — this only gates the forms/buttons.
+ */
+export function canManageTelemetry(me: AuthMeResponse | undefined): boolean {
+  if (me?.isPlatformAdmin) {
+    return true;
+  }
+  const role = selectedRole(me);
+  return role === "production" || role === "company_admin";
 }

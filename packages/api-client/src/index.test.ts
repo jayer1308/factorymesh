@@ -939,3 +939,135 @@ describe("api-client M5 delivery + payment (GOAL-009)", () => {
     expect(bodyOf(fetchMock, 2)).toEqual({ reason: "Chưa đủ chứng từ" });
   });
 });
+
+import {
+  closeMaintenanceTicket,
+  createThresholdRule,
+  getTelemetryDeviceState,
+  getTelemetryStats,
+  listMaintenanceTickets,
+  listTelemetryAudit,
+  listTelemetryDevices,
+  listTelemetryQuarantine,
+  listTelemetryReadings,
+  listThresholdRules,
+  registerTelemetryDevice,
+  resolveMaintenanceTicket,
+} from "./index.js";
+
+describe("api-client M6 IoT + maintenance (GOAL-010)", () => {
+  const T1 = "10000000-0000-4000-8000-000000000001";
+  const BASE = `/api/v1/tenants/${T1}/telemetry`;
+
+  function stubJson(body: unknown, status = 200) {
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  function bodyOf(fetchMock: ReturnType<typeof stubJson>, call = 0): unknown {
+    return JSON.parse(
+      String((fetchMock.mock.calls[call] as [string, Record<string, unknown>])[1].body),
+    );
+  }
+
+  it("device list/register/state/readings hit the telemetry device routes", async () => {
+    const fetchMock = stubJson({ id: "d-1", deviceId: "dev-1", machineCode: "MC-01" }, 201);
+    await listTelemetryDevices("", T1);
+    const device = await registerTelemetryDevice(
+      "",
+      T1,
+      { deviceId: "dev-1", machineCode: "MC-01", name: "Cảm biến máy 1" },
+      "csrf-1",
+    );
+    expect(device.deviceId).toBe("dev-1");
+    await getTelemetryDeviceState("", T1, "dev 1/2");
+    await listTelemetryReadings("", T1, "dev-1", 20);
+    await listTelemetryReadings("", T1, "dev-1");
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `${BASE}/devices`,
+      `${BASE}/devices`,
+      `${BASE}/devices/dev%201%2F2/state`,
+      `${BASE}/devices/dev-1/readings?limit=20`,
+      `${BASE}/devices/dev-1/readings`,
+    ]);
+    const init = (fetchMock.mock.calls[1] as [string, Record<string, unknown>])[1];
+    expect(init.method).toBe("POST");
+    expect(init.headers).toMatchObject({ "X-CSRF-Token": "csrf-1" });
+    expect(bodyOf(fetchMock, 1)).toEqual({
+      deviceId: "dev-1",
+      machineCode: "MC-01",
+      name: "Cảm biến máy 1",
+    });
+  });
+
+  it("getTelemetryDeviceState surfaces 404 NO_STATE as ApiClientError code", async () => {
+    stubJson({ code: "NO_STATE", message: "Thiết bị chưa có dữ liệu." }, 404);
+    await expect(getTelemetryDeviceState("", T1, "dev-1")).rejects.toMatchObject({
+      status: 404,
+      code: "NO_STATE",
+    });
+  });
+
+  it("stats/quarantine/rules/tickets/audit GETs build the right URLs", async () => {
+    const fetchMock = stubJson([]);
+    await getTelemetryStats("", T1);
+    await listTelemetryQuarantine("", T1, 50);
+    await listThresholdRules("", T1);
+    await listMaintenanceTickets("", T1);
+    await listMaintenanceTickets("", T1, "open");
+    await listTelemetryAudit("", T1);
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `${BASE}/stats`,
+      `${BASE}/quarantine?limit=50`,
+      `${BASE}/threshold-rules`,
+      `${BASE}/tickets`,
+      `${BASE}/tickets?status=open`,
+      `${BASE}/audit`,
+    ]);
+  });
+
+  it("createThresholdRule and ticket resolve/close POST with CSRF", async () => {
+    const fetchMock = stubJson({ id: "r-1", code: "TEMP-HIGH", version: 2 }, 201);
+    const rule = await createThresholdRule(
+      "",
+      T1,
+      {
+        code: "TEMP-HIGH",
+        metric: "temperature",
+        operator: ">",
+        threshold: 80,
+        effectiveFrom: "2026-12-10T00:00:00.000Z",
+      },
+      "csrf-1",
+    );
+    expect(rule.version).toBe(2);
+    await resolveMaintenanceTicket("", T1, "tk-1", { note: "Đã vệ sinh quạt" }, "csrf-1");
+    await closeMaintenanceTicket("", T1, "tk-1", {}, "csrf-1");
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `${BASE}/threshold-rules`,
+      `${BASE}/tickets/tk-1/resolve`,
+      `${BASE}/tickets/tk-1/close`,
+    ]);
+    expect(bodyOf(fetchMock, 0)).toEqual({
+      code: "TEMP-HIGH",
+      metric: "temperature",
+      operator: ">",
+      threshold: 80,
+      effectiveFrom: "2026-12-10T00:00:00.000Z",
+    });
+    expect(bodyOf(fetchMock, 1)).toEqual({ note: "Đã vệ sinh quạt" });
+    expect(bodyOf(fetchMock, 2)).toEqual({});
+    for (const call of fetchMock.mock.calls) {
+      const init = (call as [string, Record<string, unknown>])[1];
+      expect(init.method).toBe("POST");
+      expect(init.headers).toMatchObject({ "X-CSRF-Token": "csrf-1" });
+    }
+  });
+});

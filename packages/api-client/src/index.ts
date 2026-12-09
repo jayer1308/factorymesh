@@ -1,4 +1,19 @@
-import type { AuthMeResponse, CsrfResponse, ServicesHealthResponse } from "@factorymesh/contracts";
+import type {
+  AuthMeResponse,
+  CreateThresholdRule,
+  CsrfResponse,
+  Device as ContractDevice,
+  DeviceState as ContractDeviceState,
+  QuarantineEntry as ContractQuarantineEntry,
+  Reading as ContractReading,
+  RegisterDevice,
+  ServicesHealthResponse,
+  TelemetryStats as ContractTelemetryStats,
+  TelemetryStatus,
+  ThresholdRule as ContractThresholdRule,
+  Ticket as ContractTicket,
+  TicketStatus,
+} from "@factorymesh/contracts";
 
 /** Org unit (branch / factory / warehouse / location), platform service. */
 export interface OrgUnit {
@@ -2170,4 +2185,224 @@ export async function rejectRefund(
     body: JSON.stringify(input),
     csrfToken,
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* M6 IoT + maintenance (GOAL-010)                                     */
+/*                                                                     */
+/* Shapes are the contracts types (packages/contracts/src/           */
+/* telemetry.ts, Worker 1) re-exported under client names; the audit  */
+/* entry shape is defined locally (no contracts audit type).          */
+/* Routes are tenant-scoped under the BFF proxy:                      */
+/*   /api/v1/tenants/:tenantId/telemetry/... -> telemetry :3005       */
+/* Writes are role-gated server-side (company_admin + production).    */
+/* ------------------------------------------------------------------ */
+
+export type TelemetryDeviceStatus = TelemetryStatus;
+
+/** Registered (simulated) device, telemetry service. (tenantId, deviceId) is unique. */
+export type TelemetryDevice = ContractDevice;
+
+export type TelemetryDeviceInput = RegisterDevice;
+
+/**
+ * Current state of a device: the reading with the highest
+ * (seq, measuredAt) — a late/replayed message never regresses it (R-3).
+ */
+export type TelemetryDeviceState = ContractDeviceState;
+
+/** One stored telemetry reading (history; backfill keeps both times). */
+export type TelemetryReading = ContractReading;
+
+/** Per-tenant ingestion counters (dedup/quarantine observable, R-1/R-5). */
+export type TelemetryStats = ContractTelemetryStats;
+
+/** Invalid message held in quarantine with its reason (R-2/R-5). */
+export type TelemetryQuarantineEntry = ContractQuarantineEntry;
+
+/** Versioned alert threshold with effective-from time (R-4). */
+export type ThresholdRule = ContractThresholdRule;
+
+export type ThresholdRuleInput = CreateThresholdRule;
+
+export type MaintenanceTicketStatus = TicketStatus;
+
+/** One maintenance ticket per threshold-breach incident (R-4). */
+export type MaintenanceTicket = ContractTicket;
+
+/** One telemetry audit entry (same shape as the platform audit log). */
+export interface TelemetryAuditEntry {
+  id: string;
+  tenantId: string;
+  actorUserId: string;
+  actorRole: string;
+  action: string;
+  resourceType: string;
+  resourceId: string | null;
+  reason: string | null;
+  correlationId: string | null;
+  occurredAt: string;
+}
+
+function telemetryBase(tenantId: string): string {
+  return `/api/v1/tenants/${tenantId}/telemetry`;
+}
+
+function limitQuery(limit?: number): string {
+  return limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
+}
+
+/* Devices + state + readings ----------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/telemetry/devices */
+export async function listTelemetryDevices(
+  baseUrl: string,
+  tenantId: string,
+): Promise<TelemetryDevice[]> {
+  return requestJson<TelemetryDevice[]>(baseUrl, `${telemetryBase(tenantId)}/devices`);
+}
+
+/** POST /api/v1/tenants/:tenantId/telemetry/devices (company_admin + production) */
+export async function registerTelemetryDevice(
+  baseUrl: string,
+  tenantId: string,
+  input: TelemetryDeviceInput,
+  csrfToken: string,
+): Promise<TelemetryDevice> {
+  return requestJson<TelemetryDevice>(baseUrl, `${telemetryBase(tenantId)}/devices`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/**
+ * GET .../telemetry/devices/:deviceId/state.
+ * Throws ApiClientError with status 404 / code "NO_STATE" when the
+ * device has not reported any reading yet.
+ */
+export async function getTelemetryDeviceState(
+  baseUrl: string,
+  tenantId: string,
+  deviceId: string,
+): Promise<TelemetryDeviceState> {
+  return requestJson<TelemetryDeviceState>(
+    baseUrl,
+    `${telemetryBase(tenantId)}/devices/${encodeURIComponent(deviceId)}/state`,
+  );
+}
+
+/** GET .../telemetry/devices/:deviceId/readings?limit= */
+export async function listTelemetryReadings(
+  baseUrl: string,
+  tenantId: string,
+  deviceId: string,
+  limit?: number,
+): Promise<TelemetryReading[]> {
+  return requestJson<TelemetryReading[]>(
+    baseUrl,
+    `${telemetryBase(tenantId)}/devices/${encodeURIComponent(deviceId)}/readings${limitQuery(limit)}`,
+  );
+}
+
+/* Stats + quarantine -------------------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/telemetry/stats */
+export async function getTelemetryStats(
+  baseUrl: string,
+  tenantId: string,
+): Promise<TelemetryStats> {
+  return requestJson<TelemetryStats>(baseUrl, `${telemetryBase(tenantId)}/stats`);
+}
+
+/** GET /api/v1/tenants/:tenantId/telemetry/quarantine?limit= */
+export async function listTelemetryQuarantine(
+  baseUrl: string,
+  tenantId: string,
+  limit?: number,
+): Promise<TelemetryQuarantineEntry[]> {
+  return requestJson<TelemetryQuarantineEntry[]>(
+    baseUrl,
+    `${telemetryBase(tenantId)}/quarantine${limitQuery(limit)}`,
+  );
+}
+
+/* Threshold rules ----------------------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/telemetry/threshold-rules */
+export async function listThresholdRules(
+  baseUrl: string,
+  tenantId: string,
+): Promise<ThresholdRule[]> {
+  return requestJson<ThresholdRule[]>(baseUrl, `${telemetryBase(tenantId)}/threshold-rules`);
+}
+
+/**
+ * POST /api/v1/tenants/:tenantId/telemetry/threshold-rules.
+ * Creates the next version of `code`, effective from `effectiveFrom`;
+ * evaluation uses the version effective at a reading's measured time.
+ */
+export async function createThresholdRule(
+  baseUrl: string,
+  tenantId: string,
+  input: ThresholdRuleInput,
+  csrfToken: string,
+): Promise<ThresholdRule> {
+  return requestJson<ThresholdRule>(baseUrl, `${telemetryBase(tenantId)}/threshold-rules`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/* Maintenance tickets ------------------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/telemetry/tickets?status= */
+export async function listMaintenanceTickets(
+  baseUrl: string,
+  tenantId: string,
+  status?: MaintenanceTicketStatus,
+): Promise<MaintenanceTicket[]> {
+  const query = status ? `?status=${encodeURIComponent(status)}` : "";
+  return requestJson<MaintenanceTicket[]>(baseUrl, `${telemetryBase(tenantId)}/tickets${query}`);
+}
+
+/** POST .../telemetry/tickets/:ticketId/resolve { note? } (role-gated, audited) */
+export async function resolveMaintenanceTicket(
+  baseUrl: string,
+  tenantId: string,
+  ticketId: string,
+  input: { note?: string },
+  csrfToken: string,
+): Promise<MaintenanceTicket> {
+  return requestJson<MaintenanceTicket>(
+    baseUrl,
+    `${telemetryBase(tenantId)}/tickets/${encodeURIComponent(ticketId)}/resolve`,
+    { method: "POST", body: JSON.stringify(input), csrfToken },
+  );
+}
+
+/** POST .../telemetry/tickets/:ticketId/close { note? } (role-gated, audited) */
+export async function closeMaintenanceTicket(
+  baseUrl: string,
+  tenantId: string,
+  ticketId: string,
+  input: { note?: string },
+  csrfToken: string,
+): Promise<MaintenanceTicket> {
+  return requestJson<MaintenanceTicket>(
+    baseUrl,
+    `${telemetryBase(tenantId)}/tickets/${encodeURIComponent(ticketId)}/close`,
+    { method: "POST", body: JSON.stringify(input), csrfToken },
+  );
+}
+
+/* Audit --------------------------------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/telemetry/audit */
+export async function listTelemetryAudit(
+  baseUrl: string,
+  tenantId: string,
+): Promise<TelemetryAuditEntry[]> {
+  return requestJson<TelemetryAuditEntry[]>(baseUrl, `${telemetryBase(tenantId)}/audit`);
 }

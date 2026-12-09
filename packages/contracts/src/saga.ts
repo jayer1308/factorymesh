@@ -61,6 +61,11 @@ export const KNOWN_EVENT_TYPES = [
   "finance.payment.failed",
   "platform.member.revoked",
   "platform.member.role_changed",
+  "telemetry.device_registered",
+  "telemetry.rule_created",
+  "telemetry.ticket_created",
+  "telemetry.ticket_resolved",
+  "telemetry.ticket_closed",
 ] as const;
 
 /**
@@ -102,6 +107,13 @@ export const ORDERS_EVENTS_QUEUE = "factorymesh-orders-events";
 export const INVENTORY_EVENTS_QUEUE = "factorymesh-inventory-events";
 /** Queue carrying only the finance service's events. */
 export const FINANCE_EVENTS_QUEUE = "factorymesh-finance-events";
+/**
+ * Queue carrying only the telemetry service's events (`telemetry.*`, M6).
+ * No service consumes them yet and telemetry runs no outbox relay, so the
+ * rows sit in the telemetry outbox; the route exists so a future relay
+ * delivers them here instead of onto the shared queue.
+ */
+export const TELEMETRY_EVENTS_QUEUE = "factorymesh-telemetry-events";
 
 /**
  * Per-service event routing (replaces the shared-queue forwarding
@@ -137,6 +149,11 @@ export const EVENT_QUEUE_ROUTES: Readonly<Record<string, string>> = {
   "finance.payment.failed": ORDERS_EVENTS_QUEUE,
   "platform.member.revoked": BFF_EVENTS_QUEUE,
   "platform.member.role_changed": BFF_EVENTS_QUEUE,
+  "telemetry.device_registered": TELEMETRY_EVENTS_QUEUE,
+  "telemetry.rule_created": TELEMETRY_EVENTS_QUEUE,
+  "telemetry.ticket_created": TELEMETRY_EVENTS_QUEUE,
+  "telemetry.ticket_resolved": TELEMETRY_EVENTS_QUEUE,
+  "telemetry.ticket_closed": TELEMETRY_EVENTS_QUEUE,
 };
 
 /**
