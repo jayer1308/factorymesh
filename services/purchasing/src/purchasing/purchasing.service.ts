@@ -112,7 +112,7 @@ export interface PolicyDetails {
  * structured `details`, present only on rows that recorded them
  * (unit conversions, over-receipts, policy changes); omitted otherwise.
  */
-export interface PurchasingAuditEntry extends AuditEntry {
+export interface PurchasingAuditEntry extends Omit<AuditEntry, "details"> {
   details?: UnitConversionDetails | OverReceiptDetails | PolicyDetails;
 }
 

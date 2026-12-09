@@ -197,6 +197,13 @@ export const AuditEntrySchema = z.object({
   reason: z.string().nullable(),
   correlationId: z.string().nullable(),
   occurredAt: z.string().datetime(),
+  /**
+   * Structured extra payload of the audited change (e.g. BOM
+   * before/after material lines, intervention 3). Null for entries
+   * written before the details column existed; optional so producers
+   * that do not emit it stay valid.
+   */
+  details: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 export type AuditEntry = z.infer<typeof AuditEntrySchema>;
 

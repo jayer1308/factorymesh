@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { HttpException, HttpStatus, Inject, Injectable } from "@nestjs/common";
 import {
   CreateBomSchema,
@@ -6,12 +7,26 @@ import {
   type BomLine,
   type BomLineInput,
   type CreateBom,
+  type EventEnvelope,
   type UpdateBom,
 } from "@factorymesh/contracts";
 import type { Pool, PoolClient } from "pg";
 
 /** Injection token for the service's pg Pool (created from DATABASE_URL). */
 export const PG_POOL = "PG_POOL";
+
+/** Who performs a BOM write (from the tenant membership, guard-set). */
+export interface BomActor {
+  userId: string;
+  role: string;
+}
+
+/** One material line as recorded in audit details (before/after). */
+interface AuditLine {
+  componentItemId: string;
+  qty: number;
+  uom: string;
+}
 
 type Row = Record<string, unknown>;
 
@@ -76,6 +91,13 @@ const DETAIL_JOINS = `FROM boms b
  * Every query filters by tenant_id from the URL path. There is no
  * cross-service DB access: item_id / component_item_id are plain UUIDs
  * (items live in the inventory service's database).
+ *
+ * Intervention 3: every write also records who changed what — a
+ * production_audit_log row (bom.created / bom.version_created) with
+ * before/after material lines in details, plus a mirroring outbox
+ * event, in the SAME transaction as the version insert. Lines carry a
+ * 0-based position (input order); reads order by position NULLS LAST
+ * then id, so legacy NULL-position rows keep deterministic id order.
  */
 @Injectable()
 export class BomsService {
@@ -102,17 +124,81 @@ export class BomsService {
     lines: BomLineInput[],
   ): Promise<Row[]> {
     const inserted: Row[] = [];
-    for (const line of lines) {
+    for (const [position, line] of lines.entries()) {
       const result = await client.query<Row>(
-        `INSERT INTO bom_lines (bom_version_id, component_item_id, qty, uom)
-         VALUES ($1, $2, $3, $4)
-         RETURNING id, bom_version_id, component_item_id, qty, uom`,
-        [versionId, line.componentItemId, line.qty, line.uom],
+        `INSERT INTO bom_lines (bom_version_id, component_item_id, qty, uom, position)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, bom_version_id, component_item_id, qty, uom, position`,
+        [versionId, line.componentItemId, line.qty, line.uom, position],
       );
       const row = result.rows[0];
       if (row) inserted.push(row);
     }
     return inserted;
+  }
+
+  /**
+   * Audit + outbox for a BOM write, mirroring ProductionService.audit:
+   * same envelope shape, event_type manufacturing.<action>, and the
+   * details object spread into the payload. Runs on the caller's
+   * transaction client, so a failed version insert leaves no audit.
+   */
+  private async auditBomChange(
+    client: PoolClient,
+    tenantId: string,
+    actor: BomActor,
+    action: "bom.created" | "bom.version_created",
+    bomId: string,
+    details: {
+      itemId: string;
+      fromVersion: number | null;
+      toVersion: number;
+      before: AuditLine[];
+      after: AuditLine[];
+    },
+  ): Promise<void> {
+    await client.query(
+      `INSERT INTO production_audit_log
+         (tenant_id, actor_user_id, actor_role, action, resource_type,
+          resource_id, reason, correlation_id, details)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        tenantId,
+        actor.userId,
+        actor.role,
+        action,
+        "bom",
+        bomId,
+        null,
+        null,
+        JSON.stringify(details),
+      ],
+    );
+    const occurredAt = new Date().toISOString();
+    const envelope: EventEnvelope = {
+      eventId: randomUUID(),
+      tenantId,
+      aggregateId: bomId,
+      aggregateVersion: 1,
+      eventVersion: 1,
+      occurredAt,
+      payload: {
+        tenantId,
+        actorUserId: actor.userId,
+        actorRole: actor.role,
+        action,
+        resourceType: "bom",
+        resourceId: bomId,
+        reason: null,
+        ...details,
+        occurredAt,
+      },
+    };
+    await client.query(
+      `INSERT INTO outbox (event_id, aggregate_type, aggregate_id, event_type, payload)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [envelope.eventId, "bom", bomId, `manufacturing.${action}`, JSON.stringify(envelope)],
+    );
   }
 
   private detailFromVersion(
@@ -138,7 +224,7 @@ export class BomsService {
     };
   }
 
-  async create(tenantId: string, body: unknown): Promise<BomDetail> {
+  async create(tenantId: string, body: unknown, actor: BomActor): Promise<BomDetail> {
     const parsed = CreateBomSchema.safeParse(body);
     if (!parsed.success) {
       throw validationFailed(parsed.error.issues[0]?.message ?? "invalid bom");
@@ -160,6 +246,17 @@ export class BomsService {
       const versionRow = versionResult.rows[0];
       if (!versionRow) throw notFound();
       const lineRows = await this.insertLines(client, versionRow["id"] as string, input.lines);
+      await this.auditBomChange(client, tenantId, actor, "bom.created", bomRow["id"] as string, {
+        itemId: input.itemId,
+        fromVersion: null,
+        toVersion: versionRow["version"] as number,
+        before: [],
+        after: input.lines.map((line) => ({
+          componentItemId: line.componentItemId,
+          qty: Number(line.qty),
+          uom: line.uom,
+        })),
+      });
       return this.detailFromVersion(
         {
           id: bomRow["id"] as string,
@@ -182,7 +279,7 @@ export class BomsService {
       `SELECT ${DETAIL_COLUMNS} ${DETAIL_JOINS}
         WHERE b.tenant_id = $1
           AND v.version = (SELECT MAX(version) FROM bom_versions WHERE bom_id = b.id)
-        ORDER BY b.created_at ASC, b.id ASC, l.id ASC`,
+        ORDER BY b.created_at ASC, b.id ASC, l.position ASC NULLS LAST, l.id ASC`,
       [tenantId],
     );
     const byBom = new Map<string, Row[]>();
@@ -205,7 +302,7 @@ export class BomsService {
       `SELECT ${DETAIL_COLUMNS} ${DETAIL_JOINS}
         WHERE b.tenant_id = $1 AND b.id = $2
           AND v.version = (SELECT MAX(version) FROM bom_versions WHERE bom_id = b.id)
-        ORDER BY l.id ASC`,
+        ORDER BY l.position ASC NULLS LAST, l.id ASC`,
       [tenantId, bomId],
     );
     const detail = groupDetail(result.rows);
@@ -217,7 +314,7 @@ export class BomsService {
     const result = await this.pool.query<Row>(
       `SELECT ${DETAIL_COLUMNS} ${DETAIL_JOINS}
         WHERE b.tenant_id = $1 AND b.id = $2 AND v.version = $3
-        ORDER BY l.id ASC`,
+        ORDER BY l.position ASC NULLS LAST, l.id ASC`,
       [tenantId, bomId, version],
     );
     const detail = groupDetail(result.rows);
@@ -229,7 +326,12 @@ export class BomsService {
    * Editing a BOM creates version N+1 (new bom_versions row + new lines).
    * The old versions and their lines are left untouched.
    */
-  async update(tenantId: string, bomId: string, body: unknown): Promise<BomDetail> {
+  async update(
+    tenantId: string,
+    bomId: string,
+    body: unknown,
+    actor: BomActor,
+  ): Promise<BomDetail> {
     const parsed = UpdateBomSchema.safeParse(body);
     if (!parsed.success) {
       throw validationFailed(parsed.error.issues[0]?.message ?? "invalid bom");
@@ -247,7 +349,25 @@ export class BomsService {
         `SELECT COALESCE(MAX(version), 0) AS max_version FROM bom_versions WHERE bom_id = $1`,
         [bomId],
       );
-      const nextVersion = Number(maxResult.rows[0]?.["max_version"] ?? 0) + 1;
+      const fromVersion = Number(maxResult.rows[0]?.["max_version"] ?? 0);
+      const nextVersion = fromVersion + 1;
+      // Previous latest version's lines, in position/input order, for
+      // the audit before/after. Empty when the BOM has no version yet.
+      let before: AuditLine[] = [];
+      if (fromVersion > 0) {
+        const beforeResult = await client.query<Row>(
+          `SELECT l.component_item_id, l.qty, l.uom FROM bom_lines l
+             JOIN bom_versions v ON v.id = l.bom_version_id
+            WHERE v.bom_id = $1 AND v.version = $2
+            ORDER BY l.position ASC NULLS LAST, l.id ASC`,
+          [bomId, fromVersion],
+        );
+        before = beforeResult.rows.map((row) => ({
+          componentItemId: row["component_item_id"] as string,
+          qty: Number(row["qty"]),
+          uom: row["uom"] as string,
+        }));
+      }
       const versionResult = await client.query<Row>(
         `INSERT INTO bom_versions (bom_id, version) VALUES ($1, $2)
          RETURNING id, version, created_at`,
@@ -256,6 +376,17 @@ export class BomsService {
       const versionRow = versionResult.rows[0];
       if (!versionRow) throw notFound();
       const lineRows = await this.insertLines(client, versionRow["id"] as string, input.lines);
+      await this.auditBomChange(client, tenantId, actor, "bom.version_created", bomId, {
+        itemId: bomRow["item_id"] as string,
+        fromVersion: fromVersion > 0 ? fromVersion : null,
+        toVersion: versionRow["version"] as number,
+        before,
+        after: input.lines.map((line) => ({
+          componentItemId: line.componentItemId,
+          qty: Number(line.qty),
+          uom: line.uom,
+        })),
+      });
       return this.detailFromVersion(
         {
           id: bomRow["id"] as string,
