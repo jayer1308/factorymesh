@@ -640,7 +640,8 @@ export interface Payment {
   tenantId: string;
   orderId: string;
   amount: number;
-  currency: string;
+  /** Explicit money currency (intervention 4): VND whole dong. */
+  currency: "VND";
   status: "pending" | "paid" | "failed" | "refunded";
   reference: string;
   createdAt: string;
@@ -649,7 +650,8 @@ export interface Payment {
 export interface PaymentInput {
   orderId: string;
   amount: number;
-  currency: string;
+  /** Omit for the VND default (old-shape payloads still parse). */
+  currency?: "VND";
 }
 
 /** Idempotency key for ship (and other) mutations (R-6). */
@@ -1936,7 +1938,7 @@ export interface Collection {
   tenantId?: string;
   orderId: string;
   amount: number;
-  currency: string;
+  currency: "VND";
   kind: CollectionKind;
   status: CollectionStatus;
   providerReference: string;
@@ -1946,7 +1948,8 @@ export interface Collection {
 export interface CollectionInput {
   orderId: string;
   amount: number;
-  currency: "VND";
+  /** Omit for the VND default (old-shape payloads still parse). */
+  currency?: "VND";
   kind: CollectionKind;
   /** Generated when omitted; reuse the same key to retry safely. */
   idempotencyKey?: string;
@@ -1957,6 +1960,7 @@ export interface MoneyLedgerEntry {
   id: string;
   kind: string;
   amount: number;
+  currency: "VND";
   reference: string;
   createdAt: string;
 }
@@ -1964,7 +1968,7 @@ export interface MoneyLedgerEntry {
 /** Per-order money state derived from the ledger, finance service. */
 export interface MoneySummary {
   orderId: string;
-  currency: string;
+  currency: "VND";
   /** Latest collection snapshot; null before any collection. */
   orderTotal: number | null;
   totalCollected: number;
@@ -1983,6 +1987,7 @@ export interface Refund {
   tenantId?: string;
   orderId: string;
   amount: number;
+  currency: "VND";
   reason: string;
   status: RefundStatus;
   createdAt: string;
@@ -1991,6 +1996,8 @@ export interface Refund {
 export interface RefundInput {
   orderId: string;
   amount: number;
+  /** Omit for the VND default (old-shape payloads still parse). */
+  currency?: "VND";
   reason: string;
   /** Generated when omitted; reuse the same key to retry safely. */
   idempotencyKey?: string;

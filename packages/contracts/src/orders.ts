@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { DocumentLineUomSchema, lineConversionFields } from "./catalog.js";
+import { CurrencySchema, RequestCurrencySchema } from "./finance.js";
 
 /**
  * Sales contracts (M2, FactoryMesh brief R-1/R-3/R-4/R-5).
@@ -33,7 +34,7 @@ export const QuoteSchema = z.object({
   partnerId: z.string().uuid().optional(),
   code: z.string().min(1),
   status: QuoteStatusSchema,
-  currency: z.string().min(1),
+  currency: CurrencySchema,
   totalAmount: z.number().nonnegative(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
@@ -54,7 +55,7 @@ export type CreateQuoteLine = z.infer<typeof CreateQuoteLineSchema>;
 export const CreateQuoteSchema = z.object({
   partnerId: z.string().uuid().optional(),
   code: z.string().min(1).max(100).optional(),
-  currency: z.string().min(1).max(10).optional(),
+  currency: RequestCurrencySchema,
   lines: z.array(CreateQuoteLineSchema).min(1),
 });
 export type CreateQuote = z.infer<typeof CreateQuoteSchema>;
@@ -138,7 +139,7 @@ export const SalesOrderSchema = z.object({
   quoteId: z.string().uuid().optional(),
   code: z.string().min(1),
   status: OrderStatusSchema,
-  currency: z.string().min(1),
+  currency: CurrencySchema,
   totalAmount: z.number().nonnegative(),
   currentRevision: z.number().int().positive(),
   /** True when a reservation failed and a demand was created. */
@@ -165,7 +166,7 @@ export const CreateOrderSchema = z.object({
   partnerId: z.string().uuid().optional(),
   quoteId: z.string().uuid().optional(),
   code: z.string().min(1).max(100).optional(),
-  currency: z.string().min(1).max(10).optional(),
+  currency: RequestCurrencySchema,
   lines: z.array(CreateOrderLineSchema).min(1),
 });
 export type CreateOrder = z.infer<typeof CreateOrderSchema>;
