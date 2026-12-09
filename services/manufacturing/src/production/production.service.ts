@@ -674,18 +674,34 @@ export class ProductionService {
     bom: BomSnapshot,
     reason: string | null,
   ): Promise<WoRow> {
-    const counter = await client.query<Row>(
-      `INSERT INTO counters (tenant_id, name, value) VALUES ($1, $2, 1)
-       ON CONFLICT (tenant_id, name) DO UPDATE SET value = counters.value + 1
-       RETURNING value`,
-      [tenantId, "work_order"],
-    );
-    const seq = Number(counter.rows[0]?.["value"] ?? 1);
+    // Allocate the next free code. The counter is the allocator, but a
+    // work order inserted out of band (the demo seed writes WO-000001
+    // directly) can sit ahead of it; skip codes that already exist
+    // instead of dying on UNIQUE (tenant_id, code). ctx holds every
+    // work order of the tenant, including ones inserted earlier in
+    // this transaction, and the counter upsert serializes concurrent
+    // allocators on the counter row.
+    const takenCodes = new Set(ctx.workOrders.map((w) => w.code));
+    let code = "";
+    for (let attempt = 0; attempt < 1000 && !code; attempt++) {
+      const counter = await client.query<Row>(
+        `INSERT INTO counters (tenant_id, name, value) VALUES ($1, $2, 1)
+         ON CONFLICT (tenant_id, name) DO UPDATE SET value = counters.value + 1
+         RETURNING value`,
+        [tenantId, "work_order"],
+      );
+      const seq = Number(counter.rows[0]?.["value"] ?? 1);
+      const candidate = `WO-${String(seq).padStart(6, "0")}`;
+      if (!takenCodes.has(candidate)) code = candidate;
+    }
+    if (!code) {
+      throw conflict("WORK_ORDER_CODE_EXHAUSTED", "could not allocate a work order code");
+    }
     const ts = nowIso();
     const wo: WoRow = {
       id: randomUUID(),
       tenantId,
-      code: `WO-${String(seq).padStart(6, "0")}`,
+      code,
       itemId: input.itemId,
       warehouseId: input.warehouseId,
       bomId: bom.bomId,

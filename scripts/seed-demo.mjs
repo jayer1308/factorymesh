@@ -1535,6 +1535,23 @@ async function seedProductionManufacturing(client, Client, { itemIds, bomId, bom
     },
   );
 
+  // Keep the service's code counter in step with the seeded
+  // WO-000001, so the first service-allocated work order code does
+  // not collide with it on UNIQUE (tenant_id, code). GREATEST keeps
+  // re-seeding a live DB from rewinding the counter.
+  const counterColumns = await tableColumns(client, "counters");
+  if (
+    counterColumns?.has("tenant_id") &&
+    counterColumns.has("name") &&
+    counterColumns.has("value")
+  ) {
+    await client.query(
+      `INSERT INTO counters (tenant_id, name, value) VALUES ($1, 'work_order', 1)
+       ON CONFLICT (tenant_id, name) DO UPDATE SET value = GREATEST(counters.value, 1)`,
+      [wo.tenantId],
+    );
+  }
+
   // Material snapshot rows (table name per the M4 migration; first
   // existing candidate wins, absent table = skip with a log line).
   let materialTable = null;

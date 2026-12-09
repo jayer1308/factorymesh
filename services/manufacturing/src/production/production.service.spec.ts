@@ -340,6 +340,51 @@ describe("ProductionService (M4)", () => {
     expect(again.created).toEqual([]);
   });
 
+  it("skips work order codes inserted out of band ahead of the counter (seeded WO-000001)", async () => {
+    const { service, tables } = setup();
+    seedBom(tables, [{ id: BOMV1, version: 1, qtyPerUnit: 1 }]);
+    // The demo seed writes WO-000001 directly, with no counters row:
+    // the first service-allocated code must skip it, not 500 on
+    // UNIQUE (tenant_id, code) (CI integration failure, GOAL-007).
+    tables["work_orders"]?.push({
+      id: "seeded-wo",
+      tenant_id: T1,
+      code: "WO-000001",
+      item_id: ITEM,
+      warehouse_id: WH,
+      bom_id: BOM,
+      bom_version_id: BOMV1,
+      bom_version: 1,
+      qty_planned: 5,
+      qty_produced: 0,
+      qty_cancelled: 0,
+      status: "planned",
+      machine_id: null,
+      scheduled_start: null,
+      scheduled_end: null,
+      source_order_id: null,
+      source_order_line_id: null,
+      pause_reason: null,
+      cancel_reason: null,
+      started_at: null,
+      completed_at: null,
+      created_at: TS,
+      updated_at: TS,
+    });
+    const first = await service.createWorkOrder(
+      T1,
+      { itemId: ITEM, qtyPlanned: 3, warehouseId: WH },
+      ACTOR,
+    );
+    expect(first.code).toBe("WO-000002");
+    const second = await service.createWorkOrder(
+      T1,
+      { itemId: ITEM, qtyPlanned: 2, warehouseId: WH },
+      ACTOR,
+    );
+    expect(second.code).toBe("WO-000003");
+  });
+
   it("flags schedule overlap across midnight, busy and failed machines", async () => {
     const { service, tables } = setup();
     seedBom(tables, [{ id: BOMV1, version: 1, qtyPerUnit: 1 }]);
