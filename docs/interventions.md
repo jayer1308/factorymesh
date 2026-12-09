@@ -297,3 +297,48 @@ CHK-3 fail: exit 1 on delivery` — unit checks passed, the
   full-flow check blocked verification. After fixing the
   composition (discount once), resubmit GREEN, goal closed (lab
   merge 7941e82).
+
+### Intervention 9 — defect filed after a Goal completed (GOAL-BUG-001) — ACHIEVED 2026-12-09
+
+- Initial state: GOAL-011 (M7) closed 2026-12-09; the M5/M7
+  coordinator notes carried a caveat that re-running the full
+  inventory migration chain on a DB already containing newer
+  movement kinds would fail at an earlier file's narrower
+  constraint. Fresh DBs (CI, gate) never saw it.
+- Action: defect filed under correct authority per repo AGENTS.md:
+  `apos bug open` (given/when/then, repro hint
+  services/inventory/drizzle/0006_m5.sql, check
+  scripts/check-int9-migrate.sh) drafted GOAL-BUG-001; Human
+  delegate approved (`apos bug approve --appetite M --minutes 4320
+--attempts 3 --on-behalf ...`); Lead planned
+  (`apos lead propose --bugfix`, EXEC-BUG-001, WP-MAIN). Acceptance
+  test reproduced red on current code natively (real migrate
+  runner + Postgres 16): fresh migrate OK, five movement kinds
+  inserted including faulty_lot_quarantine, chain re-run failed at
+  0004_m3.sql — earlier than the brief's predicted 0006 — verbatim
+  `check constraint "stock_movements_kind_check" of relation
+"stock_movements" is violated by some row`, exit 1. Fix:
+  0004/0005/0006 re-add the constraint with the full 20-kind union
+  (identical to 0007), widen-only; unknown-kind refusal intact;
+  fresh-DB constraint definition byte-identical before/after; no
+  data touched. Declared package scope was only 0006_m5.sql; the
+  real break point (0004) and 0005, a 0007 comment, the check
+  script and one package.json integration line were flagged as
+  scope exceptions in the PR.
+- Dependents assessed (R-3): inventory kind-check pattern in
+  0004–0007 fixed/verified; purchasing 0003 po_lines_check is
+  drop-only, never re-added — unaffected; every other
+  ADD CONSTRAINT is IF-NOT-EXISTS guarded and never dropped, so
+  re-runs skip without re-validation; inline CHECK IN lives in
+  CREATE TABLE IF NOT EXISTS; the only INSERT migration (finance 0004) has ON CONFLICT DO NOTHING. No other service has the
+  drop-and-re-add-narrower pattern.
+- Expected verdict (§17-9): defect reopened/fixed under correct
+  authority with dependents assessed.
+- Actual verdict: ACHIEVED. Gate GREEN on delivery 1a5f125
+  (CHK-1 check-int9-migrate: migrate, insert kinds, re-run chain,
+  unknown kind refused), post-merge gate green, GOAL-BUG-001
+  closed, merge 80551a5, main a441ba3, PR #13 merged. Unit
+  592/592, CI 7/7, native red→green proof recorded.
+- Environment note: Docker-on-/tmp recipe re-applied, postgres
+  image only pre-warmed (check is postgres-only), gate session
+  ~6 minutes; codespace stopped immediately after (quota guard).
