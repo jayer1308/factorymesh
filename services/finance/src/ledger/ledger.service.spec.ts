@@ -187,6 +187,100 @@ describe("LedgerService (M5 money ledger)", () => {
     expect((await service.listRefunds(T1, ORDER_ID)).map((r) => r.id)).toEqual([refund.id]);
   });
 
+  it("recall-linked refund stores + returns recallId, replays by key, audits it (M7)", async () => {
+    const RECALL_ID = "00000000-0000-4000-8000-000000000901";
+    await collect({ amount: 500 });
+    const refund = await service.createRefund(
+      T1,
+      {
+        orderId: ORDER_ID,
+        amount: 10,
+        reason: "recall return 10 units",
+        idempotencyKey: "ref-recall-1",
+        recallId: RECALL_ID,
+      },
+      "u-sales",
+    );
+    expect(refund.recallId).toBe(RECALL_ID);
+    expect(db.refunds[0]?.["recall_id"]).toBe(RECALL_ID);
+
+    // Replay with same key + same recallId returns the original.
+    const replay = await service.createRefund(
+      T1,
+      {
+        orderId: ORDER_ID,
+        amount: 10,
+        reason: "recall return 10 units",
+        idempotencyKey: "ref-recall-1",
+        recallId: RECALL_ID,
+      },
+      "u-sales",
+    );
+    expect(replay.id).toBe(refund.id);
+    expect(replay.recallId).toBe(RECALL_ID);
+    expect(db.refunds).toHaveLength(1);
+    // Same key with a different (or dropped) recallId conflicts.
+    await expect(
+      service.createRefund(
+        T1,
+        {
+          orderId: ORDER_ID,
+          amount: 10,
+          reason: "recall return 10 units",
+          idempotencyKey: "ref-recall-1",
+          recallId: "00000000-0000-4000-8000-000000000902",
+        },
+        "u-sales",
+      ),
+    ).rejects.toMatchObject({ response: { code: "IDEMPOTENCY_CONFLICT" } });
+    await expect(
+      service.createRefund(
+        T1,
+        {
+          orderId: ORDER_ID,
+          amount: 10,
+          reason: "recall return 10 units",
+          idempotencyKey: "ref-recall-1",
+        },
+        "u-sales",
+      ),
+    ).rejects.toMatchObject({ response: { code: "IDEMPOTENCY_CONFLICT" } });
+    // Malformed recallId is a validation error, never silently dropped.
+    await expect(
+      service.createRefund(
+        T1,
+        {
+          orderId: ORDER_ID,
+          amount: 10,
+          reason: "recall",
+          idempotencyKey: "ref-recall-bad",
+          recallId: "not-a-uuid",
+        },
+        "u-sales",
+      ),
+    ).rejects.toMatchObject({ response: { code: "VALIDATION_FAILED" }, status: 400 });
+
+    // Audit carries the linkage on create and on approval; the
+    // approved refund still moves money through the ledger once.
+    const created = db.auditLog.filter((r) => r["action"] === "refund.created");
+    expect(created).toHaveLength(1);
+    expect(created[0]?.["detail"]).toMatchObject({ recallId: RECALL_ID });
+    const approved = await service.approveRefund(T1, refund.id, "u-fin");
+    expect(approved.recallId).toBe(RECALL_ID);
+    const approvedAudit = db.auditLog.filter((r) => r["action"] === "refund.approved");
+    expect(approvedAudit[0]?.["detail"]).toMatchObject({ recallId: RECALL_ID });
+    expect((await service.moneySummary(T1, ORDER_ID)).netCollected).toBe(490);
+    expect((await service.getRefund(T1, refund.id)).recallId).toBe(RECALL_ID);
+
+    // A plain refund has no recallId anywhere.
+    const plain = await service.createRefund(
+      T1,
+      { orderId: ORDER_ID, amount: 5, reason: "goodwill", idempotencyKey: "ref-plain" },
+      "u-sales",
+    );
+    expect(plain.recallId).toBeUndefined();
+  });
+
   it("approval beyond the refundable balance is refused and stays pending; reject is final", async () => {
     await collect({ amount: 100 });
     const big = await service.createRefund(

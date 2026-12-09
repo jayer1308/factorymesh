@@ -12,6 +12,7 @@ import PurchaseOrderDetailPage from "./pages/PurchaseOrderDetailPage.js";
 import ManufacturingPage from "./pages/ManufacturingPage.js";
 import DeliveryPage from "./pages/DeliveryPage.js";
 import TelemetryPage from "./pages/TelemetryPage.js";
+import RecallPage from "./pages/RecallPage.js";
 import OfflinePanel from "./pwa/OfflinePanel.js";
 
 const queryClient = new QueryClient();
@@ -52,6 +53,9 @@ export default function App() {
             <Link to="/telemetry" className="text-slate-700 hover:text-slate-900">
               IoT &amp; bảo trì
             </Link>
+            <Link to="/recall" className="text-slate-700 hover:text-slate-900">
+              Thu hồi &amp; bảo hành
+            </Link>
           </nav>
         </header>
         <OfflinePanel />
@@ -68,6 +72,7 @@ export default function App() {
           <Route path="/manufacturing" element={<ManufacturingPage />} />
           <Route path="/delivery" element={<DeliveryPage />} />
           <Route path="/telemetry" element={<TelemetryPage />} />
+          <Route path="/recall" element={<RecallPage />} />
         </Routes>
       </BrowserRouter>
     </QueryClientProvider>

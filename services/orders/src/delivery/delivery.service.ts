@@ -1,14 +1,18 @@
 import { randomUUID } from "node:crypto";
-import { HttpException, HttpStatus, Inject, Injectable } from "@nestjs/common";
+import { HttpException, HttpStatus, Inject, Injectable, Logger } from "@nestjs/common";
 import {
   CreateOrderReturnSchema,
   CreateShipmentSchema,
   FailShipmentSchema,
+  RecallBlockRequestSchema,
   RecordProofOfDeliverySchema,
   ReturnQcSchema,
   ShipmentDecisionSchema,
   remainingToShip,
   type OrderReturn,
+  type RecallBlockResult,
+  type RegisterWarrantyBatch,
+  type SerialPlacement,
   type Shipment,
 } from "@factorymesh/contracts";
 import type { Pool, PoolClient, QueryResultRow } from "pg";
@@ -82,7 +86,19 @@ export interface DeliveryClient {
     bearerToken: string,
   ): Promise<DownstreamResult>;
   getSerial(tenantId: string, serial: string, bearerToken: string): Promise<DownstreamResult>;
+  /**
+   * Register warranties for a delivered shipment's serials (M7 R-3).
+   * Optional so older stubs keep working; the default client posts to
+   * Manufacturing POST /warranty/register-batch.
+   */
+  registerWarrantyBatch?(
+    tenantId: string,
+    input: RegisterWarrantyBatch,
+    bearerToken: string,
+  ): Promise<DownstreamResult>;
 }
+
+export type { RecallBlockResult, SerialPlacement };
 
 const INVENTORY_URL = (): string => process.env.INVENTORY_URL ?? "http://localhost:3002";
 const MANUFACTURING_URL = (): string => process.env.MANUFACTURING_URL ?? "http://localhost:3003";
@@ -152,6 +168,12 @@ export const defaultDeliveryClient: DeliveryClient = {
       `${MANUFACTURING_URL()}/api/v1/tenants/${tenantId}/serials/${encodeURIComponent(serial)}`,
       { method: "GET", bearerToken },
     ),
+  registerWarrantyBatch: (tenantId, input, bearerToken) =>
+    callDownstream(`${MANUFACTURING_URL()}/api/v1/tenants/${tenantId}/warranty/register-batch`, {
+      method: "POST",
+      bearerToken,
+      body: input,
+    }),
 };
 
 /** Actor of a write: the authenticated user (guard) + their role. */
@@ -259,6 +281,10 @@ function mapReturn(row: Row): OrderReturn {
   if (qcOutcome === "pass" || qcOutcome === "fail") ret.qcOutcome = qcOutcome;
   const disposition = optString(row["disposition"]);
   if (disposition === "scrap" || disposition === "repair") ret.disposition = disposition;
+  // M7: recall linkage (contract field lands with Worker 1; the wire
+  // shape already carries it when present).
+  const recallId = optString(row["recall_id"]);
+  if (recallId) (ret as OrderReturn & { recallId?: string }).recallId = recallId;
   return ret;
 }
 
@@ -288,6 +314,8 @@ async function withTx<T>(pool: Pool, fn: (client: PoolClient) => Promise<T>): Pr
  */
 @Injectable()
 export class DeliveryService {
+  private readonly logger = new Logger(DeliveryService.name);
+
   constructor(
     @Inject(PG_POOL) private readonly pool: Pool,
     @Inject(DELIVERY_CLIENT)
@@ -302,7 +330,7 @@ export class DeliveryService {
       tenantId: string;
       actor: DeliveryActor;
       action: string;
-      resourceType: "shipment" | "order_return";
+      resourceType: "shipment" | "order_return" | "recall";
       resourceId: string;
       reason?: string;
       details?: Record<string, unknown>;
@@ -551,6 +579,32 @@ export class DeliveryService {
         }
       }
       if (allSerials.length > 0) {
+        // M7 resale guards, before any stock is consumed. Recall first
+        // (clearest message), then returned-but-not-QC-passed units
+        // (R-4: never resalable before physical receipt + QC pass),
+        // then the existing already-shipped check.
+        const recalled = await client.query<Row>(
+          `SELECT serial FROM recall_blocked_serials
+            WHERE tenant_id = $1 AND serial = ANY($2) AND active = true`,
+          [tenantId, allSerials],
+        );
+        if (recalled.rows.length > 0) {
+          throw conflict(
+            "SERIAL_RECALLED",
+            `serial ${String(recalled.rows[0]?.["serial"])} is under an active recall block and cannot ship`,
+          );
+        }
+        const inReturnQuarantine = await client.query<Row>(
+          `SELECT serial FROM order_returns
+            WHERE tenant_id = $1 AND serial = ANY($2) AND status = 'quarantine'`,
+          [tenantId, allSerials],
+        );
+        if (inReturnQuarantine.rows.length > 0) {
+          throw conflict(
+            "SERIAL_NOT_RESALABLE",
+            `serial ${String(inReturnQuarantine.rows[0]?.["serial"])} is in return quarantine awaiting QC and cannot ship`,
+          );
+        }
         const active = await client.query<Row>(
           `SELECT serial FROM shipment_serials
             WHERE tenant_id = $1 AND serial = ANY($2) AND active = true`,
@@ -718,14 +772,21 @@ export class DeliveryService {
     shipmentId: string,
     body: unknown,
     actor: DeliveryActor = SYSTEM_ACTOR,
+    bearerToken = "",
   ): Promise<Shipment> {
     const parsed = RecordProofOfDeliverySchema.safeParse(body);
     if (!parsed.success) {
       throw validationFailed(parsed.error.issues[0]?.message ?? "invalid proof of delivery");
     }
     const input = parsed.data;
-    return withTx(this.pool, async (client) => {
+    const result = await withTx(this.pool, async (client) => {
       const { row, shipment } = await this.loadShipment(client, tenantId, shipmentId, true);
+      const order = await client.query<Row>(
+        `SELECT * FROM sales_orders WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, row["order_id"]],
+      );
+      const customerId = optString(order.rows[0]?.["partner_id"]);
+      const serials = shipment.lines.flatMap((l) => l.serials);
       if (shipment.status === "delivered") {
         const pod = shipment.proofOfDelivery;
         const sameTime =
@@ -738,7 +799,16 @@ export class DeliveryService {
           pod.evidenceRef === input.evidenceRef &&
           sameTime
         ) {
-          return shipment;
+          // Repeat-same replay: still (re)register warranties below —
+          // registration is idempotent downstream and this heals a
+          // first attempt that failed after the POD committed.
+          return {
+            shipment,
+            serials,
+            deliveredAt: pod.deliveredAt,
+            orderId: shipment.orderId,
+            customerId,
+          };
         }
         throw conflict(
           "SHIPMENT_STATE_INVALID",
@@ -774,8 +844,37 @@ export class DeliveryService {
         },
       });
       const { shipment: updated } = await this.loadShipment(client, tenantId, shipmentId);
-      return updated;
+      return { shipment: updated, serials, deliveredAt, orderId: shipment.orderId, customerId };
     });
+    // M7 R-3: each shipped serial gets a warranty record starting at
+    // POD. Best-effort AFTER the POD commits: a Manufacturing failure
+    // must not fail the delivery (lazy materialization on warranty
+    // read is the backstop), so log and return the POD as-is.
+    if (result.serials.length > 0 && this.client.registerWarrantyBatch) {
+      try {
+        const registered = await this.client.registerWarrantyBatch(
+          tenantId,
+          {
+            serials: result.serials,
+            deliveredAt: result.deliveredAt,
+            orderId: result.orderId,
+            shipmentId,
+            ...(result.customerId ? { customerId: result.customerId } : {}),
+          },
+          bearerToken,
+        );
+        if (!registered.ok) {
+          this.logger.error(
+            `warranty register-batch failed for shipment ${shipmentId}: ${registered.message ?? registered.status ?? "unknown"}`,
+          );
+        }
+      } catch (err: unknown) {
+        this.logger.error(
+          `warranty register-batch failed for shipment ${shipmentId}: ${err instanceof Error ? err.message : err}`,
+        );
+      }
+    }
+    return result.shipment;
   }
 
   async failShipment(
@@ -932,6 +1031,15 @@ export class DeliveryService {
       throw validationFailed(parsed.error.issues[0]?.message ?? "invalid return");
     }
     const input = parsed.data;
+    // M7: optional recall linkage, parsed at service level (the
+    // contract schema strips unknown keys; coordinator may add the
+    // field to CreateOrderReturnSchema later). A serial under an
+    // active recall block may still be returned — that is the point.
+    const rawRecallId = (body as Record<string, unknown> | null)?.["recallId"];
+    if (rawRecallId !== undefined && rawRecallId !== null && !UUID_RE.test(String(rawRecallId))) {
+      throw validationFailed("recallId must be a uuid");
+    }
+    const recallId = rawRecallId ? String(rawRecallId) : undefined;
     if (!UUID_RE.test(orderId)) throw notFound("order");
     return withTx(this.pool, async (client) => {
       await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [
@@ -999,8 +1107,8 @@ export class DeliveryService {
       const inserted = await client.query<Row>(
         `INSERT INTO order_returns
            (id, tenant_id, order_id, shipment_id, shipment_line_id, order_line_id,
-            item_id, warehouse_id, code, serial, reason, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'quarantine')
+            item_id, warehouse_id, code, serial, reason, status, recall_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'quarantine', $12)
          RETURNING *`,
         [
           returnId,
@@ -1014,6 +1122,7 @@ export class DeliveryService {
           code,
           input.serial,
           input.reason,
+          recallId ?? null,
         ],
       );
       const returnRow = inserted.rows[0];
@@ -1045,6 +1154,7 @@ export class DeliveryService {
           code,
           serial: input.serial,
           warehouseId,
+          ...(recallId ? { recallId } : {}),
         },
       });
       return mapReturn(returnRow);
@@ -1111,6 +1221,26 @@ export class DeliveryService {
           `return ${current.code ?? returnId} already QC ${current.qcOutcome ?? current.status}`,
         );
       }
+      if (input.outcome === "pass") {
+        // M7 R-4: a recalled faulty unit never re-enters usable stock
+        // via QC pass alone — disposition must be scrap/repair (the
+        // fail path below), with the audited decision.
+        let recalled = row["recall_id"] != null;
+        if (!recalled) {
+          const blocked = await client.query<Row>(
+            `SELECT serial FROM recall_blocked_serials
+              WHERE tenant_id = $1 AND serial = $2 AND active = true`,
+            [tenantId, current.serial],
+          );
+          recalled = blocked.rows.length > 0;
+        }
+        if (recalled) {
+          throw conflict(
+            "RECALL_DISPOSITION_REQUIRED",
+            `serial ${current.serial} is under recall; QC pass cannot return it to usable stock — disposition scrap or repair is required`,
+          );
+        }
+      }
       const base = {
         serial: current.serial,
         itemId: current.itemId,
@@ -1175,4 +1305,118 @@ export class DeliveryService {
       return mapReturn(updatedRow);
     });
   }
+
+  // -- recall (M7) -------------------------------------------------------
+
+  /**
+   * Where each serial was delivered (M7 R-1 grouping): the active /
+   * latest shipment placement per serial, with order, customer and
+   * delivery reference. Unknown serials are omitted; result order
+   * follows the request order.
+   */
+  async serialPlacements(tenantId: string, body: unknown): Promise<SerialPlacement[]> {
+    const serials = parseSerialList(body);
+    if (serials.length === 0) return [];
+    const { rows } = await this.pool.query<Row>(
+      `SELECT ss.serial, ss.active, ss.created_at AS serial_created_at,
+              sh.id AS shipment_id, sh.code AS shipment_code,
+              sh.status AS shipment_status, sh.pod_delivered_at,
+              o.id AS order_id, o.code AS order_code,
+              o.partner_id AS customer_id, p.name AS customer_name,
+              sl.item_id
+         FROM shipment_serials ss
+         JOIN shipments sh ON sh.id = ss.shipment_id AND sh.tenant_id = ss.tenant_id
+         JOIN shipment_lines sl ON sl.id = ss.shipment_line_id
+         JOIN sales_orders o ON o.id = sh.order_id AND o.tenant_id = ss.tenant_id
+         LEFT JOIN partners p ON p.id = o.partner_id AND p.tenant_id = ss.tenant_id
+        WHERE ss.tenant_id = $1 AND ss.serial = ANY($2)
+        ORDER BY ss.active DESC, ss.created_at DESC, ss.id DESC`,
+      [tenantId, serials],
+    );
+    const bySerial = new Map<string, SerialPlacement>();
+    for (const row of rows) {
+      const serial = row["serial"] as string;
+      // Rows arrive active-first, newest-first: first row per serial
+      // is its current placement (returned + reshipped serials report
+      // the reshipment, not the original delivery).
+      if (bySerial.has(serial)) continue;
+      const placement: SerialPlacement = {
+        serial,
+        orderId: row["order_id"] as string,
+        orderCode: row["order_code"] as string,
+        shipmentId: row["shipment_id"] as string,
+        shipmentCode: row["shipment_code"] as string,
+        shipmentStatus: row["shipment_status"] as string,
+        itemId: row["item_id"] as string,
+        active: row["active"] === true,
+      };
+      const customerId = optString(row["customer_id"]);
+      if (customerId) placement.customerId = customerId;
+      const customerName = optString(row["customer_name"]);
+      if (customerName) placement.customerName = customerName;
+      if (row["pod_delivered_at"]) placement.deliveredAt = toIso(row["pod_delivered_at"]);
+      bySerial.set(serial, placement);
+    }
+    return serials.flatMap((serial) => {
+      const placement = bySerial.get(serial);
+      return placement ? [placement] : [];
+    });
+  }
+
+  /**
+   * Block serials under a recall case (M7 R-2): upsert active blocks
+   * so shipping any of them is refused immediately. Idempotent — a
+   * replay re-asserts the same blocks and returns the same count.
+   */
+  async recallBlocks(
+    tenantId: string,
+    body: unknown,
+    actor: DeliveryActor = SYSTEM_ACTOR,
+  ): Promise<RecallBlockResult> {
+    const parsed = RecallBlockRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationFailed(parsed.error.issues[0]?.message ?? "invalid recall-block request");
+    }
+    const { recallId, reason } = parsed.data;
+    const serials = parseSerialList(body);
+    if (serials.length === 0) throw validationFailed("serials must be a non-empty list");
+    return withTx(this.pool, async (client) => {
+      for (const serial of serials) {
+        await client.query(
+          `INSERT INTO recall_blocked_serials (tenant_id, serial, recall_id, reason, active)
+           VALUES ($1, $2, $3, $4, true)
+           ON CONFLICT (tenant_id, serial)
+           DO UPDATE SET recall_id = EXCLUDED.recall_id, reason = EXCLUDED.reason,
+                         active = true, updated_at = now()`,
+          [tenantId, serial, recallId, reason],
+        );
+      }
+      await this.audit(client, {
+        tenantId,
+        actor,
+        action: "recall.serials_blocked",
+        resourceType: "recall",
+        resourceId: recallId,
+        reason,
+        details: { serials, blocked: serials.length },
+      });
+      return { blocked: serials.length };
+    });
+  }
+}
+
+/** Parse + dedupe a {serials: string[]} body (request order kept). */
+function parseSerialList(body: unknown): string[] {
+  const raw = (body as Record<string, unknown> | null)?.["serials"];
+  if (!Array.isArray(raw) || raw.length > 5000) {
+    throw validationFailed("serials must be a list of at most 5000 serials");
+  }
+  const serials: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string" || entry.length === 0 || entry.length > 200) {
+      throw validationFailed("each serial must be a string of 1..200 chars");
+    }
+    if (!serials.includes(entry)) serials.push(entry);
+  }
+  return serials;
 }

@@ -9,6 +9,7 @@ import {
   deterministicUuid,
   plan,
   purchasingPlan,
+  recallPlan,
   salesPlan,
   telemetryPlan,
 } from "./seed-demo.mjs";
@@ -336,5 +337,52 @@ describe("telemetryPlan (M6 slice)", () => {
     const counters = Object.fromEntries(telemetry.counters.map((c) => [c.name, c.atLeast]));
     assert.equal(counters.ticket, 1);
     assert.equal(counters.duplicates, 0);
+  });
+});
+
+describe("recallPlan (M7 slice)", () => {
+  it("plans faulty lot LOT-SEED-TH fully consumed and completed WO-000002 with 3 serials", () => {
+    const recall = recallPlan();
+    assert.equal(recall.tenantId, "10000000-0000-4000-8000-000000000001");
+    assert.deepEqual(recall.lot, {
+      code: "LOT-SEED-TH",
+      itemCode: "FM-02",
+      warehouseCode: "KHO-01",
+      qtyOnHand: 0,
+      faultyQuarantinedQty: 0,
+    });
+    // Separate from WO-000001 (planned, qtyProduced 0 for m4-seed).
+    assert.equal(recall.workOrder.code, "WO-000002");
+    assert.equal(recall.workOrder.status, "completed");
+    assert.equal(recall.workOrder.qtyPlanned, 3);
+    assert.equal(recall.workOrder.qtyProduced, 3);
+    assert.deepEqual(recall.serials, ["SEED-TH-001", "SEED-TH-002", "SEED-TH-003"]);
+    assert.equal(recall.serials.length, recall.workOrder.qtyProduced);
+  });
+
+  it("plans open recall TH-000001 on DH-002/GH-000001/KH-02 and counters past the seeded codes", () => {
+    const recall = recallPlan();
+    assert.equal(recall.recall.code, "TH-000001");
+    assert.equal(recall.recall.status, "open");
+    assert.equal(recall.recall.affectedCount, 3);
+    assert.equal(recall.recall.orderCode, "DH-002");
+    assert.equal(recall.recall.shipmentCode, "GH-000001");
+    assert.equal(recall.recall.customerCode, "KH-02");
+    assert.ok(recall.recall.reason.length > 0);
+    assert.ok(recall.recall.declaredAt > recall.recall.deliveredAt);
+    const counters = Object.fromEntries(recall.counters.map((c) => [c.name, c.atLeast]));
+    assert.equal(counters.recall, 1);
+    assert.equal(counters.work_order, 2);
+  });
+
+  it("plans active 12-month warranty for SEED-TH-002 from POD", () => {
+    const recall = recallPlan();
+    assert.equal(recall.warranty.serial, "SEED-TH-002");
+    assert.ok(recall.serials.includes(recall.warranty.serial));
+    assert.equal(recall.warranty.status, "active");
+    assert.equal(recall.warranty.termMonths, 12);
+    assert.equal(recall.warranty.deliveredAt, recall.recall.deliveredAt);
+    assert.equal(recall.warranty.expiresAt, "2027-12-09T09:00:00.000Z");
+    assert.ok(recall.warranty.expiresAt > recall.warranty.deliveredAt);
   });
 });

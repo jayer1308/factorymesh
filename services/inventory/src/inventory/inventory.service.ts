@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { HttpException, HttpStatus, Inject, Injectable, Logger } from "@nestjs/common";
 import {
   AllocateStockLotsSchema,
+  FaultyLotRequestSchema,
   ConsumeReservationSchema,
   CreateReservationSchema,
   QcDisposeRequestSchema,
@@ -21,6 +22,7 @@ import {
   type QcHoldReceipt,
   type QcHoldStatus,
   type AllocateStockLotsResult,
+  type FaultyLotResult,
   type ProductionOutputResult,
   type QuarantineLevel,
   type QuarantineRecordResult,
@@ -124,8 +126,12 @@ function qcHoldStatusAfter(receipt: QcHoldReceipt): QcHoldStatus {
 export type { StockLot, StockLotAllocation };
 export type LotSettleKind = SettleStockLotsLine["kind"];
 
-function mapStockLot(row: Row): StockLot {
-  return {
+/** StockLot including the M7 faulty fields (faultyAt/faultyReason/recallId). */
+export type StockLotWithFaulty = StockLot;
+export type { FaultyLotResult };
+
+function mapStockLot(row: Row): StockLotWithFaulty {
+  const lot: StockLotWithFaulty = {
     id: row["id"] as string,
     tenantId: row["tenant_id"] as string,
     itemId: row["item_id"] as string,
@@ -139,6 +145,26 @@ function mapStockLot(row: Row): StockLot {
     createdAt: toIso(row["created_at"]),
     updatedAt: toIso(row["updated_at"]),
   };
+  // Faulty fields are optional: absent on healthy lots and on rows from
+  // unit fakes that predate the M7 columns.
+  if (row["faulty_at"]) lot.faultyAt = toIso(row["faulty_at"]);
+  if (typeof row["faulty_reason"] === "string" && row["faulty_reason"]) {
+    lot.faultyReason = row["faulty_reason"];
+  }
+  if (typeof row["recall_id"] === "string" && row["recall_id"]) {
+    lot.recallId = row["recall_id"];
+  }
+  return lot;
+}
+
+function faultyLotBlocked(lotCode: string): HttpException {
+  return new HttpException(
+    {
+      code: "FAULTY_LOT_BLOCKED",
+      message: `lot ${lotCode} is declared faulty (recall) and cannot be used`,
+    },
+    HttpStatus.CONFLICT,
+  );
 }
 
 function mapLotAllocation(row: Row): StockLotAllocation {
@@ -243,10 +269,10 @@ const QC_HOLD_COLUMNS =
 const MOVEMENT_COLUMNS =
   "id, tenant_id, item_id, warehouse_id, kind, qty, ref_type, ref_id, correlation_id, occurred_at";
 const LOT_COLUMNS =
-  "id, tenant_id, item_id, warehouse_id, lot_code, source_type, source_id, qty_on_hand, qty_allocated, qty_qc_hold, created_at, updated_at";
-/** Allocation columns qualified with alias a, plus the lot code. */
+  "id, tenant_id, item_id, warehouse_id, lot_code, source_type, source_id, qty_on_hand, qty_allocated, qty_qc_hold, faulty_at, faulty_reason, recall_id, faulty_quarantined_qty, created_at, updated_at";
+/** Allocation columns qualified with alias a, plus lot code + faulty flag. */
 const ALLOCATION_COLUMNS =
-  "a.id, a.tenant_id, a.work_order_id, a.lot_id, a.item_id, a.warehouse_id, a.qty_allocated, a.qty_consumed, a.qty_returned, a.qty_scrapped, a.idempotency_key, a.created_at, a.updated_at, l.lot_code";
+  "a.id, a.tenant_id, a.work_order_id, a.lot_id, a.item_id, a.warehouse_id, a.qty_allocated, a.qty_consumed, a.qty_returned, a.qty_scrapped, a.idempotency_key, a.created_at, a.updated_at, l.lot_code, l.faulty_at AS lot_faulty_at";
 
 export const INVENTORY_EVENT_TYPES = [
   "orders.order.confirmed",
@@ -904,6 +930,140 @@ export class InventoryService {
   }
 
   /**
+   * Declare a lot faulty (M7 R-1/R-2, recall): mark faulty_at/reason/
+   * recall_id and move its remaining usable qty_on_hand into aggregate
+   * quarantine (stock.quarantine += qty, stock.on_hand -= qty, lot
+   * qty_on_hand -> 0), movement faulty_lot_quarantine +qty. From this
+   * moment allocation (explicit + FIFO), shipping draw-down and QC
+   * release of the lot are refused; qty_qc_hold stays (dispose still
+   * allowed) and qty_allocated stays out (a later settle-return of
+   * this lot lands in quarantine, see settleLots).
+   *
+   * Idempotent: re-declaring moves only what is still on the lot
+   * (normally 0) and returns quarantinedQty as the exact total moved
+   * for the lot (faulty_quarantined_qty), so a replayed recall declare
+   * reports the same number. The first declaration's faulty_at/reason
+   * win; a recall_id is filled in when the first call had none.
+   *
+   * Reservation cap: the move never takes on_hand below reserved (the
+   * reserved <= on_hand CHECK); if reservations currently cover part
+   * of the lot qty, only the available part moves now and the rest
+   * stays on the (blocked) lot until a re-declare after the
+   * reservations clear. qtyOnHand in the result reports the remainder.
+   */
+  async quarantineFaultyLot(
+    tenantId: string,
+    lotId: string,
+    body: unknown,
+  ): Promise<FaultyLotResult> {
+    const parsed = FaultyLotRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationFailed(parsed.error.issues[0]?.message ?? "invalid faulty-lot request");
+    }
+    const { reason, recallId } = parsed.data;
+    if (!isUuid(lotId)) {
+      throw new HttpException(
+        { code: "LOT_NOT_FOUND", message: `stock lot ${lotId} not found` },
+        HttpStatus.NOT_FOUND,
+      );
+    }
+    return this.withTx(async (client) => {
+      const preRead = await client.query<Row>(
+        `SELECT ${LOT_COLUMNS} FROM stock_lots
+          WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, lotId],
+      );
+      const preRow = preRead.rows[0];
+      if (!preRow) {
+        throw new HttpException(
+          { code: "LOT_NOT_FOUND", message: `stock lot ${lotId} not found` },
+          HttpStatus.NOT_FOUND,
+        );
+      }
+      // Stock row before lot row: the same lock order as allocate /
+      // consume / QC, so concurrent paths cannot deadlock.
+      const stockFound = await client.query<Row>(
+        `SELECT ${STOCK_COLUMNS} FROM stock
+          WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3 FOR UPDATE`,
+        [tenantId, preRow["item_id"], preRow["warehouse_id"]],
+      );
+      const locked = await client.query<Row>(
+        `SELECT ${LOT_COLUMNS} FROM stock_lots
+          WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [tenantId, lotId],
+      );
+      const row = locked.rows[0];
+      if (!row) {
+        throw new HttpException(
+          { code: "LOT_NOT_FOUND", message: `stock lot ${lotId} not found` },
+          HttpStatus.NOT_FOUND,
+        );
+      }
+      const lot = mapStockLot(row);
+      const alreadyQuarantined = toInt(row["faulty_quarantined_qty"] ?? 0);
+      const stockRow = stockFound.rows[0];
+      const available = stockRow
+        ? Math.max(0, toInt(stockRow["on_hand"]) - toInt(stockRow["reserved"]))
+        : 0;
+      // No aggregate row at all (legacy drift): nothing to move from,
+      // but the lot is still marked faulty below.
+      const moveQty = stockRow ? Math.min(lot.qtyOnHand, available) : 0;
+      if (moveQty > 0) {
+        const updated = await client.query<Row>(
+          `UPDATE stock SET on_hand = on_hand - $4,
+                  quarantine = COALESCE(quarantine, 0) + $4,
+                  updated_at = now()
+            WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
+              AND (on_hand - reserved) >= $4
+            RETURNING ${STOCK_COLUMNS}`,
+          [tenantId, lot.itemId, lot.warehouseId, moveQty],
+        );
+        if ((updated.rowCount ?? 0) === 0) {
+          throw insufficientStock(
+            `aggregate stock cannot cover quarantining ${moveQty} units of lot ${lot.lotCode}`,
+          );
+        }
+      }
+      const saved = await client.query<Row>(
+        `UPDATE stock_lots
+            SET qty_on_hand = qty_on_hand - $2,
+                faulty_at = COALESCE(faulty_at, now()),
+                faulty_reason = COALESCE(faulty_reason, $3),
+                recall_id = COALESCE(recall_id, $4),
+                faulty_quarantined_qty = COALESCE(faulty_quarantined_qty, 0) + $2,
+                updated_at = now()
+          WHERE id = $1 AND qty_on_hand >= $2
+          RETURNING ${LOT_COLUMNS}`,
+        [lotId, moveQty, reason, recallId ?? null],
+      );
+      if ((saved.rowCount ?? 0) === 0) {
+        throw insufficientStock(`lot ${lot.lotCode} qty cannot cover the quarantine move`);
+      }
+      if (moveQty > 0) {
+        await this.insertMovement(client, {
+          tenantId,
+          itemId: lot.itemId,
+          warehouseId: lot.warehouseId,
+          kind: "faulty_lot_quarantine",
+          qty: moveQty,
+          refType: "stock_lot",
+          refId: lotId,
+          correlationId: recallId ? String(recallId) : lotId,
+        });
+      }
+      const after = mapStockLot(saved.rows[0] as Row);
+      return {
+        lotId: lot.id,
+        lotCode: lot.lotCode,
+        itemId: lot.itemId,
+        warehouseId: lot.warehouseId,
+        quarantinedQty: alreadyQuarantined + moveQty,
+        qtyOnHand: after.qtyOnHand,
+      };
+    });
+  }
+
+  /**
    * Allocate lot quantities to a work order, all lines in one TX.
    * Explicit lotId draws only from that lot (must match item/warehouse
    * and cover the qty from qty_on_hand — QC-hold never counts);
@@ -935,6 +1095,21 @@ export class InventoryService {
           );
         }
         return { allocations: existing.rows.map(mapLotAllocation) };
+      }
+
+      // Faulty-lot block (M7 R-2): an explicitly named faulty lot is
+      // refused before anything moves. This unlocked pre-read only
+      // decides the error code; the locked re-read below re-checks, so
+      // a lot declared faulty mid-request is still never allocated.
+      for (const line of lines) {
+        if (line.lotId === undefined) continue;
+        const found = await client.query<Row>(
+          `SELECT ${LOT_COLUMNS} FROM stock_lots
+            WHERE tenant_id = $1 AND id = $2`,
+          [tenantId, line.lotId],
+        );
+        const row = found.rows[0];
+        if (row && row["faulty_at"]) throw faultyLotBlocked(String(row["lot_code"]));
       }
 
       // Aggregate guard first (also locks the stock rows before the lot
@@ -971,9 +1146,9 @@ export class InventoryService {
       // Plan lot chunks, merging repeated draws on the same lot (the
       // allocation unique key is per lot). Planned quantities reduce
       // what later lines in this request may take from a lot.
-      const planned = new Map<string, { lot: StockLot; qty: number }>();
+      const planned = new Map<string, { lot: StockLotWithFaulty; qty: number }>();
       const plannedQty = (lotId: string): number => planned.get(lotId)?.qty ?? 0;
-      const planChunk = (lot: StockLot, qty: number): void => {
+      const planChunk = (lot: StockLotWithFaulty, qty: number): void => {
         const entry = planned.get(lot.id) ?? { lot, qty: 0 };
         entry.qty += qty;
         planned.set(lot.id, entry);
@@ -993,6 +1168,7 @@ export class InventoryService {
             );
           }
           const lot = mapStockLot(row);
+          if (lot.faultyAt) throw faultyLotBlocked(lot.lotCode);
           if (
             lot.itemId !== line.itemId ||
             lot.warehouseId !== line.warehouseId ||
@@ -1008,7 +1184,7 @@ export class InventoryService {
         const found = await client.query<Row>(
           `SELECT ${LOT_COLUMNS} FROM stock_lots
             WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
-              AND qty_on_hand > 0
+              AND qty_on_hand > 0 AND faulty_at IS NULL
             ORDER BY created_at ASC, id ASC FOR UPDATE`,
           [tenantId, line.itemId, line.warehouseId],
         );
@@ -1016,6 +1192,9 @@ export class InventoryService {
         for (const row of found.rows) {
           if (remaining === 0) break;
           const lot = mapStockLot(row);
+          // Belt and braces (M7 R-2): FIFO never draws a faulty lot,
+          // even if a row somehow carries faulty_at past the WHERE.
+          if (lot.faultyAt) continue;
           const take = Math.min(lot.qtyOnHand - plannedQty(lot.id), remaining);
           if (take <= 0) continue;
           planChunk(lot, take);
@@ -1176,14 +1355,25 @@ export class InventoryService {
             HttpStatus.CONFLICT,
           );
         }
+        // M7: units returned from a faulty lot never re-enter usable
+        // stock — they land in quarantine (aggregate + lot total),
+        // exactly like the lot's remaining on-hand qty at declare time.
+        const faultyReturn = line.kind === "return" && row["lot_faulty_at"] != null;
         const lotUpdated = await client.query<Row>(
-          line.kind === "return"
+          faultyReturn
             ? `UPDATE stock_lots
+                  SET qty_allocated = qty_allocated - $2,
+                      faulty_quarantined_qty = COALESCE(faulty_quarantined_qty, 0) + $2,
+                      updated_at = now()
+                WHERE id = $1 AND qty_allocated >= $2
+                RETURNING ${LOT_COLUMNS}`
+            : line.kind === "return"
+              ? `UPDATE stock_lots
                   SET qty_allocated = qty_allocated - $2, qty_on_hand = qty_on_hand + $2,
                       updated_at = now()
                 WHERE id = $1 AND qty_allocated >= $2
                 RETURNING ${LOT_COLUMNS}`
-            : `UPDATE stock_lots
+              : `UPDATE stock_lots
                   SET qty_allocated = qty_allocated - $2, updated_at = now()
                 WHERE id = $1 AND qty_allocated >= $2
                 RETURNING ${LOT_COLUMNS}`,
@@ -1192,7 +1382,16 @@ export class InventoryService {
         if ((lotUpdated.rowCount ?? 0) === 0) {
           throw insufficientStock(`lot ${allocation.lotCode} allocated qty cannot cover settle`);
         }
-        if (line.kind === "return") {
+        if (faultyReturn) {
+          await client.query(
+            `INSERT INTO stock (tenant_id, item_id, warehouse_id, on_hand, reserved, qc_hold, quarantine)
+             VALUES ($1, $2, $3, 0, 0, 0, $4)
+             ON CONFLICT (tenant_id, item_id, warehouse_id)
+             DO UPDATE SET quarantine = COALESCE(stock.quarantine, 0) + EXCLUDED.quarantine,
+                           updated_at = now()`,
+            [tenantId, allocation.itemId, allocation.warehouseId, line.qty],
+          );
+        } else if (line.kind === "return") {
           await client.query(
             `INSERT INTO stock (tenant_id, item_id, warehouse_id, on_hand, reserved, qc_hold)
              VALUES ($1, $2, $3, $4, 0, 0)
@@ -1220,7 +1419,7 @@ export class InventoryService {
           tenantId,
           itemId: allocation.itemId,
           warehouseId: allocation.warehouseId,
-          kind: movementKind[line.kind],
+          kind: faultyReturn ? "faulty_lot_quarantine" : movementKind[line.kind],
           qty: line.kind === "return" ? line.qty : -line.qty,
           refType: "work_order",
           refId: workOrderId,
@@ -1285,7 +1484,8 @@ export class InventoryService {
          RETURNING ${STOCK_COLUMNS}`,
         [tenantId, itemId, warehouseId, qty],
       );
-      const stock = mapStockLevel(stockUpdated.rows[0] as Row);
+      let stock = mapStockLevel(stockUpdated.rows[0] as Row);
+      let movementKind = "production_output";
 
       const lotCode = finishedLotCode(workOrderId);
       const foundLot = await client.query<Row>(
@@ -1307,12 +1507,38 @@ export class InventoryService {
             `finished-goods lot ${lotCode} already exists for a different item, warehouse or work order`,
           );
         }
-        const updated = await client.query<Row>(
-          `UPDATE stock_lots SET qty_on_hand = qty_on_hand + $2, updated_at = now()
-            WHERE id = $1 RETURNING ${LOT_COLUMNS}`,
-          [current.id, qty],
-        );
-        lot = mapStockLot(updated.rows[0] as Row);
+        if (current.faultyAt) {
+          // M7: output into an already-faulty FG lot (recall declared
+          // mid-production) never becomes usable stock — the qty just
+          // added to aggregate on_hand moves straight to quarantine
+          // and the lot's quarantined total grows instead of qty_on_hand.
+          const moved = await client.query<Row>(
+            `UPDATE stock
+                SET on_hand = on_hand - $4,
+                    quarantine = COALESCE(quarantine, 0) + $4,
+                    updated_at = now()
+              WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
+              RETURNING ${STOCK_COLUMNS}`,
+            [tenantId, itemId, warehouseId, qty],
+          );
+          stock = mapStockLevel(moved.rows[0] as Row);
+          const updated = await client.query<Row>(
+            `UPDATE stock_lots
+                SET faulty_quarantined_qty = COALESCE(faulty_quarantined_qty, 0) + $2,
+                    updated_at = now()
+              WHERE id = $1 RETURNING ${LOT_COLUMNS}`,
+            [current.id, qty],
+          );
+          lot = mapStockLot(updated.rows[0] as Row);
+          movementKind = "faulty_lot_quarantine";
+        } else {
+          const updated = await client.query<Row>(
+            `UPDATE stock_lots SET qty_on_hand = qty_on_hand + $2, updated_at = now()
+              WHERE id = $1 RETURNING ${LOT_COLUMNS}`,
+            [current.id, qty],
+          );
+          lot = mapStockLot(updated.rows[0] as Row);
+        }
       } else {
         const inserted = await client.query<Row>(
           `INSERT INTO stock_lots
@@ -1333,7 +1559,7 @@ export class InventoryService {
         tenantId,
         itemId,
         warehouseId,
-        kind: "production_output",
+        kind: movementKind,
         qty,
         refType: "work_order",
         refId: workOrderId,
@@ -1383,7 +1609,8 @@ export class InventoryService {
 
   /**
    * Shipping lot draw-down (M4): decrement lot qty_on_hand FIFO
-   * (oldest created_at first). If lots cover less than qty (legacy
+   * (oldest created_at first), skipping faulty lots (M7 R-2: a faulty
+   * lot's qty never ships). If lots cover less than qty (legacy
    * aggregate-only stock), decrement what exists and proceed — the
    * aggregate stock row, already updated by the caller, is the
    * shipping authority; the lot ledger must not break shipping.
@@ -1398,7 +1625,7 @@ export class InventoryService {
     const found = await client.query<Row>(
       `SELECT id, qty_on_hand FROM stock_lots
         WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
-          AND qty_on_hand > 0
+          AND qty_on_hand > 0 AND faulty_at IS NULL
         ORDER BY created_at ASC, id ASC FOR UPDATE`,
       [tenantId, itemId, warehouseId],
     );
@@ -1458,8 +1685,16 @@ export class InventoryService {
         ],
       );
       lotId = (inserted.rows[0] as Row)["id"] as string;
+      // ON CONFLICT may have returned an existing faulty lot.
+      if (mode === "release" && (inserted.rows[0] as Row)["faulty_at"]) {
+        throw faultyLotBlocked(String((inserted.rows[0] as Row)["lot_code"]));
+      }
     } else {
       const lot = mapStockLot(row);
+      // M7 R-2/R-4: QC release of a faulty lot is refused (the throw
+      // rolls back the aggregate qc_hold -> on_hand move with it);
+      // dispose stays allowed.
+      if (mode === "release" && lot.faultyAt) throw faultyLotBlocked(lot.lotCode);
       lotId = lot.id;
       if (lot.qtyQcHold < qty) {
         await client.query(
@@ -1898,6 +2133,7 @@ export class InventoryService {
     const found = await client.query<Row>(
       `SELECT id, qty_on_hand FROM stock_lots
         WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
+          AND faulty_at IS NULL
         ORDER BY created_at DESC, id DESC FOR UPDATE LIMIT 1`,
       [tenantId, itemId, warehouseId],
     );

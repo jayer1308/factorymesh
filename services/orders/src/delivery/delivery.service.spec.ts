@@ -1,6 +1,7 @@
 import { HttpException } from "@nestjs/common";
+import type { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
-import { createFakeDb, fakePool, type FakeDb } from "../test/fake-db";
+import { createFakeDb, fakePool, type FakeDb, type Row } from "../test/fake-db";
 import { DeliveryService, type DeliveryClient } from "./delivery.service";
 
 const T1 = "10000000-0000-4000-8000-000000000001";
@@ -65,6 +66,7 @@ function stubClient(overrides: Partial<DeliveryClient> = {}) {
       itemId: serial.startsWith("B-") ? ITEM2 : ITEM1,
       warehouseId: WH,
     })),
+    registerWarrantyBatch: vi.fn(async () => ({ ok: true, status: 201 })),
     ...overrides,
   };
   return client;
@@ -90,7 +92,7 @@ describe("DeliveryService shipments (M5)", () => {
     const db = createFakeDb();
     seedOrder(db);
     const client = stubClient();
-    const service = new DeliveryService(fakePool(db), client);
+    const service = new DeliveryService(recallPool(db, { blocks: [], partners: [] }), client);
     const body = {
       lines: [
         { lineId: LINE1, qty: 2, serials: ["A-1", "A-2"] },
@@ -192,7 +194,7 @@ describe("DeliveryService shipments (M5)", () => {
       created_at: NOW,
       updated_at: NOW,
     });
-    const service = new DeliveryService(fakePool(db), stubClient());
+    const service = new DeliveryService(recallPool(db, { blocks: [], partners: [] }), stubClient());
     const shipment = await service.createShipment(
       T1,
       ORDER,
@@ -207,7 +209,7 @@ describe("DeliveryService shipments (M5)", () => {
     const db = createFakeDb();
     seedOrder(db, [{ qty: 2 }]);
     const client = stubClient();
-    const service = new DeliveryService(fakePool(db), client);
+    const service = new DeliveryService(recallPool(db, { blocks: [], partners: [] }), client);
     await expectConflict(
       service.createShipment(
         T1,
@@ -225,7 +227,7 @@ describe("DeliveryService shipments (M5)", () => {
     const db = createFakeDb();
     seedOrder(db, [{ qty: 2 }]);
     const client = stubClient();
-    const service = new DeliveryService(fakePool(db), client);
+    const service = new DeliveryService(recallPool(db, { blocks: [], partners: [] }), client);
     const shipment = await service.createShipment(
       T1,
       ORDER,
@@ -281,7 +283,7 @@ describe("DeliveryService shipments (M5)", () => {
     const db = createFakeDb();
     seedOrder(db, [{ qty: 2 }]);
     const client = stubClient();
-    const service = new DeliveryService(fakePool(db), client);
+    const service = new DeliveryService(recallPool(db, { blocks: [], partners: [] }), client);
     const shipment = await service.createShipment(
       T1,
       ORDER,
@@ -327,7 +329,7 @@ describe("DeliveryService returns (M5)", () => {
     const db = createFakeDb();
     seedOrder(db, [{ qty: 2 }]);
     const client = stubClient();
-    const service = new DeliveryService(fakePool(db), client);
+    const service = new DeliveryService(recallPool(db, { blocks: [], partners: [] }), client);
     const shipment = await service.createShipment(
       T1,
       ORDER,
@@ -426,5 +428,384 @@ describe("DeliveryService returns (M5)", () => {
       "token",
     );
     expect(client.quarantineRelease).not.toHaveBeenCalled();
+  });
+});
+
+// -- M7 recall + resale guard (GOAL-011) -------------------------------
+//
+// src/test/fake-db.ts predates M7 (no recall_blocked_serials / partners
+// / placement join / order_returns.recall_id), so these tests wrap its
+// pool and answer the M7 SQL from local state, delegating everything
+// else. The join itself is exercised against real Postgres by the
+// integration suite; here the wrapper mirrors its row shape.
+
+const RECALL = "00000000-0000-4000-8000-000000000a01";
+const CUSTOMER = "00000000-0000-4000-8000-000000000c01";
+
+interface RecallState {
+  blocks: Row[];
+  partners: Row[];
+}
+
+function recallPool(db: FakeDb, state: RecallState): Pool {
+  const base = fakePool(db) as unknown as {
+    query: (sql: string, params?: unknown[]) => Promise<{ rows: Row[]; rowCount: number }>;
+  };
+  const query = async (sql: string, params: unknown[] = []) => {
+    const normalized = sql.replace(/\s+/g, " ").trim();
+    if (normalized.startsWith("INSERT INTO recall_blocked_serials")) {
+      const [tenantId, serial, recallId, reason] = params as string[];
+      let row = state.blocks.find((b) => b["tenant_id"] === tenantId && b["serial"] === serial);
+      if (!row) {
+        row = { tenant_id: tenantId, serial, created_at: NOW };
+        state.blocks.push(row);
+      }
+      row["recall_id"] = recallId;
+      row["reason"] = reason;
+      row["active"] = true;
+      row["updated_at"] = NOW;
+      return { rows: [row], rowCount: 1 };
+    }
+    if (normalized.startsWith("SELECT serial FROM recall_blocked_serials")) {
+      const serials = Array.isArray(params[1]) ? (params[1] as string[]) : [params[1] as string];
+      const rows = state.blocks.filter(
+        (b) =>
+          b["tenant_id"] === params[0] &&
+          b["active"] === true &&
+          serials.includes(b["serial"] as string),
+      );
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("SELECT serial FROM order_returns")) {
+      const serials = params[1] as string[];
+      const rows = db.orderReturns.filter(
+        (r) =>
+          r["tenant_id"] === params[0] &&
+          r["status"] === "quarantine" &&
+          serials.includes(r["serial"] as string),
+      );
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.includes("FROM shipment_serials ss")) {
+      const serials = params[1] as string[];
+      const rows: Row[] = [];
+      for (const ss of db.shipmentSerials) {
+        if (ss["tenant_id"] !== params[0] || !serials.includes(ss["serial"] as string)) continue;
+        const shipment = db.shipments.find((s) => s["id"] === ss["shipment_id"]);
+        const line = db.shipmentLines.find((l) => l["id"] === ss["shipment_line_id"]);
+        const order = db.orders.find((o) => o["id"] === shipment?.["order_id"]);
+        if (!shipment || !line || !order) continue;
+        const partner = state.partners.find((p) => p["id"] === order["partner_id"]);
+        rows.push({
+          serial: ss["serial"],
+          active: ss["active"],
+          serial_created_at: ss["created_at"],
+          shipment_id: shipment["id"],
+          shipment_code: shipment["code"],
+          shipment_status: shipment["status"],
+          pod_delivered_at: shipment["pod_delivered_at"],
+          order_id: order["id"],
+          order_code: order["code"],
+          customer_id: order["partner_id"],
+          customer_name: partner?.["name"] ?? null,
+          item_id: line["item_id"],
+        });
+      }
+      rows.sort(
+        (a, b) =>
+          Number(b["active"]) - Number(a["active"]) ||
+          new Date(b["serial_created_at"] as Date).getTime() -
+            new Date(a["serial_created_at"] as Date).getTime(),
+      );
+      return { rows, rowCount: rows.length };
+    }
+    const result = await base.query(sql, params);
+    if (normalized.startsWith("INSERT INTO order_returns") && result.rows[0]) {
+      // fake-db maps the M5 columns only; recall_id is param $12.
+      result.rows[0]["recall_id"] = params[11] ?? null;
+    }
+    return result;
+  };
+  const client = { query, release: () => undefined };
+  return { query, connect: async () => client } as unknown as Pool;
+}
+
+describe("DeliveryService recall (M7)", () => {
+  async function deliveredRecallService() {
+    const db = createFakeDb();
+    seedOrder(db, [{ qty: 3 }]);
+    db.orders[0]!["partner_id"] = CUSTOMER;
+    const state: RecallState = {
+      blocks: [],
+      partners: [{ id: CUSTOMER, tenant_id: T1, name: "Khach Hang A" }],
+    };
+    const client = stubClient();
+    const service = new DeliveryService(recallPool(db, state), client);
+    const shipment = await service.createShipment(
+      T1,
+      ORDER,
+      { lines: [{ lineId: LINE1, qty: 2, serials: ["A-1", "A-2"] }], idempotencyKey: "ship-1" },
+      ACTOR,
+      "token",
+    );
+    await service.recordProofOfDelivery(
+      T1,
+      shipment.id,
+      { receiverName: "An", deliveredAt: "2026-12-09T08:00:00.000Z", evidenceRef: "pod-1" },
+      ACTOR,
+      "token",
+    );
+    return { db, state, client, service, shipment };
+  }
+
+  it("POD registers warranties for the shipment serials, replay included; failure keeps POD", async () => {
+    const { client, service, shipment } = await deliveredRecallService();
+    expect(client.registerWarrantyBatch).toHaveBeenCalledWith(
+      T1,
+      {
+        serials: ["A-1", "A-2"],
+        deliveredAt: "2026-12-09T08:00:00.000Z",
+        orderId: ORDER,
+        shipmentId: shipment.id,
+        customerId: CUSTOMER,
+      },
+      "token",
+    );
+    // Repeat-same POD re-registers (heals a lost first registration).
+    await service.recordProofOfDelivery(
+      T1,
+      shipment.id,
+      { receiverName: "An", deliveredAt: "2026-12-09T08:00:00.000Z", evidenceRef: "pod-1" },
+      ACTOR,
+      "token",
+    );
+    expect(client.registerWarrantyBatch).toHaveBeenCalledTimes(2);
+
+    // Manufacturing down: POD still succeeds.
+    const db = createFakeDb();
+    seedOrder(db, [{ qty: 1 }]);
+    const failing = stubClient({
+      registerWarrantyBatch: vi.fn(async () => ({ ok: false, status: 502, message: "down" })),
+    });
+    const service2 = new DeliveryService(recallPool(db, { blocks: [], partners: [] }), failing);
+    const shipment2 = await service2.createShipment(
+      T1,
+      ORDER,
+      { lines: [{ lineId: LINE1, qty: 1, serials: ["A-1"] }], idempotencyKey: "ship-1" },
+      ACTOR,
+      "token",
+    );
+    const delivered = await service2.recordProofOfDelivery(
+      T1,
+      shipment2.id,
+      { receiverName: "An", evidenceRef: "pod-1" },
+      ACTOR,
+      "token",
+    );
+    expect(delivered.status).toBe("delivered");
+    expect(failing.registerWarrantyBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("serial placements group by order/shipment/customer; unknown omitted; active wins", async () => {
+    const { db, service, shipment } = await deliveredRecallService();
+    // An older, inactive placement of A-1 (returned + reshipped) and
+    // two inactive placements of OLD-1: active/latest must win.
+    const oldOrder = "00000000-0000-4000-8000-000000000302";
+    const oldShipment = "00000000-0000-4000-8000-000000000602";
+    const oldLine = "00000000-0000-4000-8000-000000000702";
+    db.orders.push({
+      id: oldOrder,
+      tenant_id: T1,
+      partner_id: null,
+      code: "SO-OLD",
+      status: "shipped",
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    db.shipments.push({
+      id: oldShipment,
+      tenant_id: T1,
+      order_id: oldOrder,
+      code: "GH-OLD",
+      status: "delivered",
+      pod_delivered_at: new Date("2026-11-01T08:00:00.000Z"),
+      created_at: NOW,
+      updated_at: NOW,
+    });
+    db.shipmentLines.push({
+      id: oldLine,
+      tenant_id: T1,
+      shipment_id: oldShipment,
+      order_line_id: LINE1,
+      item_id: ITEM1,
+      position: 0,
+      qty: 1,
+      created_at: NOW,
+    });
+    db.shipmentSerials.push(
+      {
+        id: "00000000-0000-4000-8000-000000000802",
+        tenant_id: T1,
+        shipment_id: oldShipment,
+        shipment_line_id: oldLine,
+        serial: "A-1",
+        active: false,
+        created_at: new Date("2026-11-01T00:00:00.000Z"),
+      },
+      {
+        id: "00000000-0000-4000-8000-000000000803",
+        tenant_id: T1,
+        shipment_id: oldShipment,
+        shipment_line_id: oldLine,
+        serial: "OLD-1",
+        active: false,
+        created_at: new Date("2026-11-01T00:00:00.000Z"),
+      },
+      {
+        id: "00000000-0000-4000-8000-000000000804",
+        tenant_id: T1,
+        shipment_id: shipment.id,
+        shipment_line_id: db.shipmentLines[0]!["id"],
+        serial: "OLD-1",
+        active: false,
+        created_at: new Date("2026-12-01T00:00:00.000Z"),
+      },
+    );
+    const placements = await service.serialPlacements(T1, {
+      serials: ["A-1", "UNKNOWN-9", "OLD-1"],
+    });
+    expect(placements).toEqual([
+      {
+        serial: "A-1",
+        orderId: ORDER,
+        orderCode: "SO-1",
+        customerId: CUSTOMER,
+        customerName: "Khach Hang A",
+        shipmentId: shipment.id,
+        shipmentCode: shipment.code,
+        shipmentStatus: "delivered",
+        deliveredAt: "2026-12-09T08:00:00.000Z",
+        itemId: ITEM1,
+        active: true,
+      },
+      expect.objectContaining({
+        serial: "OLD-1",
+        shipmentId: shipment.id,
+        active: false,
+      }),
+    ]);
+  });
+
+  it("recall block refuses shipping, return against recall is allowed, QC pass refused, scrap ok", async () => {
+    const { db, client, service } = await deliveredRecallService();
+    const blocked = await service.recallBlocks(
+      T1,
+      { recallId: RECALL, serials: ["A-1", "A-2"], reason: "faulty sensor batch" },
+      { userId: "qc-1", role: "quality" },
+    );
+    expect(blocked).toEqual({ blocked: 2 });
+    // Idempotent replay.
+    expect(
+      await service.recallBlocks(T1, {
+        recallId: RECALL,
+        serials: ["A-2", "A-1", "A-1"],
+        reason: "faulty sensor batch",
+      }),
+    ).toEqual({ blocked: 2 });
+    expect(db.auditLog.map((a) => a["action"])).toContain("recall.serials_blocked");
+
+    const consumeCalls = (client.consume as ReturnType<typeof vi.fn>).mock.calls.length;
+    await expectConflict(
+      service.createShipment(
+        T1,
+        ORDER,
+        { lines: [{ lineId: LINE1, qty: 1, serials: ["A-2"] }], idempotencyKey: "ship-2" },
+        ACTOR,
+        "token",
+      ),
+      "SERIAL_RECALLED",
+    );
+    expect((client.consume as ReturnType<typeof vi.fn>).mock.calls.length).toBe(consumeCalls);
+
+    // The recalled unit comes back into quarantine against the recall.
+    const ret = await service.createReturn(
+      T1,
+      ORDER,
+      { serial: "A-1", reason: "recall return", recallId: RECALL },
+      ACTOR,
+      "token",
+    );
+    expect(ret.status).toBe("quarantine");
+    expect((ret as typeof ret & { recallId?: string }).recallId).toBe(RECALL);
+    expect(db.orderReturns[0]?.["recall_id"]).toBe(RECALL);
+
+    // QC pass can never return it to usable stock...
+    await expectConflict(
+      service.qcReturn(
+        T1,
+        ret.id,
+        { outcome: "pass" },
+        { userId: "qc-1", role: "quality" },
+        "token",
+      ),
+      "RECALL_DISPOSITION_REQUIRED",
+    );
+    expect(client.quarantineRelease).not.toHaveBeenCalled();
+    // ...but fail + scrap disposition proceeds.
+    const failed = await service.qcReturn(
+      T1,
+      ret.id,
+      { outcome: "fail", disposition: "scrap" },
+      { userId: "qc-1", role: "quality" },
+      "token",
+    );
+    expect(failed.status).toBe("qc_failed");
+    expect(client.quarantineDispose).toHaveBeenCalledWith(
+      T1,
+      expect.objectContaining({ serial: "A-1", disposition: "scrap" }),
+      "token",
+    );
+  });
+
+  it("QC pass is also refused when only the serial block exists (no recall_id on return)", async () => {
+    const { client, service } = await deliveredRecallService();
+    const ret = await service.createReturn(
+      T1,
+      ORDER,
+      { serial: "A-1", reason: "customer return" },
+      ACTOR,
+      "token",
+    );
+    await service.recallBlocks(T1, { recallId: RECALL, serials: ["A-1"], reason: "faulty" });
+    await expectConflict(
+      service.qcReturn(T1, ret.id, { outcome: "pass" }, ACTOR, "token"),
+      "RECALL_DISPOSITION_REQUIRED",
+    );
+    expect(client.quarantineRelease).not.toHaveBeenCalled();
+    const repaired = await service.qcReturn(
+      T1,
+      ret.id,
+      { outcome: "fail", disposition: "repair" },
+      ACTOR,
+      "token",
+    );
+    expect(repaired.disposition).toBe("repair");
+  });
+
+  it("a serial in return quarantine cannot ship again before QC (not resalable)", async () => {
+    const { client, service } = await deliveredRecallService();
+    await service.createReturn(T1, ORDER, { serial: "A-1", reason: "faulty" }, ACTOR, "token");
+    const consumeCalls = (client.consume as ReturnType<typeof vi.fn>).mock.calls.length;
+    await expectConflict(
+      service.createShipment(
+        T1,
+        ORDER,
+        { lines: [{ lineId: LINE1, qty: 1, serials: ["A-1"] }], idempotencyKey: "ship-2" },
+        ACTOR,
+        "token",
+      ),
+      "SERIAL_NOT_RESALABLE",
+    );
+    expect((client.consume as ReturnType<typeof vi.fn>).mock.calls.length).toBe(consumeCalls);
   });
 });

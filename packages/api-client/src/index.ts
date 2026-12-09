@@ -1563,6 +1563,9 @@ export interface StockLot {
   qtyQcHold: number;
   sourceType?: string;
   sourceId?: string | null;
+  /** M7: set when the lot is declared faulty (recall); stock is quarantined. */
+  faultyAt?: string | null;
+  faultyQuarantinedQty?: number;
 }
 
 /* Machines ------------------------------------------------------------ */
@@ -2405,4 +2408,372 @@ export async function listTelemetryAudit(
   tenantId: string,
 ): Promise<TelemetryAuditEntry[]> {
   return requestJson<TelemetryAuditEntry[]>(baseUrl, `${telemetryBase(tenantId)}/audit`);
+}
+
+/* ------------------------------------------------------------------ */
+/* M7 recall + warranty (GOAL-011)                                     */
+/*                                                                     */
+/* Shapes are defined locally from the coordinator contract (no       */
+/* contracts recall/warranty type is imported here). Routes are       */
+/* tenant-scoped under the BFF proxy:                                  */
+/*   /api/v1/tenants/:tenantId/recalls|warranty -> manufacturing      */
+/* Declaring a recall is company_admin + production + quality; the    */
+/* server stays the authority for every write role.                    */
+/* ------------------------------------------------------------------ */
+
+export type RecallCaseStatus = "open" | "closed" | (string & {});
+
+export type RecallSerialStatus = "affected" | "returned_quarantine" | "disposed" | (string & {});
+
+/** One serial that consumed the faulty lot, with its delivery snapshot. */
+export interface RecallSerial {
+  serial: string;
+  serialId: string;
+  itemId: string;
+  workOrderId: string;
+  workOrderCode: string;
+  orderId?: string | null;
+  orderCode?: string | null;
+  customerId?: string | null;
+  customerName?: string | null;
+  shipmentId?: string | null;
+  shipmentCode?: string | null;
+  shipmentStatus?: string | null;
+  deliveredAt?: string | null;
+  status: RecallSerialStatus;
+  returnId?: string | null;
+  returnCode?: string | null;
+}
+
+/** Affected serials grouped by order / customer / shipment. */
+export interface RecallGroup {
+  orderId?: string | null;
+  orderCode?: string | null;
+  customerId?: string | null;
+  customerName?: string | null;
+  shipmentId?: string | null;
+  shipmentCode?: string | null;
+  serials: string[];
+}
+
+/** Recall case opened by declaring a material lot faulty (TH-######). */
+export interface RecallCase {
+  id: string;
+  tenantId: string;
+  code: string;
+  lotId: string;
+  lotCode: string;
+  itemId?: string | null;
+  reason: string;
+  status: RecallCaseStatus;
+  declaredBy: string;
+  declaredAt: string;
+  serials: RecallSerial[];
+  groups: RecallGroup[];
+  affectedCount: number;
+  quarantinedLotQty: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DeclareRecallInput {
+  lotId: string;
+  reason: string;
+  /** Generated when omitted; reuse the same key to retry safely. */
+  idempotencyKey?: string;
+}
+
+/** A recalled unit received back into quarantine against the case. */
+export interface RecallReturn {
+  recallId: string;
+  serial: string;
+  returnId: string;
+  returnCode?: string | null;
+  status: string;
+}
+
+export interface RecallReturnInput {
+  serial: string;
+  warehouseId?: string;
+  reason?: string;
+}
+
+/** Pending refund opened against the recall (money moves on approval). */
+export interface RecallRefund {
+  recallId: string;
+  refundId: string;
+  orderId: string;
+  amount: number;
+  status: string;
+}
+
+export interface RecallRefundInput {
+  orderId: string;
+  amount: number;
+  reason: string;
+  /** Generated when omitted; reuse the same key to retry safely. */
+  idempotencyKey?: string;
+}
+
+export type WarrantyStatus = "active" | "voided" | "replaced" | (string & {});
+
+export type WarrantyClaimStatus = "open" | "repaired" | "replaced" | "rejected" | (string & {});
+
+/** One part consumed by a warranty repair/replacement. */
+export interface WarrantyPart {
+  id?: string;
+  itemId: string;
+  itemCode?: string | null;
+  lotId?: string | null;
+  lotCode?: string | null;
+  qty: number;
+  recordedBy: string;
+  recordedAt: string;
+}
+
+export interface WarrantyPartInput {
+  itemId: string;
+  itemCode?: string;
+  lotId?: string;
+  lotCode?: string;
+  qty: number;
+}
+
+/** One warranty claim and its resolution (repair or replace). */
+export interface WarrantyClaim {
+  id: string;
+  warrantyId: string;
+  serial: string;
+  issue: string;
+  status: WarrantyClaimStatus;
+  claimedAt: string;
+  resolvedAt?: string | null;
+  outcome?: string | null;
+  resolutionNote?: string | null;
+  replacementSerial?: string | null;
+  parts: WarrantyPart[];
+}
+
+/** Warranty record for one shipped serial (start = delivery/POD). */
+export interface WarrantyRecord {
+  id: string;
+  tenantId: string;
+  serial: string;
+  itemId: string;
+  orderId?: string | null;
+  shipmentId?: string | null;
+  customerId?: string | null;
+  deliveredAt: string;
+  termMonths: number;
+  expiresAt: string;
+  status: WarrantyStatus;
+  eligible: boolean;
+  eligibilityReason?: string | null;
+  replacedBySerial?: string | null;
+  replacesSerial?: string | null;
+  claims: WarrantyClaim[];
+}
+
+export interface RegisterWarrantyInput {
+  serial: string;
+  termMonths?: number;
+  deliveredAt?: string;
+}
+
+export interface RegisterWarrantyBatchInput {
+  serials: string[];
+  deliveredAt: string;
+  termMonths?: number;
+  orderId?: string;
+  shipmentId?: string;
+  customerId?: string;
+}
+
+export interface RegisterWarrantyBatchResult {
+  registered: number;
+  skipped: number;
+}
+
+export interface WarrantyClaimInput {
+  issue: string;
+  claimedAt?: string;
+}
+
+export interface ResolveWarrantyClaimInput {
+  outcome: "repair" | "replace";
+  note?: string;
+  replacementSerial?: string;
+  parts?: WarrantyPartInput[];
+}
+
+/* Recalls ------------------------------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/recalls */
+export async function listRecalls(baseUrl: string, tenantId: string): Promise<RecallCase[]> {
+  return requestJson<RecallCase[]>(baseUrl, `/api/v1/tenants/${tenantId}/recalls`);
+}
+
+/** GET /api/v1/tenants/:tenantId/recalls/:id */
+export async function getRecall(
+  baseUrl: string,
+  tenantId: string,
+  recallId: string,
+): Promise<RecallCase> {
+  return requestJson<RecallCase>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/recalls/${encodeURIComponent(recallId)}`,
+  );
+}
+
+/**
+ * POST /api/v1/tenants/:tenantId/recalls { lotId, reason, idempotencyKey }
+ * (company_admin + production + quality). Opens the case, blocks the
+ * lot/serials and quarantines the remaining lot stock immediately.
+ */
+export async function declareRecall(
+  baseUrl: string,
+  tenantId: string,
+  input: DeclareRecallInput,
+  csrfToken: string,
+): Promise<RecallCase> {
+  return requestJson<RecallCase>(baseUrl, `/api/v1/tenants/${tenantId}/recalls`, {
+    method: "POST",
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: input.idempotencyKey ?? newClientMutationId(),
+    }),
+    csrfToken,
+  });
+}
+
+/** POST .../recalls/:id/returns { serial, warehouseId?, reason? } — into quarantine. */
+export async function createRecallReturn(
+  baseUrl: string,
+  tenantId: string,
+  recallId: string,
+  input: RecallReturnInput,
+  csrfToken: string,
+): Promise<RecallReturn> {
+  return requestJson<RecallReturn>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/recalls/${encodeURIComponent(recallId)}/returns`,
+    { method: "POST", body: JSON.stringify(input), csrfToken },
+  );
+}
+
+/**
+ * POST .../recalls/:id/refunds { orderId, amount, reason, idempotencyKey }
+ * — opens a pending refund; money moves only after finance approval.
+ */
+export async function createRecallRefund(
+  baseUrl: string,
+  tenantId: string,
+  recallId: string,
+  input: RecallRefundInput,
+  csrfToken: string,
+): Promise<RecallRefund> {
+  return requestJson<RecallRefund>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/recalls/${encodeURIComponent(recallId)}/refunds`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        ...input,
+        idempotencyKey: input.idempotencyKey ?? newClientMutationId(),
+      }),
+      csrfToken,
+    },
+  );
+}
+
+/* Warranty ------------------------------------------------------------ */
+
+/** GET /api/v1/tenants/:tenantId/warranty */
+export async function listWarranty(baseUrl: string, tenantId: string): Promise<WarrantyRecord[]> {
+  return requestJson<WarrantyRecord[]>(baseUrl, `/api/v1/tenants/${tenantId}/warranty`);
+}
+
+/** GET /api/v1/tenants/:tenantId/warranty/:serial */
+export async function getWarranty(
+  baseUrl: string,
+  tenantId: string,
+  serial: string,
+): Promise<WarrantyRecord> {
+  return requestJson<WarrantyRecord>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/warranty/${encodeURIComponent(serial)}`,
+  );
+}
+
+/** POST /api/v1/tenants/:tenantId/warranty { serial, termMonths?, deliveredAt? } */
+export async function registerWarranty(
+  baseUrl: string,
+  tenantId: string,
+  input: RegisterWarrantyInput,
+  csrfToken: string,
+): Promise<WarrantyRecord> {
+  return requestJson<WarrantyRecord>(baseUrl, `/api/v1/tenants/${tenantId}/warranty`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/** POST .../warranty/register-batch — POD registration for a shipment. */
+export async function registerWarrantyBatch(
+  baseUrl: string,
+  tenantId: string,
+  input: RegisterWarrantyBatchInput,
+  csrfToken: string,
+): Promise<RegisterWarrantyBatchResult> {
+  return requestJson<RegisterWarrantyBatchResult>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/warranty/register-batch`,
+    { method: "POST", body: JSON.stringify(input), csrfToken },
+  );
+}
+
+/** POST .../warranty/:serial/claims { issue, claimedAt? } — eligibility checked. */
+export async function createWarrantyClaim(
+  baseUrl: string,
+  tenantId: string,
+  serial: string,
+  input: WarrantyClaimInput,
+  csrfToken: string,
+): Promise<WarrantyClaim> {
+  return requestJson<WarrantyClaim>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/warranty/${encodeURIComponent(serial)}/claims`,
+    { method: "POST", body: JSON.stringify(input), csrfToken },
+  );
+}
+
+/** POST .../warranty/claims/:claimId/resolve { outcome, note?, replacementSerial?, parts? } */
+export async function resolveWarrantyClaim(
+  baseUrl: string,
+  tenantId: string,
+  claimId: string,
+  input: ResolveWarrantyClaimInput,
+  csrfToken: string,
+): Promise<WarrantyClaim> {
+  return requestJson<WarrantyClaim>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/warranty/claims/${encodeURIComponent(claimId)}/resolve`,
+    { method: "POST", body: JSON.stringify(input), csrfToken },
+  );
+}
+
+/** POST .../warranty/:serial/void { reason } */
+export async function voidWarranty(
+  baseUrl: string,
+  tenantId: string,
+  serial: string,
+  input: { reason: string },
+  csrfToken: string,
+): Promise<WarrantyRecord> {
+  return requestJson<WarrantyRecord>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/warranty/${encodeURIComponent(serial)}/void`,
+    { method: "POST", body: JSON.stringify(input), csrfToken },
+  );
 }

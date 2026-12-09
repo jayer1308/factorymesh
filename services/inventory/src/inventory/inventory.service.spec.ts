@@ -60,6 +60,10 @@ function lotRow(overrides: Record<string, unknown> = {}) {
     qty_on_hand: 0,
     qty_allocated: 0,
     qty_qc_hold: 0,
+    faulty_at: null,
+    faulty_reason: null,
+    recall_id: null,
+    faulty_quarantined_qty: 0,
     created_at: new Date("2026-12-07T09:00:00.000Z"),
     updated_at: new Date("2026-12-07T09:00:00.000Z"),
     ...overrides,
@@ -870,7 +874,7 @@ describe("InventoryService stock lots (M4)", () => {
    */
   function lotDb() {
     const state = {
-      stock: { on_hand: 0, reserved: 0, qc_hold: 0 },
+      stock: { on_hand: 0, reserved: 0, qc_hold: 0, quarantine: 0 },
       lots: new Map<string, Record<string, unknown>>(),
       allocations: new Map<string, Record<string, unknown>>(),
       settlements: [] as Record<string, unknown>[],
@@ -885,6 +889,7 @@ describe("InventoryService stock lots (M4)", () => {
     const withLotCode = (row: Record<string, unknown>) => ({
       ...row,
       lot_code: state.lots.get(row["lot_id"] as string)?.["lot_code"],
+      lot_faulty_at: state.lots.get(row["lot_id"] as string)?.["faulty_at"] ?? null,
     });
     const handler: Handler = (sql, params = []) => {
       if (sql === "BEGIN") {
@@ -984,6 +989,7 @@ describe("InventoryService stock lots (M4)", () => {
         const qty = params[3] as number;
         if (state.stock.on_hand - state.stock.reserved < qty) return { rows: [], rowCount: 0 };
         state.stock.on_hand -= qty;
+        if (sql.includes("quarantine")) state.stock.quarantine += qty;
         return { rows: [stock()], rowCount: 1 };
       }
       if (sql.includes("UPDATE stock SET reserved = reserved -")) {
@@ -1001,7 +1007,8 @@ describe("InventoryService stock lots (M4)", () => {
       }
       if (sql.startsWith("INSERT INTO stock (")) {
         const qty = params[3] as number;
-        if (sql.includes("qc_hold = stock.qc_hold")) state.stock.qc_hold += qty;
+        if (sql.includes("quarantine = COALESCE")) state.stock.quarantine += qty;
+        else if (sql.includes("qc_hold = stock.qc_hold")) state.stock.qc_hold += qty;
         else state.stock.on_hand += qty;
         return { rows: [stock()], rowCount: 1 };
       }
@@ -1081,7 +1088,14 @@ describe("InventoryService stock lots (M4)", () => {
         if (!row) return { rows: [], rowCount: 0 };
         const qty = params[1] as number;
         const num = (key: string) => row[key] as number;
-        if (sql.includes("qty_qc_hold = $2")) {
+        if (sql.includes("faulty_at = COALESCE")) {
+          if (num("qty_on_hand") < qty) return { rows: [], rowCount: 0 };
+          row["qty_on_hand"] = num("qty_on_hand") - qty;
+          row["faulty_at"] = row["faulty_at"] ?? new Date();
+          row["faulty_reason"] = row["faulty_reason"] ?? params[2];
+          row["recall_id"] = row["recall_id"] ?? params[3];
+          row["faulty_quarantined_qty"] = num("faulty_quarantined_qty") + qty;
+        } else if (sql.includes("qty_qc_hold = $2")) {
           row["qty_qc_hold"] = qty;
         } else if (
           sql.includes("qty_on_hand = qty_on_hand -") &&
@@ -1100,6 +1114,9 @@ describe("InventoryService stock lots (M4)", () => {
         } else if (sql.includes("qty_allocated = qty_allocated -")) {
           if (num("qty_allocated") < qty) return { rows: [], rowCount: 0 };
           row["qty_allocated"] = num("qty_allocated") - qty;
+          if (sql.includes("faulty_quarantined_qty")) {
+            row["faulty_quarantined_qty"] = num("faulty_quarantined_qty") + qty;
+          }
         } else if (
           sql.includes("qty_qc_hold = qty_qc_hold -") &&
           sql.includes("qty_on_hand = qty_on_hand +")
@@ -1137,6 +1154,7 @@ describe("InventoryService stock lots (M4)", () => {
         } else if (sql.includes("item_id = $")) {
           rows = rows.filter((r) => r["item_id"] === params[1]);
         }
+        if (sql.includes("faulty_at IS NULL")) rows = rows.filter((r) => !r["faulty_at"]);
         return { rows, rowCount: rows.length };
       }
       return { rows: [], rowCount: 0 };
@@ -1443,5 +1461,186 @@ describe("InventoryService stock lots (M4)", () => {
         expect(errorBody(err).code).toBe("VALIDATION_FAILED");
       }
     }
+  });
+
+  // -- M7 faulty lots (GOAL-011) --------------------------------------
+
+  const RECALL = "00000000-0000-4000-8000-000000000a01";
+  const faultyAt = new Date("2026-12-09T07:00:00.000Z");
+
+  it("quarantine-faulty moves exact usable qty, keeps QC-hold, idempotent total", async () => {
+    const db = lotDb();
+    db.state.stock.on_hand = 10;
+    db.addLot({ id: LOT1, lot_code: "LOT-BAD", qty_on_hand: 6, qty_qc_hold: 2 });
+    db.addLot({ id: LOT2, lot_code: "LOT-OK", qty_on_hand: 4 });
+    const result = await db.service.quarantineFaultyLot(T1, LOT1, {
+      recallId: RECALL,
+      reason: "faulty sensor batch",
+    });
+    expect(result).toEqual({
+      lotId: LOT1,
+      lotCode: "LOT-BAD",
+      itemId: ITEM,
+      warehouseId: WH,
+      quarantinedQty: 6,
+      qtyOnHand: 0,
+    });
+    expect(db.state.stock).toMatchObject({ on_hand: 4, quarantine: 6 });
+    expect(db.state.lots.get(LOT1)).toMatchObject({
+      qty_on_hand: 0,
+      qty_qc_hold: 2,
+      faulty_reason: "faulty sensor batch",
+      recall_id: RECALL,
+      faulty_quarantined_qty: 6,
+    });
+    expect(db.state.movements).toEqual([{ kind: "faulty_lot_quarantine", qty: 6 }]);
+    const lots = await db.service.listStockLots(T1, { itemId: ITEM, warehouseId: WH });
+    expect(lots[0]).toMatchObject({ lotCode: "LOT-BAD", faultyReason: "faulty sensor batch" });
+    expect(lots[0]?.faultyAt).toBeTruthy();
+    expect(lots[1]?.faultyAt).toBeUndefined();
+
+    // Replay: same total, nothing moves twice.
+    const replay = await db.service.quarantineFaultyLot(T1, LOT1, {
+      recallId: RECALL,
+      reason: "faulty sensor batch",
+    });
+    expect(replay.quarantinedQty).toBe(6);
+    expect(db.state.stock).toMatchObject({ on_hand: 4, quarantine: 6 });
+    expect(db.state.movements).toHaveLength(1);
+
+    // Unknown lot 404s; missing reason 400s.
+    try {
+      await db.service.quarantineFaultyLot(T1, LOT2.replace("802", "899"), { reason: "x" });
+      expect.unreachable();
+    } catch (err: unknown) {
+      expectStatus(err, 404);
+      expect(errorBody(err).code).toBe("LOT_NOT_FOUND");
+    }
+    try {
+      await db.service.quarantineFaultyLot(T1, LOT2, {});
+      expect.unreachable();
+    } catch (err: unknown) {
+      expectStatus(err, 400);
+    }
+  });
+
+  it("explicit allocate of a faulty lot is refused; FIFO skips faulty lots", async () => {
+    const db = lotDb();
+    db.state.stock.on_hand = 10;
+    db.addLot({
+      id: LOT1,
+      lot_code: "LOT-BAD",
+      qty_on_hand: 5,
+      faulty_at: faultyAt,
+      created_at: new Date("2026-12-01T00:00:00Z"),
+    });
+    db.addLot({
+      id: LOT2,
+      lot_code: "LOT-OK",
+      qty_on_hand: 5,
+      created_at: new Date("2026-12-02T00:00:00Z"),
+    });
+    try {
+      await db.service.allocateLots(T1, {
+        workOrderId: WO,
+        idempotencyKey: "alloc-faulty",
+        lines: [{ itemId: ITEM, warehouseId: WH, qty: 1, lotId: LOT1 }],
+      });
+      expect.unreachable();
+    } catch (err: unknown) {
+      expectStatus(err, 409);
+      expect(errorBody(err).code).toBe("FAULTY_LOT_BLOCKED");
+    }
+    expect(db.state.stock.on_hand).toBe(10);
+    // FIFO draws only the healthy lot, oldest-faulty notwithstanding.
+    const result = await db.service.allocateLots(T1, allocateBody(5, "alloc-fifo-faulty"));
+    expect(result.allocations.map((a) => [a.lotCode, a.qtyAllocated])).toEqual([["LOT-OK", 5]]);
+    expect(db.state.lots.get(LOT1)).toMatchObject({ qty_on_hand: 5, qty_allocated: 0 });
+    // Only faulty lot stock remains: insufficient, never allocated.
+    db.state.stock.on_hand = 5;
+    try {
+      await db.service.allocateLots(T1, allocateBody(1, "alloc-only-faulty"));
+      expect.unreachable();
+    } catch (err: unknown) {
+      expectStatus(err, 409);
+      expect(errorBody(err).code).toBe("INSUFFICIENT_STOCK");
+    }
+    expect(db.state.lots.get(LOT1)).toMatchObject({ qty_on_hand: 5, qty_allocated: 0 });
+  });
+
+  it("shipping draw-down skips faulty lots", async () => {
+    const db = lotDb();
+    db.state.stock.on_hand = 10;
+    db.state.stock.reserved = 10;
+    db.state.reservation = reservationRow();
+    db.addLot({
+      id: LOT1,
+      lot_code: "LOT-BAD",
+      qty_on_hand: 5,
+      faulty_at: faultyAt,
+      created_at: new Date("2026-12-01T00:00:00Z"),
+    });
+    db.addLot({
+      id: LOT2,
+      lot_code: "LOT-OK",
+      qty_on_hand: 5,
+      created_at: new Date("2026-12-02T00:00:00Z"),
+    });
+    const result = await db.service.consumeReservation(T1, RES, { qty: 3 });
+    expect(result.consumedQty).toBe(3);
+    expect(db.state.lots.get(LOT1)?.["qty_on_hand"]).toBe(5);
+    expect(db.state.lots.get(LOT2)?.["qty_on_hand"]).toBe(2);
+  });
+
+  it("QC release of a faulty lot is blocked; dispose stays allowed", async () => {
+    const db = lotDb();
+    db.state.stock.qc_hold = 10;
+    db.state.qcReceipt = qcHoldRow();
+    db.addLot({
+      id: LOT1,
+      lot_code: "LOT-BAD",
+      source_type: "receipt",
+      source_id: RECEIPT_LINE,
+      qty_qc_hold: 10,
+      faulty_at: faultyAt,
+    });
+    try {
+      await db.service.qcReleaseReceipt(T1, { receiptLineId: RECEIPT_LINE, qty: 4 });
+      expect.unreachable();
+    } catch (err: unknown) {
+      expectStatus(err, 409);
+      expect(errorBody(err).code).toBe("FAULTY_LOT_BLOCKED");
+    }
+    // Rollback: aggregate and lot unchanged.
+    expect(db.state.stock).toMatchObject({ on_hand: 0, qc_hold: 10 });
+    expect(db.state.lots.get(LOT1)).toMatchObject({ qty_qc_hold: 10, qty_on_hand: 0 });
+    const disposed = await db.service.qcDisposeReceipt(T1, {
+      receiptLineId: RECEIPT_LINE,
+      qty: 4,
+      disposition: "scrap",
+    });
+    expect(disposed.qtyScrapped).toBe(4);
+    expect(db.state.lots.get(LOT1)).toMatchObject({ qty_qc_hold: 6 });
+  });
+
+  it("settle-return from a faulty lot lands in quarantine, not usable stock", async () => {
+    const db = lotDb();
+    db.state.stock.on_hand = 4;
+    db.addLot({ id: LOT1, lot_code: "LOT-BAD", qty_on_hand: 4 });
+    const { allocations } = await db.service.allocateLots(T1, allocateBody(4, "alloc-settle"));
+    await db.service.quarantineFaultyLot(T1, LOT1, { recallId: RECALL, reason: "faulty" });
+    expect(db.state.stock).toMatchObject({ on_hand: 0, quarantine: 0 });
+    await db.service.settleLots(T1, {
+      workOrderId: WO,
+      idempotencyKey: "settle-faulty",
+      lines: [{ allocationId: allocations[0].id, kind: "return", qty: 3 }],
+    });
+    expect(db.state.stock).toMatchObject({ on_hand: 0, quarantine: 3 });
+    expect(db.state.lots.get(LOT1)).toMatchObject({
+      qty_on_hand: 0,
+      qty_allocated: 1,
+      faulty_quarantined_qty: 3,
+    });
+    expect(db.state.movements.at(-1)).toEqual({ kind: "faulty_lot_quarantine", qty: 3 });
   });
 });

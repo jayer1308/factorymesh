@@ -317,6 +317,11 @@ export const StockLotSchema = z.object({
   qtyOnHand: z.number().int().nonnegative(),
   qtyAllocated: z.number().int().nonnegative(),
   qtyQcHold: z.number().int().nonnegative(),
+  /** M7 recall: set when the lot is declared faulty; a faulty lot is
+   * never allocatable and its remaining stock sits in quarantine. */
+  faultyAt: z.string().datetime().optional(),
+  faultyReason: z.string().min(1).optional(),
+  recallId: z.string().uuid().optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 });

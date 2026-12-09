@@ -16,7 +16,11 @@
 // pending 500,000 VND refund for DH-001) plus the M6 IoT/maintenance
 // slice (GOAL-010: device sim-may-01 on MAY-01, threshold rule
 // TEMP-HIGH v1, readings seq 1..5 ending in a breach, device state at
-// seq 5 and open ticket BT-000001). Plain node +
+// seq 5 and open ticket BT-000001) plus the M7 recall/warranty slice
+// (GOAL-011: faulty sensor lot LOT-SEED-TH, completed WO-000002 with
+// serials SEED-TH-001..003, open recall case TH-000001 grouped on
+// DH-002/GH-000001, active 12-month warranty for SEED-TH-002).
+// Plain node +
 // `pg`, no other dependencies.
 // Deterministic + idempotent: every row is looked up by its unique key
 // first and only inserted when missing (or updated in place without
@@ -227,7 +231,8 @@ function usage() {
       "delivery/payment slice (GH-000001 delivered, RT-000001 quarantine,\n" +
       "DH-001 deposit 4,500,000 + pending refund 500,000) plus the M6\n" +
       "IoT/maintenance slice (device sim-may-01, rule TEMP-HIGH, ticket\n" +
-      "BT-000001). Idempotent: safe to re-run.\n" +
+      "BT-000001) plus the M7 recall/warranty slice (recall TH-000001\n" +
+      "for LOT-SEED-TH, warranty for SEED-TH-002). Idempotent.\n" +
       "\n" +
       "  --dry-run   Validate arguments/env and print what would be seeded,\n" +
       "              without connecting to any database.\n" +
@@ -714,6 +719,90 @@ function telemetryPlan() {
   };
 }
 
+// ---------------------------------------------------------------------------
+// M7 recall/warranty slice (GOAL-011).
+//
+// Faulty sensor lot LOT-SEED-TH (FM-02, KHO-01, fully consumed: 0 on
+// hand, 0 left to quarantine, faulty_at set) fed completed work order
+// WO-000002 (3x FM-01, BOM v1) minting serials SEED-TH-001..003, each
+// with a serial_consumed_lots row against the lot. Open recall case
+// TH-000001 snapshots the three serials as affected, grouped on the
+// seeded delivered order DH-002 / shipment GH-000001 / customer KH-02
+// (POD 2026-12-09, the M5 delivery slice). Warranty for SEED-TH-002
+// is active, 12 months from POD (a recall does not void warranty).
+// WO-000002 is a SEPARATE work order on purpose: WO-000001 stays
+// planned with qty_produced 0 (m4-seed asserts exactly that), and the
+// work_order counter advances GREATEST to 2 so service-allocated
+// codes never collide. Likewise the recall counter advances GREATEST
+// to 1. The M7 tables/columns land with the M7 migrations
+// (manufacturing recall_cases/recall_serials/warranty_records,
+// inventory stock_lots.faulty_at): each part is seeded only when its
+// table/columns exist and skipped with a log line on a pre-M7
+// database, like the M2-M6 slices. Rows are insert-if-missing only:
+// re-seeding a live stack must never reopen a closed case, regress a
+// returned/disposed serial or void a warranty.
+// ---------------------------------------------------------------------------
+const RECALL = {
+  tenantId: T1,
+  lot: {
+    code: "LOT-SEED-TH",
+    itemCode: "FM-02",
+    warehouseCode: "KHO-01",
+    qtyOnHand: 0,
+    faultyQuarantinedQty: 0,
+  },
+  workOrder: {
+    code: "WO-000002",
+    itemCode: "FM-01",
+    warehouseCode: "KHO-01",
+    bomVersion: 1,
+    qtyPlanned: 3,
+    qtyProduced: 3,
+    qtyCancelled: 0,
+    status: "completed",
+  },
+  serials: ["SEED-TH-001", "SEED-TH-002", "SEED-TH-003"],
+  producedAt: "2026-12-08T08:00:00.000Z",
+  recall: {
+    code: "TH-000001",
+    reason: "Cảm biến FM-02 lô LOT-SEED-TH lỗi hàng loạt",
+    status: "open",
+    declaredAt: "2026-12-09T10:00:00.000Z",
+    quarantinedLotQty: 0,
+    orderCode: "DH-002",
+    shipmentCode: "GH-000001",
+    shipmentStatus: "delivered",
+    customerCode: "KH-02",
+    customerName: "HTX Rau sach Dong Nai",
+    deliveredAt: "2026-12-09T09:00:00.000Z",
+  },
+  warranty: {
+    serial: "SEED-TH-002",
+    termMonths: 12,
+    deliveredAt: "2026-12-09T09:00:00.000Z",
+    expiresAt: "2027-12-09T09:00:00.000Z",
+    status: "active",
+  },
+  counters: [
+    { name: "recall", atLeast: 1 },
+    { name: "work_order", atLeast: 2 },
+  ],
+};
+
+/** Structured recall/warranty plan (pure: shared by dry-run, seeders, tests). */
+function recallPlan() {
+  return {
+    tenantId: RECALL.tenantId,
+    lot: { ...RECALL.lot },
+    workOrder: { ...RECALL.workOrder },
+    serials: [...RECALL.serials],
+    producedAt: RECALL.producedAt,
+    recall: { ...RECALL.recall, affectedCount: RECALL.serials.length },
+    warranty: { ...RECALL.warranty },
+    counters: RECALL.counters.map((c) => ({ ...c })),
+  };
+}
+
 // Planned rows (shared by dry-run output and the real seed).
 function plan() {
   const items = [];
@@ -966,15 +1055,17 @@ async function seedManufacturing(client, Client) {
       updateParams: bomLinesHavePosition ? [qty, index] : [qty],
     });
   }
+  const itemIds = new Map([
+    ["FM-01", fm01Id],
+    ["FM-02", fm02Id],
+    ["FM-03", fm03Id],
+  ]);
   await seedProductionManufacturing(client, Client, {
-    itemIds: new Map([
-      ["FM-01", fm01Id],
-      ["FM-02", fm02Id],
-      ["FM-03", fm03Id],
-    ]),
+    itemIds,
     bomId,
     bomVersionId: versionId,
   });
+  await seedRecallManufacturing(client, Client, { itemIds, bomId, bomVersionId: versionId });
 }
 
 // ---------------------------------------------------------------------------
@@ -1341,6 +1432,7 @@ async function seedSalesInventory(client, Client) {
   }
   await seedProductionInventory(client, kho01Id);
   await seedDeliveryInventory(client, kho01Id);
+  await seedRecallInventory(client, kho01Id);
 }
 
 // ---------------------------------------------------------------------------
@@ -2460,6 +2552,344 @@ async function seedTelemetry(client) {
   return "seeded";
 }
 
+// ---------------------------------------------------------------------------
+// M7 recall/warranty seeders (GOAL-011). Insert-if-missing only (see
+// the RECALL plan note): a live case/serial/warranty is never
+// regressed by a reseed. Each half is guarded on its M7
+// tables/columns, so a pre-M7 database skips with a log line.
+// ---------------------------------------------------------------------------
+
+/**
+ * Inventory half: the faulty LOT-SEED-TH stock lot (FM-02, KHO-01,
+ * fully consumed so qty_on_hand 0 and nothing left to quarantine;
+ * faulty_at/faulty_reason/recall_id mark the declaration). Guarded
+ * on stock_lots.faulty_at, the M7 inventory migration marker, so
+ * pre-M7 seeds keep exactly the three M4 seed lots. The aggregate
+ * FM-02 stock fixture (10 on hand, contention) is never touched.
+ */
+async function seedRecallInventory(client, kho01Id) {
+  const planned = recallPlan();
+  const lots = await tableInfo(client, ["stock_lots"]);
+  if (!lots?.columns.has("faulty_at")) {
+    console.log("  inventory: stock_lots.faulty_at not present (pre-M7 DB) — skipping LOT-SEED-TH");
+    return "skipped";
+  }
+  const lotCodeColumn = pickColumn(lots, ["lot_code", "code"]);
+  if (!lots.columns.has("tenant_id") || !lotCodeColumn) {
+    console.log("  inventory: stock_lots lacks tenant_id/lot_code — skipping LOT-SEED-TH");
+    return "skipped";
+  }
+  const fm02Id = await itemId(client, planned.tenantId, planned.lot.itemCode);
+  await insertIfMissing(client, lots, ["tenant_id", lotCodeColumn], {
+    id: deterministicUuid(`stock-lot:${planned.tenantId}:${planned.lot.code}`),
+    tenant_id: planned.tenantId,
+    item_id: fm02Id,
+    warehouse_id: kho01Id,
+    lot_code: planned.lot.code,
+    code: planned.lot.code,
+    source_type: "receipt",
+    source_id: null,
+    qty_on_hand: planned.lot.qtyOnHand,
+    on_hand: planned.lot.qtyOnHand,
+    qty_allocated: 0,
+    allocated_qty: 0,
+    qty_qc_hold: 0,
+    qc_hold_qty: 0,
+    faulty_at: planned.recall.declaredAt,
+    faulty_reason: planned.recall.reason,
+    recall_id: deterministicUuid(`recall-case:${planned.tenantId}:${planned.recall.code}`),
+    faulty_quarantined_qty: planned.lot.faultyQuarantinedQty,
+    created_at: planned.producedAt,
+    updated_at: planned.recall.declaredAt,
+  });
+  return "seeded";
+}
+
+/**
+ * Manufacturing half: completed WO-000002 + SEED-TH-001..003 serials
+ * (+ consumed-lot rows), open recall TH-000001 with its three
+ * affected-serial snapshots, and the SEED-TH-002 warranty. The
+ * order/shipment/customer snapshot resolves from the orders DB
+ * (DH-002/GH-000001/KH-02) with deterministic-id fallbacks, and the
+ * lot id from the inventory DB, so a manufacturing-only run still
+ * seeds a coherent case.
+ */
+async function seedRecallManufacturing(client, Client, { itemIds, bomId, bomVersionId }) {
+  const planned = recallPlan();
+  const cases = await tableInfo(client, ["recall_cases"]);
+  const warranty = await tableInfo(client, ["warranty_records"]);
+  if (!cases || !warranty) {
+    console.log(
+      "  manufacturing: recall_cases/warranty_records not present (pre-M7 DB) — skipping recall slice",
+    );
+    return "skipped";
+  }
+  const workOrders = await tableInfo(client, ["work_orders"]);
+  const serialsTable = await tableInfo(client, ["serials"]);
+  if (!workOrders || !serialsTable) {
+    console.log("  manufacturing: work_orders/serials not present — skipping recall slice");
+    return "skipped";
+  }
+
+  const platformUrl = DATABASES.find((d) => d.key === "platform")?.url;
+  if (!platformUrl) throw new Error("seed platform database URL missing");
+  const plat = new Client({ connectionString: platformUrl });
+  await plat.connect();
+  let kho01Id;
+  try {
+    kho01Id = await warehouseId(plat, planned.tenantId, planned.workOrder.warehouseCode);
+  } finally {
+    await plat.end();
+  }
+
+  // Snapshot ids: actual seeded rows when reachable, else the
+  // deterministic ids the M2/M5 seeders insert.
+  let orderId = deterministicUuid(`order:${planned.tenantId}:${planned.recall.orderCode}`);
+  let shipmentId = deterministicUuid(`shipment:${planned.tenantId}:${planned.recall.shipmentCode}`);
+  let customerId = deterministicUuid(`partner:${planned.tenantId}:${planned.recall.customerCode}`);
+  let customerName = planned.recall.customerName;
+  const ordersUrl = DATABASES.find((d) => d.key === "orders")?.url;
+  if (ordersUrl) {
+    const ord = new Client({ connectionString: ordersUrl });
+    try {
+      await ord.connect();
+      const orderRes = await ord.query(
+        "SELECT o.id AS order_id, o.partner_id AS partner_id, p.name AS partner_name " +
+          "FROM sales_orders o LEFT JOIN partners p ON p.id = o.partner_id " +
+          "WHERE o.tenant_id = $1 AND o.code = $2",
+        [planned.tenantId, planned.recall.orderCode],
+      );
+      if (orderRes.rows.length > 0) {
+        orderId = orderRes.rows[0].order_id;
+        if (orderRes.rows[0].partner_id) customerId = orderRes.rows[0].partner_id;
+        if (orderRes.rows[0].partner_name) customerName = orderRes.rows[0].partner_name;
+      }
+      const shipmentRes = await ord.query(
+        "SELECT id FROM shipments WHERE tenant_id = $1 AND code = $2",
+        [planned.tenantId, planned.recall.shipmentCode],
+      );
+      if (shipmentRes.rows.length > 0) shipmentId = shipmentRes.rows[0].id;
+    } catch {
+      // Orders DB unreachable / pre-M5: deterministic fallbacks stand.
+    } finally {
+      await ord.end().catch(() => {});
+    }
+  }
+  let lotId = deterministicUuid(`stock-lot:${planned.tenantId}:${planned.lot.code}`);
+  const inventoryUrl = DATABASES.find((d) => d.key === "inventory")?.url;
+  if (inventoryUrl) {
+    const inv = new Client({ connectionString: inventoryUrl });
+    try {
+      await inv.connect();
+      const lotRes = await inv.query(
+        "SELECT id FROM stock_lots WHERE tenant_id = $1 AND lot_code = $2",
+        [planned.tenantId, planned.lot.code],
+      );
+      if (lotRes.rows.length > 0) lotId = lotRes.rows[0].id;
+    } catch {
+      // Inventory DB unreachable / pre-M4 lots: deterministic id stands.
+    } finally {
+      await inv.end().catch(() => {});
+    }
+  }
+
+  const wo = planned.workOrder;
+  const workOrderRow = await insertIfMissing(client, workOrders, ["tenant_id", "code"], {
+    id: deterministicUuid(`work-order:${planned.tenantId}:${wo.code}`),
+    tenant_id: planned.tenantId,
+    code: wo.code,
+    item_id: itemIds.get(wo.itemCode),
+    warehouse_id: kho01Id,
+    bom_id: bomId,
+    bom_version_id: bomVersionId,
+    bom_version: wo.bomVersion,
+    qty_planned: wo.qtyPlanned,
+    qty_produced: wo.qtyProduced,
+    qty_cancelled: wo.qtyCancelled,
+    status: wo.status,
+    machine_id: null,
+    scheduled_start: null,
+    scheduled_end: null,
+    created_at: planned.producedAt,
+    updated_at: planned.producedAt,
+  });
+  const workOrderId =
+    workOrderRow?.id ?? deterministicUuid(`work-order:${planned.tenantId}:${wo.code}`);
+
+  const consumedLots = await tableInfo(client, ["serial_consumed_lots"]);
+  const serialIds = new Map();
+  for (const serial of planned.serials) {
+    const row = await insertIfMissing(client, serialsTable, ["tenant_id", "serial"], {
+      id: deterministicUuid(`serial:${planned.tenantId}:${serial}`),
+      tenant_id: planned.tenantId,
+      serial,
+      work_order_id: workOrderId,
+      produce_event_id: null,
+      item_id: itemIds.get(wo.itemCode),
+      warehouse_id: kho01Id,
+      produced_at: planned.producedAt,
+      created_at: planned.producedAt,
+    });
+    const serialId = row?.id ?? deterministicUuid(`serial:${planned.tenantId}:${serial}`);
+    serialIds.set(serial, serialId);
+    if (consumedLots) {
+      await insertIfMissing(client, consumedLots, ["tenant_id", "serial_id", "lot_id"], {
+        id: deterministicUuid(`serial-consumed-lot:${serial}:${planned.lot.code}`),
+        tenant_id: planned.tenantId,
+        serial_id: serialId,
+        allocation_id: null,
+        item_id: itemIds.get(planned.lot.itemCode),
+        lot_id: lotId,
+        lot_code: planned.lot.code,
+        qty: 1,
+        created_at: planned.producedAt,
+      });
+    }
+  }
+
+  const recall = planned.recall;
+  const caseRow = await insertIfMissing(client, cases, ["tenant_id", "code"], {
+    id: deterministicUuid(`recall-case:${planned.tenantId}:${recall.code}`),
+    tenant_id: planned.tenantId,
+    code: recall.code,
+    lot_id: lotId,
+    lot_code: planned.lot.code,
+    item_id: itemIds.get(planned.lot.itemCode),
+    reason: recall.reason,
+    status: recall.status,
+    declared_by: USERS.ownerT1,
+    declared_at: recall.declaredAt,
+    quarantined_lot_qty: recall.quarantinedLotQty,
+    idempotency_key: `seed-recall-${recall.code.toLowerCase()}`,
+    created_at: recall.declaredAt,
+    updated_at: recall.declaredAt,
+  });
+  const recallId =
+    caseRow?.id ?? deterministicUuid(`recall-case:${planned.tenantId}:${recall.code}`);
+
+  const recallSerials = await tableInfo(client, ["recall_serials"]);
+  if (!recallSerials) {
+    console.log("  manufacturing: recall_serials not present — skipping TH-000001 serials");
+  } else {
+    for (const [position, serial] of planned.serials.entries()) {
+      await insertIfMissing(client, recallSerials, ["recall_id", "serial"], {
+        id: deterministicUuid(`recall-serial:${recall.code}:${serial}`),
+        tenant_id: planned.tenantId,
+        recall_id: recallId,
+        serial_id: serialIds.get(serial),
+        serial,
+        item_id: itemIds.get(wo.itemCode),
+        work_order_id: workOrderId,
+        work_order_code: wo.code,
+        order_id: orderId,
+        order_code: recall.orderCode,
+        customer_id: customerId,
+        customer_name: customerName,
+        shipment_id: shipmentId,
+        shipment_code: recall.shipmentCode,
+        shipment_status: recall.shipmentStatus,
+        delivered_at: recall.deliveredAt,
+        status: "affected",
+        return_id: null,
+        return_code: null,
+        position,
+        created_at: recall.declaredAt,
+        updated_at: recall.declaredAt,
+      });
+    }
+  }
+
+  const w = planned.warranty;
+  await insertIfMissing(client, warranty, ["tenant_id", "serial"], {
+    id: deterministicUuid(`warranty:${planned.tenantId}:${w.serial}`),
+    tenant_id: planned.tenantId,
+    serial: w.serial,
+    item_id: itemIds.get(wo.itemCode),
+    order_id: orderId,
+    shipment_id: shipmentId,
+    customer_id: customerId,
+    delivered_at: w.deliveredAt,
+    term_months: w.termMonths,
+    expires_at: w.expiresAt,
+    status: w.status,
+    void_reason: null,
+    replaced_by_serial: null,
+    replaces_serial: null,
+    created_at: w.deliveredAt,
+    updated_at: w.deliveredAt,
+  });
+
+  // Code counters past TH-000001 / WO-000002 (GREATEST, never rewound).
+  for (const counter of planned.counters) {
+    await advanceCounter(client, planned.tenantId, counter.name, counter.atLeast);
+  }
+  return "seeded";
+}
+
+// Presence-based verification for the seeded M7 slice (assert the
+// SEEDED rows exist, never exact table totals; pre-M7 tables skip).
+async function verifyRecallCounts(client, key) {
+  const planned = recallPlan();
+  const count = async (sql, params = []) => {
+    const res = await client.query(sql, params);
+    return Number(res.rows[0].count);
+  };
+  const mustBe = (actual, expected, what) => {
+    if (actual !== expected) {
+      throw new Error(`seed verification failed: expected ${expected} ${what}, got ${actual}`);
+    }
+  };
+  if (key === "inventory") {
+    const lots = await tableInfo(client, ["stock_lots"]);
+    if (lots?.columns.has("faulty_at")) {
+      const lotCodeColumn = pickColumn(lots, ["lot_code", "code"]);
+      const faulty = await count(
+        `SELECT COUNT(*) AS count FROM stock_lots WHERE tenant_id = $1 AND ${lotCodeColumn} = $2 AND faulty_at IS NOT NULL`,
+        [planned.tenantId, planned.lot.code],
+      );
+      console.log(`  inventory: faulty seed lots=${faulty}`);
+      mustBe(faulty, 1, "seeded faulty lot LOT-SEED-TH");
+    }
+  } else if (key === "manufacturing") {
+    if (await tableColumns(client, "recall_cases")) {
+      const cases = await count(
+        "SELECT COUNT(*) AS count FROM recall_cases WHERE tenant_id = $1 AND code = $2",
+        [planned.tenantId, planned.recall.code],
+      );
+      console.log(`  manufacturing: recall_cases=${cases}`);
+      mustBe(cases, 1, "seeded recall case TH-000001");
+      if (await tableColumns(client, "recall_serials")) {
+        const serials = await count(
+          "SELECT COUNT(*) AS count FROM recall_serials rs JOIN recall_cases rc ON rc.id = rs.recall_id " +
+            "WHERE rc.tenant_id = $1 AND rc.code = $2 AND rs.serial IN ('SEED-TH-001','SEED-TH-002','SEED-TH-003')",
+          [planned.tenantId, planned.recall.code],
+        );
+        console.log(`  manufacturing: recall_serials=${serials}`);
+        mustBe(serials, planned.serials.length, "seeded TH-000001 affected serials");
+      }
+    }
+    if (await tableColumns(client, "warranty_records")) {
+      const records = await count(
+        "SELECT COUNT(*) AS count FROM warranty_records WHERE tenant_id = $1 AND serial = $2 AND status = 'active' AND term_months = $3",
+        [planned.tenantId, planned.warranty.serial, planned.warranty.termMonths],
+      );
+      console.log(`  manufacturing: warranty_records=${records}`);
+      mustBe(records, 1, "seeded warranty SEED-TH-002 active 12mo");
+    }
+    if (await tableColumns(client, "serials")) {
+      const serials = await count(
+        "SELECT COUNT(*) AS count FROM serials WHERE tenant_id = $1 AND serial IN ('SEED-TH-001','SEED-TH-002','SEED-TH-003')",
+        [planned.tenantId],
+      );
+      // Only assert once the M7 slice is present (recall_cases above):
+      // on a pre-M7 DB the seed serials are intentionally absent.
+      if (await tableColumns(client, "recall_cases")) {
+        mustBe(serials, planned.serials.length, "seeded serials SEED-TH-001..003");
+      }
+    }
+  }
+}
+
 // Presence-based verification for the seeded telemetry slice (assert
 // the SEEDED rows exist, never exact table totals; pre-M6 tables skip).
 async function verifyTelemetryCounts(client) {
@@ -2925,6 +3355,19 @@ async function main() {
     console.log(
       `  telemetry ticket: ${telemetry.ticket.code} ${telemetry.ticket.status} for ${telemetry.ticket.deviceId}/${telemetry.ticket.machineCode} (${telemetry.ticket.ruleCode} v${telemetry.ticket.ruleVersion}, max ${telemetry.ticket.maxValue})`,
     );
+    const recall = recallPlan();
+    console.log(
+      `  recall lot: ${recall.lot.code} (${recall.lot.itemCode}/${recall.lot.warehouseCode}) faulty, qty_on_hand=${recall.lot.qtyOnHand}, faulty_quarantined_qty=${recall.lot.faultyQuarantinedQty}`,
+    );
+    console.log(
+      `  recall work order: ${recall.workOrder.code} ${recall.workOrder.status}, ${recall.workOrder.qtyProduced}x ${recall.workOrder.itemCode}, serials ${recall.serials.join(", ")}`,
+    );
+    console.log(
+      `  recall case: ${recall.recall.code} ${recall.recall.status}, ${recall.recall.affectedCount} affected serials on ${recall.recall.orderCode}/${recall.recall.shipmentCode}/${recall.recall.customerCode}`,
+    );
+    console.log(
+      `  warranty: ${recall.warranty.serial} ${recall.warranty.status}, ${recall.warranty.termMonths} months, ${recall.warranty.deliveredAt} -> ${recall.warranty.expiresAt}`,
+    );
     for (const db of DATABASES) {
       const masked = db.url.replace(/:\/\/[^@]+@/, "://***@");
       console.log(`  ${db.key}: ${masked}`);
@@ -3016,6 +3459,10 @@ async function main() {
         await seedSalesInventory(client, Client);
         await verifySalesCounts(client, "inventory");
         await verifyDeliveryCounts(client, "inventory");
+        await verifyRecallCounts(client, "inventory");
+      }
+      if (db.key === "manufacturing") {
+        await verifyRecallCounts(client, "manufacturing");
       }
       if (db.key === "finance") {
         await verifyDeliveryCounts(client, "finance");
@@ -3034,7 +3481,7 @@ async function main() {
     }
   }
   console.log(
-    `PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present, sales slice seeded, purchasing slice ${purchasingSlice}, finance slice ${financeSlice}, manufacturing slice seeded where M4 tables exist, delivery slice seeded where M5 tables exist, telemetry slice ${telemetrySlice})`,
+    `PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present, sales slice seeded, purchasing slice ${purchasingSlice}, finance slice ${financeSlice}, manufacturing slice seeded where M4 tables exist, delivery slice seeded where M5 tables exist, telemetry slice ${telemetrySlice}, recall/warranty slice seeded where M7 tables exist)`,
   );
 }
 
@@ -3046,6 +3493,7 @@ export {
   manufacturingPlan,
   plan,
   purchasingPlan,
+  recallPlan,
   salesPlan,
   telemetryPlan,
 };

@@ -160,6 +160,26 @@ describe("resolveProxyTarget", () => {
     );
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/telemetry/audit`)).toBe("telemetry");
   });
+  it("routes M7 recall and warranty resources to manufacturing", () => {
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/recalls`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/recalls/rc1`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/recalls/rc1/returns`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/recalls/rc1/refunds`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/warranty`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/warranty/SN-000001`)).toBe("manufacturing");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/warranty/register-batch`)).toBe(
+      "manufacturing",
+    );
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/warranty/SN-000001/claims`)).toBe(
+      "manufacturing",
+    );
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/warranty/claims/cl1/resolve`)).toBe(
+      "manufacturing",
+    );
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/warranty/SN-000001/void`)).toBe(
+      "manufacturing",
+    );
+  });
 
   it("routes all other tenant paths and non-tenant paths to platform", () => {
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/org-units`)).toBe("platform");
