@@ -69,3 +69,153 @@ export const FinancePaymentFailedPayloadSchema = z.object({
   reason: z.string().min(1),
 });
 export type FinancePaymentFailedPayload = z.infer<typeof FinancePaymentFailedPayloadSchema>;
+
+/**
+ * Money ledger contracts (M5, FactoryMesh brief R-4..R-7).
+ *
+ * Deposits, partial collections, outstanding debt and approved refunds
+ * reconcile in an append-only ledger owned by the Finance service.
+ * Amounts are VND whole dong: integers > 0 on every write. The payment
+ * provider is the SIMULATED adapter only — charges carry `SIM-...`
+ * references and webhooks are HMAC-SHA256 signed (header
+ * `x-simulated-signature`, hex of JSON.stringify(body)).
+ */
+
+/** Whole-dong amount: integer > 0 (non-integer amounts are refused). */
+export const MoneyAmountSchema = z.number().int().positive();
+
+export const CollectionKindSchema = z.enum(["deposit", "collection"]);
+export type CollectionKind = z.infer<typeof CollectionKindSchema>;
+
+export const CollectionStatusSchema = z.enum([
+  "pending",
+  "paid",
+  "reconciliation_required",
+  "failed",
+]);
+export type CollectionStatus = z.infer<typeof CollectionStatusSchema>;
+
+/** Simulator behaviours a collection create may request (test/demo). */
+export const CollectionSimulateSchema = z.enum(["timeout_after_accept", "webhook_pending"]);
+export type CollectionSimulate = z.infer<typeof CollectionSimulateSchema>;
+
+export const CreateCollectionSchema = z.object({
+  orderId: z.string().uuid(),
+  amount: MoneyAmountSchema,
+  currency: z.literal("VND").optional(),
+  kind: CollectionKindSchema,
+  idempotencyKey: z.string().min(1).max(200),
+  simulate: CollectionSimulateSchema.optional(),
+});
+export type CreateCollection = z.infer<typeof CreateCollectionSchema>;
+
+export const CollectionSchema = z.object({
+  id: z.string().uuid(),
+  tenantId: z.string().uuid(),
+  orderId: z.string().uuid(),
+  amount: MoneyAmountSchema,
+  currency: z.string().min(1),
+  kind: CollectionKindSchema,
+  status: CollectionStatusSchema,
+  providerReference: z.string().min(1),
+  ledgerEntryId: z.string().uuid().optional(),
+  reconciled: z.boolean().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type Collection = z.infer<typeof CollectionSchema>;
+
+export const MoneyLedgerEntryKindSchema = z.enum(["deposit", "collection", "refund"]);
+export type MoneyLedgerEntryKind = z.infer<typeof MoneyLedgerEntryKindSchema>;
+
+/** One append-only ledger entry; `amount` is signed (+in, -refund). */
+export const MoneyLedgerEntrySchema = z.object({
+  id: z.string().uuid(),
+  kind: MoneyLedgerEntryKindSchema,
+  amount: z.number().int(),
+  currency: z.string().min(1),
+  reference: z.string().min(1),
+  createdAt: z.string().datetime(),
+});
+export type MoneyLedgerEntry = z.infer<typeof MoneyLedgerEntrySchema>;
+
+/**
+ * Per-order money state, derived only from the append-only ledger.
+ * `orderTotal` is the latest collection snapshot (null before any
+ * collection/saga payment), and `outstandingDebt` is null with it.
+ */
+export const MoneySummarySchema = z.object({
+  orderId: z.string().uuid(),
+  currency: z.string().min(1),
+  orderTotal: z.number().nullable(),
+  totalCollected: z.number(),
+  totalRefunded: z.number(),
+  netCollected: z.number(),
+  outstandingDebt: z.number().nullable(),
+  refundableBalance: z.number(),
+  entries: z.array(MoneyLedgerEntrySchema),
+});
+export type MoneySummary = z.infer<typeof MoneySummarySchema>;
+
+export const RefundStatusSchema = z.enum(["pending", "approved", "rejected"]);
+export type RefundStatus = z.infer<typeof RefundStatusSchema>;
+
+export const CreateRefundSchema = z.object({
+  orderId: z.string().uuid(),
+  amount: MoneyAmountSchema,
+  reason: z.string().min(1).max(1000),
+  idempotencyKey: z.string().min(1).max(200),
+});
+export type CreateRefund = z.infer<typeof CreateRefundSchema>;
+
+export const RefundSchema = z.object({
+  id: z.string().uuid(),
+  tenantId: z.string().uuid(),
+  orderId: z.string().uuid(),
+  amount: MoneyAmountSchema,
+  currency: z.string().min(1),
+  reason: z.string().min(1),
+  status: RefundStatusSchema,
+  ledgerEntryId: z.string().uuid().optional(),
+  approvedBy: z.string().min(1).optional(),
+  approvedAt: z.string().datetime().optional(),
+  rejectionReason: z.string().min(1).optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type Refund = z.infer<typeof RefundSchema>;
+
+export const RejectRefundSchema = z.object({
+  reason: z.string().min(1).max(1000).optional(),
+});
+export type RejectRefund = z.infer<typeof RejectRefundSchema>;
+
+/** Simulated-provider webhook event types. */
+export const SimulatedWebhookTypeSchema = z.enum(["payment.succeeded", "payment.failed"]);
+export type SimulatedWebhookType = z.infer<typeof SimulatedWebhookTypeSchema>;
+
+/**
+ * Simulated payment webhook body. The signature header
+ * `x-simulated-signature` is the hex HMAC-SHA256 of
+ * JSON.stringify(body) under PAYMENT_WEBHOOK_SECRET.
+ */
+export const SimulatedPaymentWebhookSchema = z.object({
+  eventId: z.string().min(1).max(200),
+  type: SimulatedWebhookTypeSchema,
+  tenantId: z.string().uuid(),
+  orderId: z.string().uuid(),
+  collectionId: z.string().uuid(),
+  providerReference: z.string().min(1),
+  amount: MoneyAmountSchema,
+  currency: z.string().min(1),
+  sequence: z.number().int().nonnegative().optional(),
+});
+export type SimulatedPaymentWebhook = z.infer<typeof SimulatedPaymentWebhookSchema>;
+
+export const SimulatedWebhookResultSchema = z.object({
+  status: z.enum(["processed", "duplicate", "ignored"]),
+});
+export type SimulatedWebhookResult = z.infer<typeof SimulatedWebhookResultSchema>;
+
+/** Header carrying the simulated webhook HMAC signature. */
+export const SIMULATED_WEBHOOK_SIGNATURE_HEADER = "x-simulated-signature";

@@ -4,7 +4,7 @@
 // main() behind an invoked-as-script check.)
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { deterministicUuid, plan, purchasingPlan, salesPlan } from "./seed-demo.mjs";
+import { deliveryPlan, deterministicUuid, plan, purchasingPlan, salesPlan } from "./seed-demo.mjs";
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -198,5 +198,71 @@ describe("purchasingPlan (M3 slice)", () => {
       const expected = po.lines.reduce((s, l) => s + l.ordered * l.unitPrice, 0);
       assert.equal(po.totalAmount, expected);
     }
+  });
+});
+
+describe("deliveryPlan (M5 slice)", () => {
+  it("plans GH-000001 delivered for DH-002: qty 8, no serials, POD recorded", () => {
+    const delivery = deliveryPlan();
+    assert.equal(delivery.tenantId, "10000000-0000-4000-8000-000000000001");
+    assert.deepEqual(delivery.shipment, {
+      code: "GH-000001",
+      orderCode: "DH-002",
+      status: "delivered",
+      qty: 8,
+      serials: [],
+      attempts: 0,
+      podReceiverName: "Khách hàng KH-02",
+      podDeliveredAt: "2026-12-09T09:00:00.000Z",
+      podEvidenceRef: "POD-SEED-001",
+    });
+    // The shipped qty matches the M2 fixture (DH-002 qty_shipped=8).
+    const dh002 = salesPlan().orders.find((o) => o.code === "DH-002");
+    assert.equal(delivery.shipment.qty, dh002.lines[0].shipped);
+  });
+
+  it("plans RT-000001 in quarantine with FM-01/KHO-01 quarantine level 1", () => {
+    const delivery = deliveryPlan();
+    assert.deepEqual(delivery.orderReturn, {
+      code: "RT-000001",
+      orderCode: "DH-002",
+      shipmentCode: "GH-000001",
+      serial: "SEED-RETURN-001",
+      reason: "Khách trả hàng mẫu",
+      status: "quarantine",
+      itemCode: "FM-01",
+      warehouseCode: "KHO-01",
+      quarantineQty: 1,
+    });
+  });
+
+  it("plans the DH-001 deposit + ledger + pending refund in whole VND", () => {
+    const delivery = deliveryPlan();
+    assert.equal(delivery.collection.orderCode, "DH-001");
+    assert.equal(delivery.collection.amount, 4500000);
+    assert.equal(delivery.collection.currency, "VND");
+    assert.equal(delivery.collection.kind, "deposit");
+    assert.equal(delivery.collection.status, "paid");
+    // Snapshot is the DH-001 total from the M2 fixture (10 x 1,500,000).
+    const dh001 = salesPlan().orders.find((o) => o.code === "DH-001");
+    assert.equal(delivery.collection.orderTotalSnapshot, dh001.totalAmount);
+    assert.equal(delivery.collection.orderTotalSnapshot, 15000000);
+    // Ledger entry is signed +deposit and references the collection.
+    assert.equal(delivery.ledgerEntry.amount, 4500000);
+    assert.equal(delivery.ledgerEntry.kind, "deposit");
+    assert.equal(delivery.ledgerEntry.reference, delivery.collection.providerReference);
+    assert.equal(delivery.ledgerEntry.orderTotalSnapshot, 15000000);
+    // Pending refund moves no money yet and stays within the deposit.
+    assert.equal(delivery.refund.amount, 500000);
+    assert.equal(delivery.refund.reason, "Hoàn tiền mẫu");
+    assert.equal(delivery.refund.status, "pending");
+    assert.ok(delivery.refund.amount <= delivery.collection.amount);
+    // Idempotency keys are distinct per money row (seed re-runs dedupe).
+    const keys = [
+      delivery.collection.idempotencyKey,
+      delivery.ledgerEntry.idempotencyKey,
+      delivery.refund.idempotencyKey,
+    ];
+    assert.equal(new Set(keys).size, 3);
   });
 });

@@ -768,3 +768,174 @@ describe("api-client M4 manufacturing (GOAL-007)", () => {
     ]);
   });
 });
+
+import {
+  approveRefund,
+  createCollection,
+  createRefund,
+  decideShipment,
+  failShipment,
+  getMoneySummary,
+  listCollections,
+  listRefunds,
+  listReturns,
+  listShipments,
+  qcReturn,
+  recordProofOfDelivery,
+  rejectRefund,
+} from "./index.js";
+
+describe("api-client M5 delivery + payment (GOAL-009)", () => {
+  const T1 = "10000000-0000-4000-8000-000000000001";
+  const ORDER = "20000000-0000-4000-8000-000000000010";
+
+  function stubJson(body: unknown, status = 200) {
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  function bodyOf(fetchMock: ReturnType<typeof stubJson>, call: number): unknown {
+    return JSON.parse(
+      String((fetchMock.mock.calls[call] as [string, Record<string, unknown>])[1].body),
+    );
+  }
+
+  it("lists shipments/returns/collections/refunds with and without orderId", async () => {
+    const fetchMock = stubJson([]);
+    await listShipments("", T1);
+    await listShipments("", T1, ORDER);
+    await listReturns("", T1, ORDER);
+    await listCollections("", T1);
+    await listRefunds("", T1, ORDER);
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `/api/v1/tenants/${T1}/shipments`,
+      `/api/v1/tenants/${T1}/shipments?orderId=${ORDER}`,
+      `/api/v1/tenants/${T1}/returns?orderId=${ORDER}`,
+      `/api/v1/tenants/${T1}/collections`,
+      `/api/v1/tenants/${T1}/refunds?orderId=${ORDER}`,
+    ]);
+  });
+
+  it("shipment actions POST POD, fail and decision with the CSRF header", async () => {
+    const fetchMock = stubJson({ id: "sh-1", code: "GH-000001", status: "delivered" });
+    const shipment = await recordProofOfDelivery(
+      "",
+      T1,
+      "sh-1",
+      { receiverName: "Khách hàng KH-02", evidenceRef: "POD-SEED-001" },
+      "csrf-1",
+    );
+    expect(shipment.code).toBe("GH-000001");
+    await failShipment("", T1, "sh-1", { reason: "Khách vắng nhà" }, "csrf-1");
+    await decideShipment("", T1, "sh-1", { decision: "reship", reason: "Giao lại" }, "csrf-1");
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `/api/v1/tenants/${T1}/shipments/sh-1/proof-of-delivery`,
+      `/api/v1/tenants/${T1}/shipments/sh-1/fail`,
+      `/api/v1/tenants/${T1}/shipments/sh-1/decision`,
+    ]);
+    expect(bodyOf(fetchMock, 0)).toEqual({
+      receiverName: "Khách hàng KH-02",
+      evidenceRef: "POD-SEED-001",
+    });
+    expect(bodyOf(fetchMock, 1)).toEqual({ reason: "Khách vắng nhà" });
+    expect(bodyOf(fetchMock, 2)).toEqual({ decision: "reship", reason: "Giao lại" });
+    for (const call of fetchMock.mock.calls) {
+      const init = (call as [string, Record<string, unknown>])[1];
+      expect(init.method).toBe("POST");
+      expect(init.headers).toMatchObject({ "X-CSRF-Token": "csrf-1" });
+    }
+  });
+
+  it("qcReturn POSTs outcome + disposition to the return QC route", async () => {
+    const fetchMock = stubJson({ id: "rt-1", serial: "SEED-RETURN-001", status: "qc_failed" });
+    const result = await qcReturn(
+      "",
+      T1,
+      "rt-1",
+      { outcome: "fail", disposition: "scrap", reason: "Hỏng cảm biến" },
+      "csrf-1",
+    );
+    expect(result.status).toBe("qc_failed");
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/v1/tenants/${T1}/returns/rt-1/qc`,
+      expect.anything(),
+    );
+    expect(bodyOf(fetchMock, 0)).toEqual({
+      outcome: "fail",
+      disposition: "scrap",
+      reason: "Hỏng cảm biến",
+    });
+  });
+
+  it("createCollection/createRefund generate an idempotency key when omitted", async () => {
+    const fetchMock = stubJson({ id: "c-1", status: "paid" }, 201);
+    await createCollection(
+      "",
+      T1,
+      { orderId: ORDER, amount: 4500000, currency: "VND", kind: "deposit" },
+      "csrf-1",
+    );
+    await createRefund(
+      "",
+      T1,
+      { orderId: ORDER, amount: 500000, reason: "Hoàn tiền mẫu", idempotencyKey: "rf-1" },
+      "csrf-1",
+    );
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `/api/v1/tenants/${T1}/collections`,
+      `/api/v1/tenants/${T1}/refunds`,
+    ]);
+    expect(bodyOf(fetchMock, 0)).toEqual({
+      orderId: ORDER,
+      amount: 4500000,
+      currency: "VND",
+      kind: "deposit",
+      idempotencyKey: expect.any(String),
+    });
+    expect(bodyOf(fetchMock, 1)).toEqual({
+      orderId: ORDER,
+      amount: 500000,
+      reason: "Hoàn tiền mẫu",
+      idempotencyKey: "rf-1",
+    });
+  });
+
+  it("getMoneySummary GETs the finance money-summary and refund approve/reject POST", async () => {
+    const summary = {
+      orderId: ORDER,
+      currency: "VND",
+      orderTotal: 15000000,
+      totalCollected: 4500000,
+      totalRefunded: 0,
+      netCollected: 4500000,
+      outstandingDebt: 10500000,
+      refundableBalance: 4500000,
+      entries: [
+        {
+          id: "e-1",
+          kind: "deposit",
+          amount: 4500000,
+          reference: "SEED-DEPOSIT-001",
+          createdAt: "2026-12-10T09:00:00.000Z",
+        },
+      ],
+    };
+    const fetchMock = stubJson(summary);
+    await expect(getMoneySummary("", T1, ORDER)).resolves.toEqual(summary);
+    await approveRefund("", T1, "rf-1", "csrf-1");
+    await rejectRefund("", T1, "rf-1", { reason: "Chưa đủ chứng từ" }, "csrf-1");
+    expect(fetchMock.mock.calls.map((c) => (c as [string])[0])).toEqual([
+      `/api/v1/tenants/${T1}/finance/orders/${ORDER}/money-summary`,
+      `/api/v1/tenants/${T1}/refunds/rf-1/approve`,
+      `/api/v1/tenants/${T1}/refunds/rf-1/reject`,
+    ]);
+    expect(bodyOf(fetchMock, 2)).toEqual({ reason: "Chưa đủ chứng từ" });
+  });
+});

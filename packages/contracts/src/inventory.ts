@@ -101,6 +101,14 @@ export const StockMovementKindSchema = z.enum([
   "production_return",
   "production_scrap",
   "production_output",
+  /** M5 delivery: shipment-restore (+qty back to usable/reserved),
+   * return into quarantine (+qty), QC-pass release (+qty usable),
+   * QC-fail scrap/repair (-qty out of quarantine). */
+  "shipment_restore",
+  "return_quarantine",
+  "return_release",
+  "return_scrap",
+  "return_repair",
 ]);
 export type StockMovementKind = z.infer<typeof StockMovementKindSchema>;
 

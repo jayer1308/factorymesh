@@ -10,6 +10,7 @@ import {
 } from "@factorymesh/contracts";
 import type { Pool, PoolClient, QueryResultRow } from "pg";
 import { buildEnvelope, insertOutbox } from "../events/outbox";
+import { appendLedgerEntry } from "../ledger/ledger-core";
 
 /** Injection token for the service's pg Pool (created from DATABASE_URL). */
 export const PG_POOL = "PG_POOL";
@@ -175,6 +176,50 @@ export class PaymentsService {
       const row = rows[0];
       if (!row) throw notFound("payment");
       const payment = mapPayment(row);
+      // M5: saga/REST payments also post to the append-only money
+      // ledger (kind collection) so money-summary reflects them.
+      // Snapshot the known order total when a collection already
+      // recorded one, else the payment amount. Idempotent per
+      // payment row; a redelivered saga request returns above
+      // before reaching here, so the ledger never double-posts.
+      const known = await client.query<Row>(
+        `SELECT * FROM collections WHERE tenant_id = $1 AND order_id = $2
+          ORDER BY created_at DESC, id DESC`,
+        [tenantId, orderId],
+      );
+      const knownSnapshot = known.rows.find(
+        (r) => r["order_total_snapshot"] !== null && r["order_total_snapshot"] !== undefined,
+      )?.["order_total_snapshot"];
+      // The saga requests the full order amount, but M5 deposits /
+      // partial collections may already have collected part of it:
+      // the ledger entry settles only the remaining balance so the
+      // ledger never over-collects (golden shape: deposit first,
+      // saga pays the rest).
+      const ledgerRows = await client.query<Row>(
+        `SELECT * FROM money_ledger_entries WHERE tenant_id = $1 AND order_id = $2`,
+        [tenantId, orderId],
+      );
+      const grossCollected = ledgerRows.rows.reduce(
+        (sum, r) => sum + Math.max(toNum(r["amount"]), 0),
+        0,
+      );
+      const ledgerAmount =
+        knownSnapshot === undefined
+          ? amount
+          : Math.min(amount, Math.max(toNum(knownSnapshot) - grossCollected, 0));
+      if (ledgerAmount > 0) {
+        await appendLedgerEntry(client, {
+          tenantId,
+          orderId,
+          kind: "collection",
+          amount: ledgerAmount,
+          currency,
+          reference,
+          paymentId: payment.id,
+          orderTotalSnapshot: knownSnapshot === undefined ? amount : toNum(knownSnapshot),
+          idempotencyKey: `payment:${payment.id}`,
+        });
+      }
       await insertOutbox(
         client,
         buildEnvelope("finance.payment.paid", tenantId, orderId, {

@@ -119,6 +119,7 @@ services:
       DATABASE_URL: postgres://orders_user:${ORDERS_DB_PASSWORD:-orders-demo}@localhost:5432/orders_db
       REDIS_URL: redis://localhost:6379
       INVENTORY_URL: http://localhost:3002
+      MANUFACTURING_URL: http://localhost:3003
       PORT: "3001"
     depends_on:
       postgres:
@@ -208,6 +209,8 @@ services:
       DATABASE_URL: postgres://finance_user:${FINANCE_DB_PASSWORD:-finance-demo}@localhost:5432/finance_db
       REDIS_URL: redis://localhost:6379
       PORT: "3004"
+      ORDERS_URL: http://localhost:3001
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-factorymesh-test-webhook-secret}
     depends_on:
       postgres:
         condition: service_healthy

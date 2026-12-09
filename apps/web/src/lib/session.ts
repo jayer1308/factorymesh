@@ -55,6 +55,11 @@ export function useSelectTenant() {
       void queryClient.invalidateQueries({ queryKey: ["machines"] });
       void queryClient.invalidateQueries({ queryKey: ["work-orders"] });
       void queryClient.invalidateQueries({ queryKey: ["stock-lots"] });
+      void queryClient.invalidateQueries({ queryKey: ["shipments"] });
+      void queryClient.invalidateQueries({ queryKey: ["returns"] });
+      void queryClient.invalidateQueries({ queryKey: ["collections"] });
+      void queryClient.invalidateQueries({ queryKey: ["refunds"] });
+      void queryClient.invalidateQueries({ queryKey: ["money-summary"] });
     },
   });
 }
@@ -171,6 +176,38 @@ export function canWriteProduction(me: AuthMeResponse | undefined): boolean {
   }
   const role = selectedRole(me);
   return role === "production" || role === "company_admin";
+}
+
+/**
+ * M5 delivery + payment roles (GOAL-009): shipment actions (POD,
+ * fail, reship/return decision) are `warehouse` + company_admin;
+ * return QC is `quality` + `production` + company_admin; refund
+ * approval is `finance` + company_admin. Executive and every other
+ * role are read-only. platform_admin keeps full access (M1 model).
+ * The server stays the authority — these only gate the buttons.
+ */
+export function canManageShipments(me: AuthMeResponse | undefined): boolean {
+  if (me?.isPlatformAdmin) {
+    return true;
+  }
+  const role = selectedRole(me);
+  return role === "warehouse" || role === "company_admin";
+}
+
+export function canQcReturns(me: AuthMeResponse | undefined): boolean {
+  if (me?.isPlatformAdmin) {
+    return true;
+  }
+  const role = selectedRole(me);
+  return role === "quality" || role === "production" || role === "company_admin";
+}
+
+export function canApproveRefunds(me: AuthMeResponse | undefined): boolean {
+  if (me?.isPlatformAdmin) {
+    return true;
+  }
+  const role = selectedRole(me);
+  return role === "finance" || role === "company_admin";
 }
 
 export function selectedTenantName(me: AuthMeResponse | undefined): string | undefined {

@@ -1813,3 +1813,361 @@ export async function getSerial(
 export async function listStockLots(baseUrl: string, tenantId: string): Promise<StockLot[]> {
   return requestJson<StockLot[]>(baseUrl, `/api/v1/tenants/${tenantId}/stock/lots`);
 }
+
+/* ------------------------------------------------------------------ */
+/* M5 delivery + payment (GOAL-009)                                    */
+/*                                                                     */
+/* Shapes follow the M5 coordinator contract: multi-shipment orders    */
+/* with proof of delivery, failed-delivery decisions, returns into     */
+/* quarantine with QC, and the finance money ledger (collections,      */
+/* refunds with approval, per-order money summary). Routes are         */
+/* tenant-scoped under the BFF proxy:                                  */
+/*   /shipments, /returns -> orders :3001                              */
+/*   /collections, /refunds, /finance -> finance :3004                 */
+/* Amounts are VND whole dong. Writes are role-gated server-side       */
+/* (warehouse/admin shipments, quality/production/admin return QC,     */
+/* finance/admin refund approval).                                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Shipment status. Known values are listed for autocomplete; the
+ * `(string & {})` arm keeps the client tolerant of a status the
+ * server adds later (the UI falls back to the raw value).
+ */
+export type ShipmentStatus =
+  "in_transit" | "delivered" | "waiting" | "returned_to_stock" | (string & {});
+
+/** One shipped line: quantity plus the exact serials shipped. */
+export interface ShipmentLine {
+  lineId: string;
+  itemId: string;
+  qty: number;
+  serials: string[];
+}
+
+/** Proof of delivery recorded per shipment. */
+export interface ProofOfDelivery {
+  receiverName: string;
+  deliveredAt: string;
+  evidenceRef: string;
+}
+
+/** Shipment, orders service. */
+export interface Shipment {
+  id: string;
+  tenantId?: string;
+  orderId: string;
+  code: string;
+  status: ShipmentStatus;
+  carrier?: string | null;
+  trackingCode?: string | null;
+  lines: ShipmentLine[];
+  proofOfDelivery?: ProofOfDelivery | null;
+  failureReason?: string | null;
+  attempts: number;
+  createdAt: string;
+}
+
+export interface ProofOfDeliveryInput {
+  receiverName: string;
+  deliveredAt?: string;
+  evidenceRef: string;
+}
+
+export type ShipmentDecision = "reship" | "return_to_stock";
+
+/** Return status: quarantine until QC decides (see ShipmentStatus note). */
+export type ReturnStatus = "quarantine" | "qc_passed" | "qc_failed" | (string & {});
+
+export type ReturnQcOutcome = "pass" | "fail";
+export type ReturnDisposition = "scrap" | "repair";
+
+/** Order return, orders service. Received into quarantine, never sellable. */
+export interface OrderReturn {
+  id: string;
+  tenantId?: string;
+  orderId: string;
+  shipmentId?: string;
+  lineId?: string;
+  itemId?: string;
+  warehouseId?: string;
+  /** RT-###### per-tenant code (absent on legacy rows). */
+  code?: string;
+  serial: string;
+  reason: string;
+  status: ReturnStatus;
+  qcOutcome?: ReturnQcOutcome | null;
+  disposition?: ReturnDisposition | null;
+  createdAt: string;
+}
+
+export interface ReturnQcInput {
+  outcome: ReturnQcOutcome;
+  /** Required on a QC fail (scrap/repair path). */
+  disposition?: ReturnDisposition;
+  reason?: string;
+}
+
+export type CollectionKind = "deposit" | "collection";
+export type CollectionStatus =
+  "pending" | "paid" | "reconciliation_required" | "failed" | (string & {});
+
+/** Money collection (deposit or partial collection), finance service. */
+export interface Collection {
+  id: string;
+  tenantId?: string;
+  orderId: string;
+  amount: number;
+  currency: string;
+  kind: CollectionKind;
+  status: CollectionStatus;
+  providerReference: string;
+  createdAt: string;
+}
+
+export interface CollectionInput {
+  orderId: string;
+  amount: number;
+  currency: "VND";
+  kind: CollectionKind;
+  /** Generated when omitted; reuse the same key to retry safely. */
+  idempotencyKey?: string;
+}
+
+/** One append-only money-ledger entry (signed amount, VND whole dong). */
+export interface MoneyLedgerEntry {
+  id: string;
+  kind: string;
+  amount: number;
+  reference: string;
+  createdAt: string;
+}
+
+/** Per-order money state derived from the ledger, finance service. */
+export interface MoneySummary {
+  orderId: string;
+  currency: string;
+  /** Latest collection snapshot; null before any collection. */
+  orderTotal: number | null;
+  totalCollected: number;
+  totalRefunded: number;
+  netCollected: number;
+  outstandingDebt: number | null;
+  refundableBalance: number;
+  entries: MoneyLedgerEntry[];
+}
+
+export type RefundStatus = "pending" | "approved" | "rejected" | (string & {});
+
+/** Refund request, finance service. Money moves only after approval. */
+export interface Refund {
+  id: string;
+  tenantId?: string;
+  orderId: string;
+  amount: number;
+  reason: string;
+  status: RefundStatus;
+  createdAt: string;
+}
+
+export interface RefundInput {
+  orderId: string;
+  amount: number;
+  reason: string;
+  /** Generated when omitted; reuse the same key to retry safely. */
+  idempotencyKey?: string;
+}
+
+function orderQuery(orderId?: string): string {
+  return orderId ? `?orderId=${encodeURIComponent(orderId)}` : "";
+}
+
+/* Shipments ----------------------------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/shipments (optional ?orderId= filter) */
+export async function listShipments(
+  baseUrl: string,
+  tenantId: string,
+  orderId?: string,
+): Promise<Shipment[]> {
+  return requestJson<Shipment[]>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/shipments${orderQuery(orderId)}`,
+  );
+}
+
+/** POST .../shipments/:id/proof-of-delivery { receiverName, deliveredAt?, evidenceRef } */
+export async function recordProofOfDelivery(
+  baseUrl: string,
+  tenantId: string,
+  shipmentId: string,
+  input: ProofOfDeliveryInput,
+  csrfToken: string,
+): Promise<Shipment> {
+  return requestJson<Shipment>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/shipments/${shipmentId}/proof-of-delivery`,
+    { method: "POST", body: JSON.stringify(input), csrfToken },
+  );
+}
+
+/** POST .../shipments/:id/fail { reason } — waits for an explicit decision. */
+export async function failShipment(
+  baseUrl: string,
+  tenantId: string,
+  shipmentId: string,
+  input: { reason: string },
+  csrfToken: string,
+): Promise<Shipment> {
+  return requestJson<Shipment>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/shipments/${shipmentId}/fail`,
+    { method: "POST", body: JSON.stringify(input), csrfToken },
+  );
+}
+
+/** POST .../shipments/:id/decision { decision, reason } — reship or return to stock. */
+export async function decideShipment(
+  baseUrl: string,
+  tenantId: string,
+  shipmentId: string,
+  input: { decision: ShipmentDecision; reason: string },
+  csrfToken: string,
+): Promise<Shipment> {
+  return requestJson<Shipment>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/shipments/${shipmentId}/decision`,
+    { method: "POST", body: JSON.stringify(input), csrfToken },
+  );
+}
+
+/* Returns ------------------------------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/returns (optional ?orderId= filter) */
+export async function listReturns(
+  baseUrl: string,
+  tenantId: string,
+  orderId?: string,
+): Promise<OrderReturn[]> {
+  return requestJson<OrderReturn[]>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/returns${orderQuery(orderId)}`,
+  );
+}
+
+/** POST .../returns/:id/qc { outcome, disposition?, reason? } */
+export async function qcReturn(
+  baseUrl: string,
+  tenantId: string,
+  returnId: string,
+  input: ReturnQcInput,
+  csrfToken: string,
+): Promise<OrderReturn> {
+  return requestJson<OrderReturn>(baseUrl, `/api/v1/tenants/${tenantId}/returns/${returnId}/qc`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}
+
+/* Collections + money summary ----------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/collections (optional ?orderId= filter) */
+export async function listCollections(
+  baseUrl: string,
+  tenantId: string,
+  orderId?: string,
+): Promise<Collection[]> {
+  return requestJson<Collection[]>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/collections${orderQuery(orderId)}`,
+  );
+}
+
+/** POST /api/v1/tenants/:tenantId/collections { orderId, amount, currency, kind, idempotencyKey } */
+export async function createCollection(
+  baseUrl: string,
+  tenantId: string,
+  input: CollectionInput,
+  csrfToken: string,
+): Promise<Collection> {
+  return requestJson<Collection>(baseUrl, `/api/v1/tenants/${tenantId}/collections`, {
+    method: "POST",
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: input.idempotencyKey ?? newClientMutationId(),
+    }),
+    csrfToken,
+  });
+}
+
+/** GET /api/v1/tenants/:tenantId/finance/orders/:orderId/money-summary */
+export async function getMoneySummary(
+  baseUrl: string,
+  tenantId: string,
+  orderId: string,
+): Promise<MoneySummary> {
+  return requestJson<MoneySummary>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/finance/orders/${orderId}/money-summary`,
+  );
+}
+
+/* Refunds ------------------------------------------------------------- */
+
+/** GET /api/v1/tenants/:tenantId/refunds (optional ?orderId= filter) */
+export async function listRefunds(
+  baseUrl: string,
+  tenantId: string,
+  orderId?: string,
+): Promise<Refund[]> {
+  return requestJson<Refund[]>(
+    baseUrl,
+    `/api/v1/tenants/${tenantId}/refunds${orderQuery(orderId)}`,
+  );
+}
+
+/** POST /api/v1/tenants/:tenantId/refunds { orderId, amount, reason, idempotencyKey } */
+export async function createRefund(
+  baseUrl: string,
+  tenantId: string,
+  input: RefundInput,
+  csrfToken: string,
+): Promise<Refund> {
+  return requestJson<Refund>(baseUrl, `/api/v1/tenants/${tenantId}/refunds`, {
+    method: "POST",
+    body: JSON.stringify({
+      ...input,
+      idempotencyKey: input.idempotencyKey ?? newClientMutationId(),
+    }),
+    csrfToken,
+  });
+}
+
+/** POST .../refunds/:id/approve — money moves only after this approval. */
+export async function approveRefund(
+  baseUrl: string,
+  tenantId: string,
+  refundId: string,
+  csrfToken: string,
+): Promise<Refund> {
+  return requestJson<Refund>(baseUrl, `/api/v1/tenants/${tenantId}/refunds/${refundId}/approve`, {
+    method: "POST",
+    csrfToken,
+  });
+}
+
+/** POST .../refunds/:id/reject { reason? } */
+export async function rejectRefund(
+  baseUrl: string,
+  tenantId: string,
+  refundId: string,
+  input: { reason?: string },
+  csrfToken: string,
+): Promise<Refund> {
+  return requestJson<Refund>(baseUrl, `/api/v1/tenants/${tenantId}/refunds/${refundId}/reject`, {
+    method: "POST",
+    body: JSON.stringify(input),
+    csrfToken,
+  });
+}

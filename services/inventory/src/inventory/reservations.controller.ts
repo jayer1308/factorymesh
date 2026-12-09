@@ -202,4 +202,55 @@ export class ReservationsController {
       limit: limit === undefined ? undefined : Number(limit),
     });
   }
+
+  /**
+   * Delivery stock (M5): shipment-restore reverses a consume exactly
+   * once per idempotency key (return-to-stock decision); quarantine
+   * receive/release/dispose move returned units in/out of quarantine
+   * (never usable until QC release). Roles mirror the orders-side
+   * callers whose Bearer token is forwarded.
+   */
+  @Post("stock/shipment-restore")
+  @RequireRoles("warehouse", "company_admin", "sales")
+  @HttpCode(200)
+  @ApiOperation({ summary: "Reverse a reservation consume (idempotent per key)" })
+  @ApiResponse({ status: 200, description: "The restored reservation." })
+  @ApiResponse({ status: 409, description: "Over-restore or idempotency conflict." })
+  shipmentRestore(@Param("tenantId") tenantId: string, @Body() body: unknown) {
+    return this.inventory.shipmentRestore(tenantId, body);
+  }
+
+  @Post("stock/quarantine")
+  @RequireRoles("warehouse", "company_admin", "sales")
+  @HttpCode(201)
+  @ApiOperation({ summary: "Receive a returned unit into quarantine (idempotent)" })
+  quarantineReceive(@Param("tenantId") tenantId: string, @Body() body: unknown) {
+    return this.inventory.quarantineReceive(tenantId, body);
+  }
+
+  @Post("stock/quarantine/release")
+  @RequireRoles("quality", "production", "warehouse", "company_admin")
+  @HttpCode(200)
+  @ApiOperation({ summary: "QC pass: quarantine -> usable stock (idempotent)" })
+  quarantineRelease(@Param("tenantId") tenantId: string, @Body() body: unknown) {
+    return this.inventory.quarantineRelease(tenantId, body);
+  }
+
+  @Post("stock/quarantine/dispose")
+  @RequireRoles("quality", "production", "warehouse", "company_admin")
+  @HttpCode(200)
+  @ApiOperation({ summary: "QC fail: quarantine -> scrap/repair out (idempotent)" })
+  quarantineDispose(@Param("tenantId") tenantId: string, @Body() body: unknown) {
+    return this.inventory.quarantineDispose(tenantId, body);
+  }
+
+  @Get("stock/quarantine")
+  @ApiOperation({ summary: "List quarantine levels (qty > 0)" })
+  listQuarantine(
+    @Param("tenantId") tenantId: string,
+    @Query("itemId") itemId?: string,
+    @Query("warehouseId") warehouseId?: string,
+  ) {
+    return this.inventory.listQuarantine(tenantId, { itemId, warehouseId });
+  }
 }
