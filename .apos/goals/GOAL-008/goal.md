@@ -1,6 +1,6 @@
 # GOAL-008 v1: A BOM change creates a new BOM version that applies to work orders planned after the change, while a work order already running keeps its issued BOM version through allocation, consumption, scrap, returns and completion reconciliation — and completed history is untouched. The change itself is versioned, role-gated, tenant-scoped and audited; the old version stays retrievable.
 
-Status: verified
+Status: closed
 
 ```json
 {
