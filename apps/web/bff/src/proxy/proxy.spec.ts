@@ -125,6 +125,24 @@ describe("resolveProxyTarget", () => {
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/stock/lots`)).toBe("inventory");
   });
 
+  it("routes M5 delivery resources to orders, money resources to finance", () => {
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/shipments`)).toBe("orders");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/shipments/s1/proof-of-delivery`)).toBe(
+      "orders",
+    );
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/shipments/s1/fail`)).toBe("orders");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/shipments/s1/decision`)).toBe("orders");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/returns`)).toBe("orders");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/returns/r1/qc`)).toBe("orders");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/collections`)).toBe("finance");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/refunds`)).toBe("finance");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/refunds/rf1/approve`)).toBe("finance");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/refunds/rf1/reject`)).toBe("finance");
+    expect(resolveProxyTarget(`/api/v1/tenants/${T1}/finance/orders/o1/money-summary`)).toBe(
+      "finance",
+    );
+  });
+
   it("routes all other tenant paths and non-tenant paths to platform", () => {
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/org-units`)).toBe("platform");
     expect(resolveProxyTarget(`/api/v1/tenants/${T1}/members/me`)).toBe("platform");

@@ -21,6 +21,11 @@ export interface FakeDb {
   outbox: Row[];
   inbox: Row[];
   auditLog: Row[];
+  shipments: Row[];
+  shipmentLines: Row[];
+  shipmentSerials: Row[];
+  orderReturns: Row[];
+  counters: Row[];
 }
 
 const FIXED_NOW = new Date("2026-12-04T00:00:00.000Z");
@@ -37,6 +42,11 @@ export function createFakeDb(): FakeDb {
     outbox: [],
     inbox: [],
     auditLog: [],
+    shipments: [],
+    shipmentLines: [],
+    shipmentSerials: [],
+    orderReturns: [],
+    counters: [],
   };
 }
 
@@ -584,18 +594,21 @@ export function fakePool(db: FakeDb): Pool {
     if (normalized.startsWith("INSERT INTO audit_log")) {
       // Conversion insert inlines the action literal; params are
       // (tenant, actor_user_id, actor_role, resource_type, resource_id,
-      // details).
+      // details). Delivery audit passes the action as a param:
+      // (tenant, actor_user_id, actor_role, action, resource_type,
+      // resource_id, reason, details).
+      const delivery = params.length === 8;
       const row: Row = {
         id: nextId("audit"),
         tenant_id: p0,
         actor_user_id: p1,
         actor_role: p2,
-        action: "unit_conversion.recorded",
-        resource_type: p3,
-        resource_id: p4,
-        reason: null,
+        action: delivery ? p3 : "unit_conversion.recorded",
+        resource_type: delivery ? p4 : p3,
+        resource_id: delivery ? p5 : p4,
+        reason: delivery ? p6 : null,
         correlation_id: null,
-        details: maybeParse(p5),
+        details: maybeParse(delivery ? params[7] : p5),
         occurred_at: FIXED_NOW,
       };
       db.auditLog.push(row);
@@ -610,6 +623,218 @@ export function fakePool(db: FakeDb): Pool {
     if (normalized.startsWith("SELECT * FROM audit_log WHERE tenant_id = $1")) {
       const rows = db.auditLog.filter((r) => r["tenant_id"] === p0).slice(0, Number(p1 ?? 100));
       return { rows, rowCount: rows.length };
+    }
+
+    // -- delivery (M5) --------------------------------------------------
+    if (normalized.startsWith("INSERT INTO counters")) {
+      let row = db.counters.find((r) => r["tenant_id"] === p0 && r["name"] === p1);
+      if (!row) {
+        row = { tenant_id: p0, name: p1, value: 0 };
+        db.counters.push(row);
+      }
+      row["value"] = Number(row["value"]) + 1;
+      return { rows: [row], rowCount: 1 };
+    }
+    if (normalized.startsWith("SELECT code FROM shipments")) {
+      const rows = db.shipments.filter((r) => r["tenant_id"] === p0);
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("SELECT code FROM order_returns")) {
+      const rows = db.orderReturns.filter((r) => r["tenant_id"] === p0);
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("INSERT INTO shipments")) {
+      const row: Row = {
+        id: nextId("ship"),
+        tenant_id: p0,
+        order_id: p1,
+        code: p2,
+        status: "in_transit",
+        carrier: p3,
+        tracking_code: p4,
+        idempotency_key: p5,
+        request_payload: maybeParse(p6),
+        pod_receiver_name: null,
+        pod_delivered_at: null,
+        pod_evidence_ref: null,
+        failure_reason: null,
+        attempts: 0,
+        created_at: FIXED_NOW,
+        updated_at: FIXED_NOW,
+      };
+      db.shipments.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (normalized.startsWith("SELECT * FROM shipments WHERE tenant_id = $1 AND idempotency_key")) {
+      const rows = db.shipments.filter((r) => r["tenant_id"] === p0 && r["idempotency_key"] === p1);
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("SELECT * FROM shipments WHERE tenant_id = $1 AND id = $2")) {
+      const rows = db.shipments.filter((r) => r["tenant_id"] === p0 && r["id"] === p1);
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("SELECT * FROM shipments WHERE tenant_id = $1 AND order_id = $2")) {
+      const rows = db.shipments.filter((r) => r["tenant_id"] === p0 && r["order_id"] === p1);
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("SELECT * FROM shipments WHERE tenant_id = $1")) {
+      const rows = db.shipments.filter((r) => r["tenant_id"] === p0);
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("INSERT INTO shipment_lines")) {
+      const row: Row = {
+        id: nextId("sline"),
+        tenant_id: p0,
+        shipment_id: p1,
+        order_line_id: p2,
+        item_id: p3,
+        position: p4,
+        qty: p5,
+        reservation_id: p6,
+        warehouse_id: p7,
+        created_at: FIXED_NOW,
+      };
+      db.shipmentLines.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (normalized.startsWith("SELECT * FROM shipment_lines WHERE shipment_id = $1")) {
+      const rows = db.shipmentLines
+        .filter((r) => r["shipment_id"] === p0)
+        .sort((a, b) => Number(a["position"]) - Number(b["position"]));
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("SELECT * FROM shipment_lines WHERE id = $1")) {
+      const rows = db.shipmentLines.filter((r) => r["id"] === p0);
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("INSERT INTO shipment_serials")) {
+      const row: Row = {
+        id: nextId("sser"),
+        tenant_id: p0,
+        shipment_id: p1,
+        shipment_line_id: p2,
+        serial: p3,
+        active: true,
+        created_at: FIXED_NOW,
+      };
+      db.shipmentSerials.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (normalized.startsWith("SELECT serial FROM shipment_serials")) {
+      const serials = p1 as string[];
+      const rows = db.shipmentSerials.filter(
+        (r) => r["tenant_id"] === p0 && serials.includes(r["serial"] as string) && r["active"],
+      );
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("SELECT * FROM shipment_serials WHERE shipment_id = $1")) {
+      const rows = db.shipmentSerials.filter((r) => r["shipment_id"] === p0);
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("SELECT * FROM shipment_serials WHERE tenant_id = $1 AND serial")) {
+      const rows = db.shipmentSerials.filter((r) => r["tenant_id"] === p0 && r["serial"] === p1);
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("UPDATE shipment_serials SET active = false WHERE tenant_id")) {
+      const rows = db.shipmentSerials.filter(
+        (r) => r["tenant_id"] === p0 && r["serial"] === p1 && r["shipment_id"] === p2,
+      );
+      for (const row of rows) row["active"] = false;
+      return { rows: [], rowCount: rows.length };
+    }
+    if (normalized.startsWith("UPDATE shipment_serials SET active = false WHERE shipment_id")) {
+      const rows = db.shipmentSerials.filter((r) => r["shipment_id"] === p0);
+      for (const row of rows) row["active"] = false;
+      return { rows: [], rowCount: rows.length };
+    }
+    if (normalized.startsWith("UPDATE shipments SET status = 'delivered'")) {
+      const row = db.shipments.find((r) => r["id"] === p0);
+      if (!row) return { rows: [], rowCount: 0 };
+      row["status"] = "delivered";
+      row["pod_receiver_name"] = p1;
+      row["pod_delivered_at"] = p2;
+      row["pod_evidence_ref"] = p3;
+      row["failure_reason"] = null;
+      row["updated_at"] = FIXED_NOW;
+      return { rows: [row], rowCount: 1 };
+    }
+    if (normalized.startsWith("UPDATE shipments SET status = 'waiting'")) {
+      const row = db.shipments.find((r) => r["id"] === p0);
+      if (!row) return { rows: [], rowCount: 0 };
+      row["status"] = "waiting";
+      row["failure_reason"] = p1;
+      row["attempts"] = Number(row["attempts"]) + 1;
+      row["updated_at"] = FIXED_NOW;
+      return { rows: [row], rowCount: 1 };
+    }
+    if (normalized.startsWith("UPDATE shipments SET status = 'in_transit'")) {
+      const row = db.shipments.find((r) => r["id"] === p0);
+      if (!row) return { rows: [], rowCount: 0 };
+      row["status"] = "in_transit";
+      row["failure_reason"] = null;
+      row["updated_at"] = FIXED_NOW;
+      return { rows: [row], rowCount: 1 };
+    }
+    if (normalized.startsWith("UPDATE shipments SET status = 'returned_to_stock'")) {
+      const row = db.shipments.find((r) => r["id"] === p0);
+      if (!row) return { rows: [], rowCount: 0 };
+      row["status"] = "returned_to_stock";
+      row["updated_at"] = FIXED_NOW;
+      return { rows: [row], rowCount: 1 };
+    }
+    if (normalized.startsWith("UPDATE order_lines SET qty_shipped = GREATEST")) {
+      const row = db.orderLines.find((r) => r["id"] === p1);
+      if (!row) return { rows: [], rowCount: 0 };
+      row["qty_shipped"] = Math.max(Number(row["qty_shipped"]) - Number(p0), 0);
+      row["qty_reserved"] = Number(row["qty_reserved"]) + Number(p0);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (normalized.startsWith("INSERT INTO order_returns")) {
+      const row: Row = {
+        id: p0,
+        tenant_id: p1,
+        order_id: p2,
+        shipment_id: p3,
+        shipment_line_id: p4,
+        order_line_id: p5,
+        item_id: p6,
+        warehouse_id: p7,
+        code: p8,
+        serial: p9,
+        reason: p10,
+        status: "quarantine",
+        qc_outcome: null,
+        disposition: null,
+        created_at: FIXED_NOW,
+        updated_at: FIXED_NOW,
+      };
+      db.orderReturns.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (normalized.startsWith("SELECT * FROM order_returns WHERE tenant_id = $1 AND serial")) {
+      const rows = db.orderReturns.filter((r) => r["tenant_id"] === p0 && r["serial"] === p1);
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("SELECT * FROM order_returns WHERE tenant_id = $1 AND id = $2")) {
+      const rows = db.orderReturns.filter((r) => r["tenant_id"] === p0 && r["id"] === p1);
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("SELECT * FROM order_returns WHERE tenant_id = $1 AND order_id")) {
+      const rows = db.orderReturns.filter((r) => r["tenant_id"] === p0 && r["order_id"] === p1);
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("SELECT * FROM order_returns WHERE tenant_id = $1")) {
+      const rows = db.orderReturns.filter((r) => r["tenant_id"] === p0);
+      return { rows, rowCount: rows.length };
+    }
+    if (normalized.startsWith("UPDATE order_returns SET status = $2")) {
+      const row = db.orderReturns.find((r) => r["id"] === p0);
+      if (!row) return { rows: [], rowCount: 0 };
+      row["status"] = p1;
+      row["qc_outcome"] = p2;
+      row["disposition"] = p3;
+      row["updated_at"] = FIXED_NOW;
+      return { rows: [row], rowCount: 1 };
     }
 
     throw new Error(`fake pool: unhandled SQL: ${sql}`);

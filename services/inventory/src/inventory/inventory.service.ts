@@ -8,6 +8,10 @@ import {
   QcHoldRequestSchema,
   ProductionOutputSchema,
   QcReleaseRequestSchema,
+  QuarantineDisposeRequestSchema,
+  QuarantineReceiveRequestSchema,
+  QuarantineReleaseRequestSchema,
+  ShipmentRestoreRequestSchema,
   ReservationCreatedPayloadSchema,
   ReservationFailedPayloadSchema,
   ReservationReleasedPayloadSchema,
@@ -18,6 +22,8 @@ import {
   type QcHoldStatus,
   type AllocateStockLotsResult,
   type ProductionOutputResult,
+  type QuarantineLevel,
+  type QuarantineRecordResult,
   type Reservation,
   type SettleStockLotsLine,
   type StockLevel,
@@ -524,6 +530,11 @@ export class InventoryService {
         "production_return",
         "production_scrap",
         "production_output",
+        "shipment_restore",
+        "return_quarantine",
+        "return_release",
+        "return_scrap",
+        "return_repair",
       ];
       if (!kinds.includes(filters.kind)) throw validationFailed("unknown movement kind");
       params.push(filters.kind);
@@ -1473,6 +1484,429 @@ export class InventoryService {
     if ((updated.rowCount ?? 0) === 0) {
       throw qcHoldInsufficient("QC-hold lot cannot cover the move");
     }
+  }
+
+  // ------------------------------------------- M5 delivery stock
+
+  /**
+   * Reverse one reservation consume (failed-delivery return-to-stock,
+   * M5 R-2): on_hand += qty, reserved += qty, consumed_qty -= qty
+   * (status back to active when it was consumed), lots restored
+   * FIFO-reverse (newest lot first, tolerating legacy lot-less stock),
+   * movement shipment_restore +qty. Exactly once per idempotencyKey:
+   * a replay returns the recorded result; the same key with a
+   * different reservation/qty is 409 IDEMPOTENCY_CONFLICT; restoring
+   * more than was consumed is 409 SHIPMENT_RESTORE_CONFLICT.
+   */
+  async shipmentRestore(
+    tenantId: string,
+    body: unknown,
+  ): Promise<Reservation & { restoredQty: number; onHand: number; reserved: number }> {
+    const parsed = ShipmentRestoreRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationFailed(parsed.error.issues[0]?.message ?? "invalid shipment-restore");
+    }
+    const input = parsed.data;
+    return this.withTx(async (client) => {
+      await this.advisoryLock(client, `${tenantId}:shipment-restore:${input.idempotencyKey}`);
+      const replay = await client.query<Row>(
+        `SELECT * FROM shipment_restores WHERE tenant_id = $1 AND idempotency_key = $2`,
+        [tenantId, input.idempotencyKey],
+      );
+      const replayRow = replay.rows[0];
+      if (replayRow) {
+        if (
+          replayRow["reservation_id"] !== input.reservationId ||
+          toInt(replayRow["qty"]) !== input.qty
+        ) {
+          throw idempotencyConflict(
+            `idempotency key ${input.idempotencyKey} already used for a different restore`,
+          );
+        }
+        const stored = replayRow["result"];
+        const result =
+          typeof stored === "string" ? (JSON.parse(stored) as Record<string, unknown>) : stored;
+        return result as Reservation & { restoredQty: number; onHand: number; reserved: number };
+      }
+      const found = await client.query<Row>(
+        `SELECT ${RESERVATION_COLUMNS} FROM reservations
+          WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [tenantId, input.reservationId],
+      );
+      const row = found.rows[0];
+      if (!row) {
+        throw new HttpException(
+          { code: "NOT_FOUND", message: "reservation not found" },
+          HttpStatus.NOT_FOUND,
+        );
+      }
+      const reservation = mapReservation(row);
+      if (reservation.status !== "active" && reservation.status !== "consumed") {
+        throw new HttpException(
+          {
+            code: "SHIPMENT_RESTORE_CONFLICT",
+            message: `reservation ${input.reservationId} is ${reservation.status} and cannot be restored`,
+          },
+          HttpStatus.CONFLICT,
+        );
+      }
+      if (input.qty > reservation.consumedQty) {
+        throw new HttpException(
+          {
+            code: "SHIPMENT_RESTORE_CONFLICT",
+            message: `cannot restore ${input.qty} units: only ${reservation.consumedQty} consumed on reservation ${input.reservationId}`,
+          },
+          HttpStatus.CONFLICT,
+        );
+      }
+      const updatedStock = await client.query<Row>(
+        `UPDATE stock SET on_hand = on_hand + $4, reserved = reserved + $4, updated_at = now()
+          WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
+          RETURNING ${STOCK_COLUMNS}`,
+        [tenantId, reservation.itemId, reservation.warehouseId, input.qty],
+      );
+      const stockRow = updatedStock.rows[0];
+      if (!stockRow) {
+        throw new HttpException(
+          { code: "SHIPMENT_RESTORE_CONFLICT", message: "stock row cannot cover the restore" },
+          HttpStatus.CONFLICT,
+        );
+      }
+      await this.incrementNewestLot(
+        client,
+        tenantId,
+        reservation.itemId,
+        reservation.warehouseId,
+        input.qty,
+      );
+      const consumedQty = reservation.consumedQty - input.qty;
+      const saved = await client.query<Row>(
+        `UPDATE reservations SET consumed_qty = $2, status = 'active' WHERE id = $1
+         RETURNING ${RESERVATION_COLUMNS}`,
+        [input.reservationId, consumedQty],
+      );
+      const result = {
+        ...mapReservation(saved.rows[0] as Row),
+        restoredQty: input.qty,
+        onHand: toInt(stockRow["on_hand"]),
+        reserved: toInt(stockRow["reserved"]),
+      };
+      await client.query(
+        `INSERT INTO shipment_restores (tenant_id, reservation_id, qty, idempotency_key, result)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [tenantId, input.reservationId, input.qty, input.idempotencyKey, JSON.stringify(result)],
+      );
+      await this.insertMovement(client, {
+        tenantId,
+        itemId: reservation.itemId,
+        warehouseId: reservation.warehouseId,
+        kind: "shipment_restore",
+        qty: input.qty,
+        refType: "reservation",
+        refId: input.reservationId,
+        correlationId: input.idempotencyKey,
+      });
+      return result;
+    });
+  }
+
+  /**
+   * Receive a returned unit into quarantine (M5 R-3): stock.quarantine
+   * += qty, on_hand/available untouched, movement return_quarantine
+   * +qty. Idempotent per idempotencyKey and per serial while the unit
+   * sits in quarantine (a replay returns the existing record and
+   * moves nothing); the same serial/key with different item,
+   * warehouse or qty is 409.
+   */
+  async quarantineReceive(tenantId: string, body: unknown): Promise<QuarantineRecordResult> {
+    const parsed = QuarantineReceiveRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationFailed(parsed.error.issues[0]?.message ?? "invalid quarantine receive");
+    }
+    const input = parsed.data;
+    return this.withTx(async (client) => {
+      await this.advisoryLock(client, `${tenantId}:quarantine-serial:${input.serial}`);
+      const byKey = await client.query<Row>(
+        `SELECT * FROM quarantine_records WHERE tenant_id = $1 AND idempotency_key = $2`,
+        [tenantId, input.idempotencyKey],
+      );
+      const keyRow = byKey.rows[0];
+      if (keyRow) {
+        this.assertQuarantineMatch(keyRow, input, "IDEMPOTENCY_CONFLICT");
+        return this.mapQuarantineResult(client, tenantId, keyRow);
+      }
+      const active = await client.query<Row>(
+        `SELECT * FROM quarantine_records
+          WHERE tenant_id = $1 AND serial = $2 AND status = 'quarantine' FOR UPDATE`,
+        [tenantId, input.serial],
+      );
+      const activeRow = active.rows[0];
+      if (activeRow) {
+        this.assertQuarantineMatch(activeRow, input, "QUARANTINE_CONFLICT");
+        return this.mapQuarantineResult(client, tenantId, activeRow);
+      }
+      const stock = await client.query<Row>(
+        `INSERT INTO stock (tenant_id, item_id, warehouse_id, on_hand, reserved, qc_hold, quarantine)
+         VALUES ($1, $2, $3, 0, 0, 0, $4)
+         ON CONFLICT (tenant_id, item_id, warehouse_id)
+         DO UPDATE SET quarantine = COALESCE(stock.quarantine, 0) + EXCLUDED.quarantine,
+                       updated_at = now()
+         RETURNING tenant_id, item_id, warehouse_id, on_hand, reserved, qc_hold, quarantine`,
+        [tenantId, input.itemId, input.warehouseId, input.qty],
+      );
+      const inserted = await client.query<Row>(
+        `INSERT INTO quarantine_records
+           (tenant_id, serial, item_id, warehouse_id, qty, idempotency_key)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+        [tenantId, input.serial, input.itemId, input.warehouseId, input.qty, input.idempotencyKey],
+      );
+      await this.insertMovement(client, {
+        tenantId,
+        itemId: input.itemId,
+        warehouseId: input.warehouseId,
+        kind: "return_quarantine",
+        qty: input.qty,
+        refType: "serial",
+        refId: input.serial,
+        correlationId: input.idempotencyKey,
+      });
+      const record = inserted.rows[0] as Row;
+      return {
+        serial: input.serial,
+        itemId: input.itemId,
+        warehouseId: input.warehouseId,
+        qty: toInt(record["qty"]),
+        quarantine: toInt(stock.rows[0]?.["quarantine"] ?? input.qty),
+        status: "quarantine",
+      };
+    });
+  }
+
+  /** QC pass: quarantine -> usable (on_hand += qty), movement return_release +qty. Idempotent per key. */
+  async quarantineRelease(tenantId: string, body: unknown): Promise<QuarantineRecordResult> {
+    const parsed = QuarantineReleaseRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationFailed(parsed.error.issues[0]?.message ?? "invalid quarantine release");
+    }
+    return this.quarantineOut(tenantId, parsed.data, "release");
+  }
+
+  /** QC fail: quarantine -> out only, movement return_scrap/return_repair -qty. Idempotent per key. */
+  async quarantineDispose(tenantId: string, body: unknown): Promise<QuarantineRecordResult> {
+    const parsed = QuarantineDisposeRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      throw validationFailed(parsed.error.issues[0]?.message ?? "invalid quarantine dispose");
+    }
+    return this.quarantineOut(tenantId, parsed.data, "dispose");
+  }
+
+  private async quarantineOut(
+    tenantId: string,
+    input: {
+      serial: string;
+      itemId: string;
+      warehouseId: string;
+      qty: number;
+      disposition?: "scrap" | "repair";
+      idempotencyKey: string;
+    },
+    mode: "release" | "dispose",
+  ): Promise<QuarantineRecordResult> {
+    return this.withTx(async (client) => {
+      await this.advisoryLock(client, `${tenantId}:quarantine-serial:${input.serial}`);
+      const keyColumn = mode === "release" ? "release_key" : "dispose_key";
+      const replay = await client.query<Row>(
+        `SELECT * FROM quarantine_records WHERE tenant_id = $1 AND ${keyColumn} = $2`,
+        [tenantId, input.idempotencyKey],
+      );
+      const replayRow = replay.rows[0];
+      if (replayRow) {
+        this.assertQuarantineMatch(replayRow, input, "IDEMPOTENCY_CONFLICT");
+        if (mode === "dispose" && replayRow["disposition"] !== input.disposition) {
+          throw idempotencyConflict(
+            `idempotency key ${input.idempotencyKey} already used with a different disposition`,
+          );
+        }
+        return this.mapQuarantineResult(client, tenantId, replayRow);
+      }
+      const active = await client.query<Row>(
+        `SELECT * FROM quarantine_records
+          WHERE tenant_id = $1 AND serial = $2 AND status = 'quarantine' FOR UPDATE`,
+        [tenantId, input.serial],
+      );
+      const record = active.rows[0];
+      if (!record) {
+        throw new HttpException(
+          {
+            code: "QUARANTINE_INSUFFICIENT",
+            message: `serial ${input.serial} is not in quarantine`,
+          },
+          HttpStatus.CONFLICT,
+        );
+      }
+      this.assertQuarantineMatch(record, input, "QUARANTINE_CONFLICT");
+      const stock = await client.query<Row>(
+        mode === "release"
+          ? `UPDATE stock
+                SET quarantine = COALESCE(quarantine, 0) - $4, on_hand = on_hand + $4,
+                    updated_at = now()
+              WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
+                AND COALESCE(quarantine, 0) >= $4
+              RETURNING tenant_id, item_id, warehouse_id, on_hand, reserved, qc_hold, quarantine`
+          : `UPDATE stock
+                SET quarantine = COALESCE(quarantine, 0) - $4, updated_at = now()
+              WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
+                AND COALESCE(quarantine, 0) >= $4
+              RETURNING tenant_id, item_id, warehouse_id, on_hand, reserved, qc_hold, quarantine`,
+        [tenantId, input.itemId, input.warehouseId, input.qty],
+      );
+      if ((stock.rowCount ?? 0) === 0) {
+        throw new HttpException(
+          { code: "QUARANTINE_INSUFFICIENT", message: "quarantine stock cannot cover the move" },
+          HttpStatus.CONFLICT,
+        );
+      }
+      if (mode === "release") {
+        // The unit re-enters usable stock; keep the lot ledger in step
+        // the same FIFO-reverse way shipment-restore does.
+        await this.incrementNewestLot(client, tenantId, input.itemId, input.warehouseId, input.qty);
+      }
+      const saved = await client.query<Row>(
+        mode === "release"
+          ? `UPDATE quarantine_records
+                SET status = 'released', release_key = $2, updated_at = now()
+              WHERE id = $1 RETURNING *`
+          : `UPDATE quarantine_records
+                SET status = 'disposed', disposition = $2, dispose_key = $3, updated_at = now()
+              WHERE id = $1 RETURNING *`,
+        mode === "release"
+          ? [record["id"], input.idempotencyKey]
+          : [record["id"], input.disposition, input.idempotencyKey],
+      );
+      await this.insertMovement(client, {
+        tenantId,
+        itemId: input.itemId,
+        warehouseId: input.warehouseId,
+        kind:
+          mode === "release"
+            ? "return_release"
+            : input.disposition === "repair"
+              ? "return_repair"
+              : "return_scrap",
+        qty: mode === "release" ? input.qty : -input.qty,
+        refType: "serial",
+        refId: input.serial,
+        correlationId: input.idempotencyKey,
+      });
+      const savedRow = saved.rows[0] as Row;
+      return {
+        serial: input.serial,
+        itemId: input.itemId,
+        warehouseId: input.warehouseId,
+        qty: toInt(savedRow["qty"]),
+        quarantine: toInt(stock.rows[0]?.["quarantine"] ?? 0),
+        status: mode === "release" ? "released" : "disposed",
+        ...(mode === "dispose" && input.disposition ? { disposition: input.disposition } : {}),
+      };
+    });
+  }
+
+  /** Quarantine levels (qty > 0 only), optionally filtered. */
+  async listQuarantine(
+    tenantId: string,
+    filters: { itemId?: string; warehouseId?: string },
+  ): Promise<QuarantineLevel[]> {
+    const conditions: string[] = ["tenant_id = $1", "COALESCE(quarantine, 0) > 0"];
+    const params: unknown[] = [tenantId];
+    if (filters.itemId !== undefined) {
+      if (!isUuid(filters.itemId)) throw validationFailed("itemId must be a uuid");
+      params.push(filters.itemId);
+      conditions.push(`item_id = $${params.length}`);
+    }
+    if (filters.warehouseId !== undefined) {
+      if (!isUuid(filters.warehouseId)) throw validationFailed("warehouseId must be a uuid");
+      params.push(filters.warehouseId);
+      conditions.push(`warehouse_id = $${params.length}`);
+    }
+    const result = await this.pool.query<Row>(
+      `SELECT item_id, warehouse_id, COALESCE(quarantine, 0) AS quarantine FROM stock
+        WHERE ${conditions.join(" AND ")}
+        ORDER BY item_id ASC, warehouse_id ASC`,
+      params,
+    );
+    return result.rows.map((row) => ({
+      itemId: row["item_id"] as string,
+      warehouseId: row["warehouse_id"] as string,
+      qty: toInt(row["quarantine"]),
+    }));
+  }
+
+  private assertQuarantineMatch(
+    row: Row,
+    input: { serial: string; itemId: string; warehouseId: string; qty: number },
+    code: string,
+  ): void {
+    if (
+      row["serial"] !== input.serial ||
+      row["item_id"] !== input.itemId ||
+      row["warehouse_id"] !== input.warehouseId ||
+      toInt(row["qty"]) !== input.qty
+    ) {
+      throw new HttpException(
+        { code, message: `serial ${input.serial} quarantine record has different values` },
+        HttpStatus.CONFLICT,
+      );
+    }
+  }
+
+  private async mapQuarantineResult(
+    client: PoolClient,
+    tenantId: string,
+    row: Row,
+  ): Promise<QuarantineRecordResult> {
+    const stock = await client.query<Row>(
+      `SELECT COALESCE(quarantine, 0) AS quarantine FROM stock
+        WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3`,
+      [tenantId, row["item_id"], row["warehouse_id"]],
+    );
+    const disposition = row["disposition"];
+    return {
+      serial: row["serial"] as string,
+      itemId: row["item_id"] as string,
+      warehouseId: row["warehouse_id"] as string,
+      qty: toInt(row["qty"]),
+      quarantine: toInt(stock.rows[0]?.["quarantine"] ?? 0),
+      status: row["status"] as QuarantineRecordResult["status"],
+      ...(disposition === "scrap" || disposition === "repair" ? { disposition } : {}),
+    };
+  }
+
+  /**
+   * Restore lot qty_on_hand FIFO-reverse: the newest lot of the
+   * item/warehouse takes the restored qty (shipping drew FIFO, so the
+   * newest lots are the ones most recently drawn down in aggregate).
+   * Legacy aggregate-only stock has no lot rows: tolerate and proceed,
+   * the aggregate stock row is the authority.
+   */
+  private async incrementNewestLot(
+    client: PoolClient,
+    tenantId: string,
+    itemId: string,
+    warehouseId: string,
+    qty: number,
+  ): Promise<void> {
+    const found = await client.query<Row>(
+      `SELECT id, qty_on_hand FROM stock_lots
+        WHERE tenant_id = $1 AND item_id = $2 AND warehouse_id = $3
+        ORDER BY created_at DESC, id DESC FOR UPDATE LIMIT 1`,
+      [tenantId, itemId, warehouseId],
+    );
+    const lot = found.rows[0];
+    if (!lot) return;
+    await client.query(
+      `UPDATE stock_lots SET qty_on_hand = qty_on_hand + $2, updated_at = now() WHERE id = $1`,
+      [lot["id"], qty],
+    );
   }
 
   // ------------------------------------------------------- saga consumer

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// FactoryMesh M1+M2+M3+M4 — deterministic demo seed.
+// FactoryMesh M1+M2+M3+M4+M5 — deterministic demo seed.
 //
 // Seeds the org/catalog slice of the assignment §10 demo profile (M1:
 // 3 tenants, org tree, memberships, partners, items incl. FM-01 and the
@@ -9,7 +9,11 @@
 // receipts for FM-01) plus the M4 manufacturing slice (GOAL-007:
 // machines MAY-01/MAY-02, FM-03 stock 100 + seed lots for FM-01/02/03
 // in KHO-01, and planned work order WO-000001 for 5x FM-01 pinned to
-// BOM v1 with its material snapshot, no allocation). Plain node +
+// BOM v1 with its material snapshot, no allocation) plus the M5
+// delivery/payment slice (GOAL-009: delivered shipment GH-000001 for
+// DH-002 with POD, return RT-000001 in quarantine, FM-01 quarantine
+// level 1 in KHO-01, a 4,500,000 VND deposit + ledger entry and a
+// pending 500,000 VND refund for DH-001). Plain node +
 // `pg`, no other dependencies.
 // Deterministic + idempotent: every row is looked up by its unique key
 // first and only inserted when missing (or updated in place without
@@ -26,6 +30,7 @@
 //   INVENTORY_DATABASE_URL     postgres://inventory_user:inventory-demo@localhost:5432/inventory_db
 //   MANUFACTURING_DATABASE_URL postgres://manufacturing_user:manufacturing-demo@localhost:5432/manufacturing_db
 //   PURCHASING_DATABASE_URL    postgres://purchasing_user:purchasing-demo@localhost:5432/purchasing_db
+//   FINANCE_DATABASE_URL       postgres://finance_user:finance-demo@localhost:5432/finance_db
 //
 // Demo-only credentials and data. Never put real secrets here.
 //
@@ -177,6 +182,13 @@ const DATABASES = [
     ),
   },
   {
+    key: "finance",
+    url: dbUrl(
+      "FINANCE_DATABASE_URL",
+      "postgres://finance_user:finance-demo@localhost:5432/finance_db",
+    ),
+  },
+  {
     key: "manufacturing",
     url: dbUrl(
       "MANUFACTURING_DATABASE_URL",
@@ -200,18 +212,21 @@ function usage() {
       "partners, items incl. FM-01, FM-01 BOM v1) plus the M2 sales slice\n" +
       "(quotes, orders, FM-01 stock 120 on hand in KHO-01) plus the M3\n" +
       "purchasing slice (PRs, POs and receipts for FM-01) plus the M4\n" +
-      "manufacturing slice (machines, seed lots, WO-000001). Idempotent:\n" +
+      "manufacturing slice (machines, seed lots, WO-000001) plus the M5\n" +
+      "delivery/payment slice (GH-000001 delivered, RT-000001 quarantine,\n" +
+      "DH-001 deposit 4,500,000 + pending refund 500,000). Idempotent:\n" +
       "safe to re-run.\n" +
       "\n" +
       "  --dry-run   Validate arguments/env and print what would be seeded,\n" +
       "              without connecting to any database.\n" +
       "  --only=a,b  Seed only the named databases (platform, orders,\n" +
-      "              inventory, manufacturing, purchasing). Default: all five.\n" +
+      "              inventory, finance, manufacturing, purchasing). Default: all.\n" +
       "  --help      Show this help.\n" +
       "\n" +
       "Database URLs come from PLATFORM_DATABASE_URL, ORDERS_DATABASE_URL,\n" +
       "INVENTORY_DATABASE_URL, MANUFACTURING_DATABASE_URL and\n" +
-      "PURCHASING_DATABASE_URL (defaults match the compose demo passwords).",
+      "PURCHASING_DATABASE_URL, FINANCE_DATABASE_URL (defaults match the\n" +
+      "compose demo passwords).",
   );
 }
 
@@ -224,7 +239,7 @@ function parseArgs(argv) {
         .slice("--only=".length)
         .split(",")
         .map((s) => s.trim());
-      const known = ["platform", "orders", "inventory", "manufacturing", "purchasing"];
+      const known = ["platform", "orders", "inventory", "finance", "manufacturing", "purchasing"];
       for (const key of opts.only) {
         if (!known.includes(key)) {
           console.error(`Unknown database in --only: ${key} (expected one of ${known.join(", ")})`);
@@ -495,6 +510,92 @@ function manufacturingPlan() {
       qtyCancelled: 0,
       materials: WORK_ORDER.materials.map((m) => ({ ...m })),
     },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// M5 delivery/payment slice (GOAL-009).
+//
+// Shipment GH-000001: the 8 units DH-002 already shipped in the M2
+// fixture (order line qty_shipped=8), now recorded as a delivered
+// shipment with POD. Serials are [] — the legacy seeded stock has no
+// manufacturing serials, so no shipment_serials rows are seeded.
+// Return RT-000001: one unit back from DH-002/GH-000001, serial
+// SEED-RETURN-001, sitting in quarantine (stock.quarantine=1 for
+// FM-01/KHO-01; on_hand/reserved fixtures are untouched).
+// Money for DH-001 (total 10 x 1,500,000 = 15,000,000): a paid deposit
+// collection of 4,500,000 with its signed +4,500,000 ledger entry, and
+// a pending refund of 500,000 (no ledger entry — pending moves no
+// money). The M5 tables land with the W1/W2 migrations (orders
+// 0005_m5, inventory 0006_m5, finance 0004_m5): each part is seeded
+// only when its table/columns exist and skipped with a log line on a
+// pre-M5 database, like the M2/M3/M4 slices. Column names follow those
+// migrations; the seeders introspect information_schema and only write
+// columns that exist, so a naming variant does not break the seed.
+// ---------------------------------------------------------------------------
+const DELIVERY = {
+  tenantId: T1,
+  shipment: {
+    code: "GH-000001",
+    orderCode: "DH-002",
+    status: "delivered",
+    qty: 8,
+    serials: [],
+    // attempts counts FAILED attempts (delivery.service fail path).
+    attempts: 0,
+    podReceiverName: "Khách hàng KH-02",
+    podDeliveredAt: "2026-12-09T09:00:00.000Z",
+    podEvidenceRef: "POD-SEED-001",
+  },
+  orderReturn: {
+    code: "RT-000001",
+    orderCode: "DH-002",
+    shipmentCode: "GH-000001",
+    serial: "SEED-RETURN-001",
+    reason: "Khách trả hàng mẫu",
+    status: "quarantine",
+    itemCode: "FM-01",
+    warehouseCode: "KHO-01",
+    quarantineQty: 1,
+  },
+  collection: {
+    orderCode: "DH-001",
+    amount: 4500000,
+    currency: "VND",
+    kind: "deposit",
+    status: "paid",
+    providerReference: "SEED-DEPOSIT-001",
+    orderTotalSnapshot: 15000000,
+    idempotencyKey: "seed-collection-dh001-deposit",
+  },
+  ledgerEntry: {
+    orderCode: "DH-001",
+    kind: "deposit",
+    amount: 4500000,
+    currency: "VND",
+    reference: "SEED-DEPOSIT-001",
+    orderTotalSnapshot: 15000000,
+    idempotencyKey: "seed-ledger-dh001-deposit",
+  },
+  refund: {
+    orderCode: "DH-001",
+    amount: 500000,
+    currency: "VND",
+    reason: "Hoàn tiền mẫu",
+    status: "pending",
+    idempotencyKey: "seed-refund-dh001-pending",
+  },
+};
+
+/** Structured delivery/payment plan (pure: shared by dry-run, seeders, tests). */
+function deliveryPlan() {
+  return {
+    tenantId: DELIVERY.tenantId,
+    shipment: { ...DELIVERY.shipment, serials: [...DELIVERY.shipment.serials] },
+    orderReturn: { ...DELIVERY.orderReturn },
+    collection: { ...DELIVERY.collection },
+    ledgerEntry: { ...DELIVERY.ledgerEntry },
+    refund: { ...DELIVERY.refund },
   };
 }
 
@@ -1124,6 +1225,7 @@ async function seedSalesInventory(client, Client) {
     });
   }
   await seedProductionInventory(client, kho01Id);
+  await seedDeliveryInventory(client, kho01Id);
 }
 
 // ---------------------------------------------------------------------------
@@ -1616,6 +1718,347 @@ async function seedProductionManufacturing(client, Client, { itemIds, bomId, bom
   }
 }
 
+// ---------------------------------------------------------------------------
+// M5 delivery/payment seeders (GOAL-009). Each table is seeded only
+// when it exists; a pre-M5 database logs a skip and keeps the earlier
+// slices. All upserts are lookup-first (by code / idempotency key), so
+// re-running never duplicates rows and never rewrites ids.
+// ---------------------------------------------------------------------------
+
+/** Advance a per-tenant code counter without ever rewinding it. */
+async function advanceCounter(client, tenantId, name, atLeast) {
+  const counterColumns = await tableColumns(client, "counters");
+  if (
+    counterColumns?.has("tenant_id") &&
+    counterColumns.has("name") &&
+    counterColumns.has("value")
+  ) {
+    await client.query(
+      `INSERT INTO counters (tenant_id, name, value) VALUES ($1, $2, $3)
+       ON CONFLICT (tenant_id, name) DO UPDATE SET value = GREATEST(counters.value, $3)`,
+      [tenantId, name, atLeast],
+    );
+  }
+}
+
+/**
+ * Orders half: delivered shipment GH-000001 (+ its qty-8 line, no
+ * serials) and quarantine return RT-000001 for DH-002. The order line
+ * and warehouse ids are resolved from the rows actually in the DB.
+ */
+async function seedDeliveryOrders(client, Client) {
+  const planned = deliveryPlan();
+  const shipmentColumns = await tableColumns(client, "shipments");
+  if (!shipmentColumns) {
+    console.log("  orders: shipments not present (pre-M5 DB) — skipping delivery slice");
+    return;
+  }
+  if (!shipmentColumns.has("tenant_id") || !shipmentColumns.has("code")) {
+    console.log("  orders: shipments lacks tenant_id/code — skipping delivery slice");
+    return;
+  }
+  const orderRes = await client.query(
+    "SELECT o.id AS order_id, l.id AS line_id, l.item_id AS item_id " +
+      "FROM sales_orders o JOIN order_lines l ON l.order_id = o.id " +
+      "WHERE o.tenant_id = $1 AND o.code = $2 ORDER BY l.id LIMIT 1",
+    [planned.tenantId, planned.shipment.orderCode],
+  );
+  if (orderRes.rows.length === 0) {
+    console.log(
+      `  orders: seeded order ${planned.shipment.orderCode} not present — skipping delivery slice`,
+    );
+    return;
+  }
+  const { order_id: orderId, line_id: orderLineId, item_id: itemId } = orderRes.rows[0];
+
+  const platformUrl = DATABASES.find((d) => d.key === "platform")?.url;
+  if (!platformUrl) throw new Error("seed platform database URL missing");
+  const plat = new Client({ connectionString: platformUrl });
+  await plat.connect();
+  let kho01Id;
+  try {
+    kho01Id = await warehouseId(plat, planned.tenantId, planned.orderReturn.warehouseCode);
+  } finally {
+    await plat.end();
+  }
+
+  const shipment = planned.shipment;
+  const shipmentId = await upsertAdaptive(
+    client,
+    "shipments",
+    shipmentColumns,
+    ["tenant_id", "code"],
+    {
+      id: deterministicUuid(`shipment:${planned.tenantId}:${shipment.code}`),
+      tenant_id: planned.tenantId,
+      order_id: orderId,
+      code: shipment.code,
+      status: shipment.status,
+      carrier: null,
+      tracking_code: null,
+      attempts: shipment.attempts,
+      pod_receiver_name: shipment.podReceiverName,
+      pod_delivered_at: shipment.podDeliveredAt,
+      pod_evidence_ref: shipment.podEvidenceRef,
+      failure_reason: null,
+    },
+  );
+  // Keep the service's code counter in step with GH-000001 (GREATEST
+  // keeps re-seeding a live DB from rewinding it).
+  await advanceCounter(client, planned.tenantId, "shipment", 1);
+
+  let shipmentLineId = null;
+  const lineColumns = await tableColumns(client, "shipment_lines");
+  if (!lineColumns) {
+    console.log("  orders: shipment_lines not present (pre-M5 DB) — skipping shipment line");
+  } else {
+    const lineIdColumn = lineColumns.has("order_line_id")
+      ? "order_line_id"
+      : lineColumns.has("line_id")
+        ? "line_id"
+        : null;
+    if (!lineColumns.has("shipment_id") || !lineIdColumn) {
+      console.log("  orders: shipment_lines lacks shipment_id/order_line_id — skipping line");
+    } else {
+      shipmentLineId = await upsertAdaptive(
+        client,
+        "shipment_lines",
+        lineColumns,
+        ["shipment_id", lineIdColumn],
+        {
+          id: deterministicUuid(`shipment-line:${shipmentId}:${orderLineId}`),
+          tenant_id: planned.tenantId,
+          shipment_id: shipmentId,
+          order_line_id: orderLineId,
+          line_id: orderLineId,
+          item_id: itemId,
+          position: 0,
+          qty: shipment.qty,
+          reservation_id: null,
+          warehouse_id: kho01Id,
+        },
+      );
+    }
+  }
+
+  const ret = planned.orderReturn;
+  const returnColumns = await tableColumns(client, "order_returns");
+  if (!returnColumns) {
+    console.log("  orders: order_returns not present (pre-M5 DB) — skipping RT-000001");
+    return;
+  }
+  const returnKey =
+    returnColumns.has("tenant_id") && returnColumns.has("code")
+      ? ["tenant_id", "code"]
+      : returnColumns.has("tenant_id") && returnColumns.has("serial")
+        ? ["tenant_id", "serial"]
+        : null;
+  if (!returnKey) {
+    console.log("  orders: order_returns lacks tenant_id/code|serial — skipping RT-000001");
+    return;
+  }
+  await upsertAdaptive(client, "order_returns", returnColumns, returnKey, {
+    id: deterministicUuid(`order-return:${planned.tenantId}:${ret.code}`),
+    tenant_id: planned.tenantId,
+    order_id: orderId,
+    shipment_id: shipmentId,
+    shipment_line_id: shipmentLineId,
+    order_line_id: orderLineId,
+    line_id: orderLineId,
+    item_id: itemId,
+    warehouse_id: kho01Id,
+    code: ret.code,
+    serial: ret.serial,
+    reason: ret.reason,
+    status: ret.status,
+    qc_outcome: null,
+    disposition: null,
+  });
+  await advanceCounter(client, planned.tenantId, "order_return", 1);
+}
+
+/**
+ * Inventory half: FM-01/KHO-01 quarantine level 1 (the RT-000001 unit)
+ * when stock.quarantine exists, plus its quarantine record so a later
+ * QC release/dispose by serial finds the unit. on_hand/reserved are
+ * never touched here — quarantined units are not usable stock.
+ */
+async function seedDeliveryInventory(client, kho01Id) {
+  const planned = deliveryPlan();
+  const ret = planned.orderReturn;
+  const stockColumns = await tableColumns(client, "stock");
+  if (!stockColumns?.has("quarantine")) {
+    console.log("  inventory: stock.quarantine not present (pre-M5 DB) — skipping quarantine");
+    return;
+  }
+  const fm01Id = await itemId(client, planned.tenantId, ret.itemCode);
+  await client.query(
+    "UPDATE stock SET quarantine = $1 WHERE tenant_id = $2 AND item_id = $3 AND warehouse_id = $4",
+    [ret.quarantineQty, planned.tenantId, fm01Id, kho01Id],
+  );
+
+  const recordColumns = await tableColumns(client, "quarantine_records");
+  if (!recordColumns) {
+    console.log("  inventory: quarantine_records not present (pre-M5 DB) — skipping record");
+    return;
+  }
+  if (!recordColumns.has("tenant_id") || !recordColumns.has("serial")) {
+    console.log("  inventory: quarantine_records lacks tenant_id/serial — skipping record");
+    return;
+  }
+  await upsertAdaptive(client, "quarantine_records", recordColumns, ["tenant_id", "serial"], {
+    id: deterministicUuid(`quarantine-record:${planned.tenantId}:${ret.serial}`),
+    tenant_id: planned.tenantId,
+    serial: ret.serial,
+    item_id: fm01Id,
+    warehouse_id: kho01Id,
+    qty: ret.quarantineQty,
+    status: "quarantine",
+    disposition: null,
+    idempotency_key: `seed-return-${ret.code.toLowerCase()}`,
+    release_key: null,
+    dispose_key: null,
+  });
+}
+
+/**
+ * Finance half: DH-001 deposit collection (paid) + its signed ledger
+ * entry + a pending refund. Guarded on the M5 finance tables; the
+ * order id resolves from the orders DB (deterministic id as fallback
+ * when the orders DB is unreachable in a finance-only run).
+ */
+async function seedFinance(client, Client) {
+  const planned = deliveryPlan();
+  const collectionColumns = await tableColumns(client, "collections");
+  const ledgerColumns = await tableColumns(client, "money_ledger_entries");
+  const refundColumns = await tableColumns(client, "refund_requests");
+  if (!collectionColumns && !ledgerColumns && !refundColumns) {
+    console.log("  finance: M5 money tables not present (pre-M5 DB) — skipping money slice");
+    return "skipped";
+  }
+
+  let orderId = deterministicUuid(`order:${planned.tenantId}:${planned.collection.orderCode}`);
+  const ordersUrl = DATABASES.find((d) => d.key === "orders")?.url;
+  if (ordersUrl) {
+    const ord = new Client({ connectionString: ordersUrl });
+    try {
+      await ord.connect();
+      const res = await ord.query(
+        "SELECT id FROM sales_orders WHERE tenant_id = $1 AND code = $2",
+        [planned.tenantId, planned.collection.orderCode],
+      );
+      if (res.rows.length > 0) orderId = res.rows[0].id;
+    } catch {
+      // Orders DB unreachable (finance-only run): the deterministic
+      // seeded order id is the fallback, like the inventory slice.
+    } finally {
+      await ord.end().catch(() => {});
+    }
+  }
+
+  let collectionId = null;
+  if (!collectionColumns) {
+    console.log("  finance: collections not present (pre-M5 DB) — skipping deposit collection");
+  } else if (!collectionColumns.has("tenant_id") || !collectionColumns.has("idempotency_key")) {
+    console.log("  finance: collections lacks tenant_id/idempotency_key — skipping deposit");
+  } else {
+    const c = planned.collection;
+    collectionId = await upsertAdaptive(
+      client,
+      "collections",
+      collectionColumns,
+      ["tenant_id", "idempotency_key"],
+      {
+        id: deterministicUuid(`collection:${planned.tenantId}:${c.idempotencyKey}`),
+        tenant_id: planned.tenantId,
+        order_id: orderId,
+        amount: c.amount,
+        currency: c.currency,
+        kind: c.kind,
+        status: c.status,
+        provider_reference: c.providerReference,
+        provider_charge_id: null,
+        idempotency_key: c.idempotencyKey,
+        request_fingerprint: JSON.stringify({
+          orderId,
+          amount: c.amount,
+          currency: c.currency,
+          kind: c.kind,
+        }),
+        order_total_snapshot: c.orderTotalSnapshot,
+        reconciled: false,
+      },
+    );
+  }
+
+  let ledgerEntryId = null;
+  if (!ledgerColumns) {
+    console.log("  finance: money_ledger_entries not present (pre-M5 DB) — skipping ledger");
+  } else if (!ledgerColumns.has("tenant_id") || !ledgerColumns.has("idempotency_key")) {
+    console.log("  finance: money_ledger_entries lacks tenant_id/idempotency_key — skipping");
+  } else {
+    const e = planned.ledgerEntry;
+    ledgerEntryId = await upsertAdaptive(
+      client,
+      "money_ledger_entries",
+      ledgerColumns,
+      ["tenant_id", "idempotency_key"],
+      {
+        id: deterministicUuid(`money-ledger:${planned.tenantId}:${e.idempotencyKey}`),
+        tenant_id: planned.tenantId,
+        order_id: orderId,
+        kind: e.kind,
+        amount: e.amount,
+        currency: e.currency,
+        reference: e.reference,
+        collection_id: collectionId,
+        refund_id: null,
+        payment_id: null,
+        order_total_snapshot: e.orderTotalSnapshot,
+        idempotency_key: e.idempotencyKey,
+      },
+    );
+  }
+
+  // Cross-link collection -> ledger entry once both rows exist.
+  if (collectionId && ledgerEntryId && collectionColumns?.has("ledger_entry_id")) {
+    await client.query("UPDATE collections SET ledger_entry_id = $1 WHERE id = $2", [
+      ledgerEntryId,
+      collectionId,
+    ]);
+  }
+
+  if (!refundColumns) {
+    console.log("  finance: refund_requests not present (pre-M5 DB) — skipping pending refund");
+  } else if (!refundColumns.has("tenant_id") || !refundColumns.has("idempotency_key")) {
+    console.log("  finance: refund_requests lacks tenant_id/idempotency_key — skipping refund");
+  } else {
+    const r = planned.refund;
+    await upsertAdaptive(
+      client,
+      "refund_requests",
+      refundColumns,
+      ["tenant_id", "idempotency_key"],
+      {
+        id: deterministicUuid(`refund:${planned.tenantId}:${r.idempotencyKey}`),
+        tenant_id: planned.tenantId,
+        order_id: orderId,
+        amount: r.amount,
+        currency: r.currency,
+        reason: r.reason,
+        status: r.status,
+        idempotency_key: r.idempotencyKey,
+        request_fingerprint: JSON.stringify({ orderId, amount: r.amount, reason: r.reason }),
+        ledger_entry_id: null,
+        approved_by: null,
+        approved_at: null,
+        rejection_reason: null,
+      },
+    );
+  }
+  return "seeded";
+}
+
 // Presence-based verification for the seeded purchasing slice (same
 // rule as verifySalesCounts: assert the SEEDED rows exist, never exact
 // table totals).
@@ -1833,6 +2276,82 @@ async function verifyCounts(client, key) {
   }
 }
 
+// Presence-based verification for the seeded M5 slice (same rule as
+// verifySalesCounts: assert the SEEDED rows exist, never exact totals;
+// pre-M5 tables skip).
+async function verifyDeliveryCounts(client, key) {
+  const count = async (sql, params = []) => {
+    const res = await client.query(sql, params);
+    return Number(res.rows[0].count);
+  };
+  const mustBe = (actual, expected, what) => {
+    if (actual !== expected) {
+      throw new Error(`seed verification failed: expected ${expected} ${what}, got ${actual}`);
+    }
+  };
+  const planned = deliveryPlan();
+  if (key === "orders") {
+    if (await tableColumns(client, "shipments")) {
+      const shipments = await count(
+        "SELECT COUNT(*) AS count FROM shipments WHERE tenant_id = $1 AND code = 'GH-000001' AND status = 'delivered'",
+        [T1],
+      );
+      console.log(`  orders: shipments=${shipments}`);
+      mustBe(shipments, 1, "seeded shipment GH-000001 delivered");
+      if (await tableColumns(client, "shipment_lines")) {
+        const lines = await count(
+          "SELECT COUNT(*) AS count FROM shipment_lines l JOIN shipments sh ON sh.id = l.shipment_id WHERE sh.tenant_id = $1 AND sh.code = 'GH-000001' AND l.qty = 8",
+          [T1],
+        );
+        mustBe(lines, 1, "seeded GH-000001 line qty 8");
+      }
+    }
+    if (await tableColumns(client, "order_returns")) {
+      const returns = await count(
+        "SELECT COUNT(*) AS count FROM order_returns WHERE tenant_id = $1 AND serial = 'SEED-RETURN-001' AND status = 'quarantine'",
+        [T1],
+      );
+      console.log(`  orders: order_returns=${returns}`);
+      mustBe(returns, 1, "seeded return RT-000001 in quarantine");
+    }
+  } else if (key === "inventory") {
+    const stockColumns = await tableColumns(client, "stock");
+    if (stockColumns?.has("quarantine")) {
+      const quarantine = await count(
+        "SELECT COUNT(*) AS count FROM stock s JOIN items i ON i.id = s.item_id WHERE s.tenant_id = $1 AND i.code = 'FM-01' AND s.quarantine = 1",
+        [T1],
+      );
+      console.log(`  inventory: FM-01 quarantine rows=${quarantine}`);
+      mustBe(quarantine, 1, "FM-01 quarantine level 1");
+    }
+  } else if (key === "finance") {
+    if (await tableColumns(client, "collections")) {
+      const collections = await count(
+        "SELECT COUNT(*) AS count FROM collections WHERE tenant_id = $1 AND idempotency_key = $2 AND amount = 4500000 AND kind = 'deposit'",
+        [T1, planned.collection.idempotencyKey],
+      );
+      console.log(`  finance: collections=${collections}`);
+      mustBe(collections, 1, "seeded DH-001 deposit collection 4,500,000");
+    }
+    if (await tableColumns(client, "money_ledger_entries")) {
+      const entries = await count(
+        "SELECT COUNT(*) AS count FROM money_ledger_entries WHERE tenant_id = $1 AND idempotency_key = $2 AND amount = 4500000",
+        [T1, planned.ledgerEntry.idempotencyKey],
+      );
+      console.log(`  finance: money_ledger_entries=${entries}`);
+      mustBe(entries, 1, "seeded DH-001 ledger entry +4,500,000");
+    }
+    if (await tableColumns(client, "refund_requests")) {
+      const refunds = await count(
+        "SELECT COUNT(*) AS count FROM refund_requests WHERE tenant_id = $1 AND idempotency_key = $2 AND amount = 500000 AND status = 'pending'",
+        [T1, planned.refund.idempotencyKey],
+      );
+      console.log(`  finance: refund_requests=${refunds}`);
+      mustBe(refunds, 1, "seeded DH-001 pending refund 500,000");
+    }
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const planned = plan();
@@ -1897,6 +2416,16 @@ async function main() {
     console.log(
       "  manufacturing work order: WO-000001 planned, 5x FM-01 in KHO-01, BOM v1, materials FM-02 x5 + FM-03 x5, no allocation",
     );
+    const delivery = deliveryPlan();
+    console.log(
+      `  delivery shipment: ${delivery.shipment.code} delivered for ${delivery.shipment.orderCode} (qty ${delivery.shipment.qty}, serials [], POD ${delivery.shipment.podEvidenceRef})`,
+    );
+    console.log(
+      `  delivery return: ${delivery.orderReturn.code} quarantine serial ${delivery.orderReturn.serial} (FM-01/KHO-01 quarantine ${delivery.orderReturn.quarantineQty})`,
+    );
+    console.log(
+      `  finance DH-001: deposit ${delivery.collection.amount} VND (order total snapshot ${delivery.collection.orderTotalSnapshot}), ledger +${delivery.ledgerEntry.amount}, pending refund ${delivery.refund.amount} VND`,
+    );
     for (const db of DATABASES) {
       const masked = db.url.replace(/:\/\/[^@]+@/, "://***@");
       console.log(`  ${db.key}: ${masked}`);
@@ -1909,6 +2438,7 @@ async function main() {
     platform: seedPlatform,
     orders: seedOrders,
     inventory: (client) => seedInventory(client, planned),
+    finance: (client) => seedFinance(client, Client),
     manufacturing: (client) => seedManufacturing(client, Client),
     purchasing: (client) => seedPurchasing(client, Client),
   };
@@ -1920,6 +2450,7 @@ async function main() {
     process.exit(1);
   }
   let purchasingSlice = "seeded";
+  let financeSlice = "seeded";
   for (const db of DATABASES) {
     if (opts.only && !opts.only.includes(db.key)) continue;
     const client = new Client({ connectionString: db.url });
@@ -1937,6 +2468,15 @@ async function main() {
         purchasingSlice = "skipped";
         continue;
       }
+      // Same rule for finance: the seed never connected to it before
+      // M5, so an unreachable finance DB warns instead of failing.
+      if (db.key === "finance") {
+        console.log(
+          `  finance: database unreachable (${db.url.replace(/:\/\/[^@]+@/, "://***@")}) — skipping money slice (pre-M5 stack?)`,
+        );
+        financeSlice = "skipped";
+        continue;
+      }
       console.error(
         `Cannot connect to ${db.key} database (${db.url.replace(/:\/\/[^@]+@/, "://***@")}): ${err.message}`,
       );
@@ -1948,14 +2488,23 @@ async function main() {
       if (db.key === "purchasing" && seederResult === "skipped") {
         purchasingSlice = "skipped";
       }
+      if (db.key === "finance" && seederResult === "skipped") {
+        financeSlice = "skipped";
+      }
       await verifyCounts(client, db.key);
       if (db.key === "orders") {
         await seedSalesOrders(client, Client);
         await verifySalesCounts(client, "orders");
+        await seedDeliveryOrders(client, Client);
+        await verifyDeliveryCounts(client, "orders");
       }
       if (db.key === "inventory") {
         await seedSalesInventory(client, Client);
         await verifySalesCounts(client, "inventory");
+        await verifyDeliveryCounts(client, "inventory");
+      }
+      if (db.key === "finance") {
+        await verifyDeliveryCounts(client, "finance");
       }
       if (db.key === "purchasing") {
         await verifyPurchasingCounts(client);
@@ -1968,13 +2517,13 @@ async function main() {
     }
   }
   console.log(
-    `PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present, sales slice seeded, purchasing slice ${purchasingSlice}, manufacturing slice seeded where M4 tables exist)`,
+    `PASS: demo seed complete (3 tenants, 2 factories, 5 warehouses, FM-01 present, sales slice seeded, purchasing slice ${purchasingSlice}, finance slice ${financeSlice}, manufacturing slice seeded where M4 tables exist, delivery slice seeded where M5 tables exist)`,
   );
 }
 
 // Exported for unit tests (scripts/seed-demo.test.mjs). Importing this
 // module must NOT run the seed — main() only runs when invoked directly.
-export { deterministicUuid, manufacturingPlan, plan, purchasingPlan, salesPlan };
+export { deliveryPlan, deterministicUuid, manufacturingPlan, plan, purchasingPlan, salesPlan };
 
 const invokedAsMain =
   process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
