@@ -1,6 +1,6 @@
 # GOAL-005 v1: A document line can be created in the box-of-10 unit with the conversion factor and the base-unit quantity recorded on the line; stock reservation/shipping for such a line moves the correct base-unit quantity; and every document created before this change keeps its original unit and quantities unchanged.
 
-Status: verified
+Status: closed
 
 ```json
 {
