@@ -1,6 +1,6 @@
 # GOAL-013 v1: The full golden scenario runs end to end against the real stack with oracle-exact money, serials and stock; the acceptance fixture seeds at full scale by batch with progress and memory measured; fault injections 1-6 recover within 5 minutes of the dependency healing; backup/restore into a fresh environment reproduces money, stock, genealogy and pending events; a fresh agent follows the runbook from docs alone; and the final acceptance report records separate product and APOS verdicts with evidence, including what remains not evaluable and why.
 
-Status: executing
+Status: verified
 
 ```json
 {
