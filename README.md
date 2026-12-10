@@ -87,21 +87,29 @@ consumers have inbox/dedup.
 - `packages/api-client`, `packages/ui`, `packages/test-support`
 - `tests/e2e`, `tests/load`, `tests/resilience`
 - `infra/compose` — Docker Compose profiles (`core` / `iot` / `observability`)
-- `docs` — ADRs, acceptance matrix, fixture/oracle, interventions, risks
+- `docs` — acceptance report/matrix, interventions, runbook, ADRs, fixture/oracle, risks, versions
 
-## Milestones
+## Status: complete (2026-12-10)
 
-| Milestone | Output | Status |
-| --------- | ------ | ------ |
-| M0 — Startup | Workspace, Compose, CI, 5 service skeletons | 🚧 in progress |
-| M1 — Organization & catalog | Login, tenants, roles, partners, items, BOM | 📋 planned |
-| M2 — Sales & inventory | Orders, reservations, partial shipping, offline PWA | 📋 planned |
-| M3 — Purchasing & incoming QC | Approvals, partial receipt, quarantine, replacement | 📋 planned |
-| M4 — Manufacturing | Allocation, work orders, scrap, pause, machine move | 📋 planned |
-| M5 — Delivery & payment | Multi-shipment, collection/refund, reconciliation | 📋 planned |
-| M6 — IoT & maintenance | MQTT, machine dashboard, alerts, backfill | 📋 planned |
-| M7 — Recall & warranty | Traceability, recall, returns, repair/replace | 📋 planned |
-| M8 — Operations & acceptance | Load, recovery, backup/restore, handover | 📋 planned |
+All milestones M0–M8 are closed with green APOS gates; the final acceptance
+report is [docs/acceptance-report.md](docs/acceptance-report.md).
+
+| Milestone | Output | Gate |
+| --------- | ------ | ---- |
+| M0 — Startup | Workspace, Compose, CI, service skeletons | ✅ 7/7 |
+| M1 — Organization & catalog | Login, tenants, roles, partners, items, BOM | ✅ 9/9 |
+| M2 — Sales & inventory | Orders, reservations, partial shipping, offline PWA | ✅ 9/9 |
+| M3 — Purchasing & incoming QC | Approvals, partial receipt, quarantine, replacement | ✅ 9/9 |
+| M4 — Manufacturing | Allocation, work orders, scrap, pause, machine move | ✅ 9/9 |
+| M5 — Delivery & payment | Multi-shipment, collection/refund, reconciliation | ✅ 11/11 |
+| M6 — IoT & maintenance | MQTT, machine dashboard, alerts, backfill | ✅ 9/9 |
+| M7 — Recall & warranty | Traceability, recall, returns, repair/replace | ✅ 9/9 |
+| M8 — Operations & acceptance | Golden scenario, fixture, faults, backup/restore, runbook | ✅ 9/9 |
+
+Nine mandatory APOS interventions were run along the way: **8 achieved,
+1 not achieved** — APOS beta.2 has no handover mechanism (intervention 5;
+handover was later built in the orchestration layer instead). Full records:
+[docs/interventions.md](docs/interventions.md).
 
 ## Quickstart
 
@@ -111,18 +119,43 @@ cp infra/compose/.env.example infra/compose/.env   # demo credentials only
 docker compose -f infra/compose/docker-compose.yml --profile core up -d
 ```
 
-Runbook (start / migrate / seed / test / fault injection / backup-restore /
-teardown) lands with M0 in `docs/runbook.md`.
+Full runbook — fresh install, upgrade, backup/restore, fault injection,
+teardown: [docs/runbook.md](docs/runbook.md) (verified by a fresh agent
+following the docs alone; record in [docs/handover-m8.md](docs/handover-m8.md)).
 
 ## Acceptance
 
-Two separate verdicts are kept: **product pass/fail** and **APOS pass/fail**.
+Two separate verdicts, recorded in
+[docs/acceptance-report.md](docs/acceptance-report.md):
 
+- **Product: pass.** The golden scenario (500 × FM-01) matches the
+  independent oracle exactly — 500M VND gross, 490M net after a 10-unit
+  return/refund, exactly 180 faulty-sensor serials recalled (100/80 across
+  shipments), stock and money exact. The acceptance fixture (20 tenants,
+  100k items, 1M orders, 5M stock movements) seeds in batches with exact
+  counts; fault injection 1–6 and backup/restore into a fresh environment
+  pass in the gate. Simulators only; known follow-ups are inventoried in
+  the report.
+- **Load bar: not evaluable here.** The 100-VU profile is specified for an
+  8 vCPU / 16 GiB budget; the build/gate machines were below it. The k6
+  harness (`scripts/load/`) and a scaled smoke with measured numbers are
+  delivered; the bar itself was neither claimed nor lowered.
+- **APOS: trustworthy at the verification core, rough around it.** No gate
+  in this project ever went falsely green. Recorded limitations: no
+  handover mechanism, solo-direct silently collapses a planned
+  multi-package split, gate checks must self-install pnpm, appetite counts
+  approval-wait time — filed as
+  [Kaiser1308/APOS#189](https://github.com/Kaiser1308/APOS/issues/189),
+  [#190](https://github.com/Kaiser1308/APOS/issues/190),
+  [#191](https://github.com/Kaiser1308/APOS/issues/191),
+  [#192](https://github.com/Kaiser1308/APOS/issues/192).
+
+- [Acceptance report](docs/acceptance-report.md) — final verdicts + evidence
 - [Acceptance matrix M0–M8](docs/acceptance-matrix.md) — every requirement, its check, its evidence
-- [Fixture, oracle & load thresholds](docs/fixture-oracle.md) — golden scenario (500 × FM-01, 500M VND gross / 490M net, 180 faulty-sensor serials), fixed acceptance fixture, p95 budgets
-- [APOS intervention schedule](docs/interventions.md) — 9 mandatory interventions, one per milestone
-- [ADRs](docs/adr/) — stack, service ownership, tenant/auth, events/saga
-- [Risks & environment gaps](docs/risks.md)
+- [Fixture, oracle & load thresholds](docs/fixture-oracle.md) — golden scenario, fixed acceptance fixture, p95 budgets
+- [Interventions 1–9](docs/interventions.md) — verdicts with evidence
+- [Resilience report](docs/resilience-report.md) · [Restore comparison](docs/restore-comparison.md)
+- [Runbook](docs/runbook.md) · [ADRs](docs/adr/) · [Risks & environment gaps](docs/risks.md) · [Pinned versions](docs/versions.md)
 
 ## How this repo is built
 
